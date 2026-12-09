@@ -29,7 +29,9 @@ jobs:
             build-ios/moltenvk
             build-ios/sdk-host-install
             build-ios/spirv-tools/tools/spirv-val
-          key: ${{ runner.os }}-naruto-host-v3
+            build-ios/host-shader-tools
+            build-ios/shader-store
+          key: ${{ runner.os }}-naruto-host-v4
 
       - name: Restore ccache
         if: ${{ !inputs.audit_only }}
@@ -43,8 +45,9 @@ jobs:
       - name: Build optimized A19 IPA
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AUDIT_ONLY: ${{ inputs.audit_only }}
         run: |
-          if [ "${{ inputs.audit_only }}" = "true" ]; then
+          if [ "${AUDIT_ONLY,,}" = "true" ]; then
             python3 build_ios.py --audit-only
           else
             python3 build_ios.py
@@ -70,7 +73,9 @@ jobs:
             build-ios/moltenvk
             build-ios/sdk-host-install
             build-ios/spirv-tools/tools/spirv-val
-          key: ${{ runner.os }}-naruto-host-v3
+            build-ios/host-shader-tools
+            build-ios/shader-store
+          key: ${{ runner.os }}-naruto-host-v4
 
       - name: Save ccache
         if: always() && steps.check_host.outputs.has_ccache == 'true'
