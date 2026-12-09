@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import tarfile
@@ -23,11 +24,15 @@ PS5 = BUILD / 'upstream/naruto-ps5'
 SDK = PC / 'sdk'
 PLUME = BUILD / 'upstream/plume'
 IPA = ROOT / 'dist/NarutoRise-A19.ipa'
+AUDIT_OUT = ROOT / 'dist/ios_audit.txt'
 
 ENV = dict(os.environ)
 if Path('/Applications/Xcode.app/Contents/Developer').is_dir():
     ENV['DEVELOPER_DIR'] = '/Applications/Xcode.app/Contents/Developer'
 ENV['CPM_SOURCE_CACHE'] = str(BUILD / 'dependencies')
+ENV['CCACHE_DIR'] = str(BUILD / 'ccache')
+ENV['CCACHE_MAXSIZE'] = '2G'
+ENV['CCACHE_SLOPPINESS'] = 'pch_defines,time_macros,include_file_mtime'
 
 
 def run(*args, cwd=ROOT):
@@ -79,30 +84,46 @@ def find_dynamic_moltenvk_ios():
     return None
 
 
+def resolve_moltenvk_download_url():
+    """Берёт URL через GitHub API с токеном, либо напрямую через latest/download без API."""
+    headers = {'User-Agent': 'naruto-ios-builder', 'Accept': 'application/vnd.github+json'}
+    token = os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN')
+    if token:
+        headers['Authorization'] = f'Bearer {token}'
+    try:
+        req = urllib.request.Request(
+            'https://api.github.com/repos/KhronosGroup/MoltenVK/releases/latest',
+            headers=headers
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            release = json.loads(resp.read().decode())
+        assets = release.get('assets', [])
+        for preferred in ('MoltenVK-ios.tar', 'MoltenVK-all.tar'):
+            asset = next((a for a in assets if a['name'] == preferred), None)
+            if asset:
+                return asset['name'], asset['browser_download_url']
+    except Exception as exc:
+        print(f'[MoltenVK][WARN] GitHub API fallback ({exc}), using direct download URL', flush=True)
+
+    return 'MoltenVK-ios.tar', 'https://github.com/KhronosGroup/MoltenVK/releases/latest/download/MoltenVK-ios.tar'
+
+
 def fetch_moltenvk_ios():
     existing = find_dynamic_moltenvk_ios()
     if existing:
         print(f'[MoltenVK] Cached dynamic framework: {existing}', flush=True)
         return existing
 
+    name, url = resolve_moltenvk_download_url()
     MOLTENVK_DIR.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(
-        'https://api.github.com/repos/KhronosGroup/MoltenVK/releases/latest',
-        headers={'User-Agent': 'naruto-ios-builder'}
-    )
-    with urllib.request.urlopen(req) as resp:
-        release = json.loads(resp.read().decode())
-
-    assets = release.get('assets', [])
-    asset = next((a for a in assets if a['name'] == 'MoltenVK-ios.tar'), None)
-    if not asset:
-        asset = next((a for a in assets if a['name'] == 'MoltenVK-all.tar'), None)
-    if not asset:
-        raise RuntimeError('Не найден MoltenVK-ios.tar / MoltenVK-all.tar в релизах KhronosGroup/MoltenVK')
-
-    tar_path = MOLTENVK_DIR / asset['name']
-    print(f'[MoltenVK] Downloading {asset["browser_download_url"]}', flush=True)
-    run('curl', '-fL', asset['browser_download_url'], '-o', tar_path)
+    tar_path = MOLTENVK_DIR / name
+    print(f'[MoltenVK] Downloading {url}', flush=True)
+    res = subprocess.run(['curl', '-fL', url, '-o', str(tar_path)], env=ENV)
+    if res.returncode != 0 and name != 'MoltenVK-all.tar':
+        fallback_url = 'https://github.com/KhronosGroup/MoltenVK/releases/latest/download/MoltenVK-all.tar'
+        tar_path = MOLTENVK_DIR / 'MoltenVK-all.tar'
+        print(f'[MoltenVK] Trying fallback {fallback_url}', flush=True)
+        run('curl', '-fL', fallback_url, '-o', tar_path)
 
     with tarfile.open(tar_path) as tf:
         tf.extractall(MOLTENVK_DIR)
@@ -140,6 +161,51 @@ def apply_patches(repo, patches):
     for i, p in enumerate(patches):
         run('git', '-C', repo, 'apply', p)
         shutil.copy2(p, record / f'{i:02d}-{p.name}')
+
+
+def run_audit():
+    """Быстрая разведка macOS-зависимостей в SDK, Plume и App без компиляции."""
+    AUDIT_OUT.parent.mkdir(parents=True, exist_ok=True)
+    out = []
+
+    def dump_file(label, path: Path, max_lines=300):
+        out.append(f'\n===== FILE: {label} ({path}) =====')
+        if not path.is_file():
+            out.append('<MISSING>')
+            return
+        lines = path.read_text(errors='replace').splitlines()
+        out.extend(lines[:max_lines])
+        if len(lines) > max_lines:
+            out.append(f'... <truncated {len(lines) - max_lines} lines>')
+
+    dump_file('SDK CMakeLists.txt', SDK / 'CMakeLists.txt')
+    dump_file('SDK thirdparty/CMakeLists.txt', SDK / 'thirdparty/CMakeLists.txt')
+    for p in sorted(SDK.rglob('platform.h'))[:2]:
+        dump_file(f'SDK {p.relative_to(SDK)}', p)
+    dump_file('Plume plume_apple.mm', PLUME / 'plume_apple.mm')
+    dump_file('App app_entry.cpp', PC / 'app/src/app_entry.cpp')
+    dump_file('App shader-cache.cmake', PC / 'tools/native-renderer/shader-cache.cmake')
+
+    pattern = re.compile(
+        r'(AppKit|Cocoa|IOKit|CoreAudio|kAudioUnitSubType|REX_PLATFORM_MAC|'
+        r'textureCompressionBC|VK_FORMAT_BC|SDL_main|MoltenVK|vulkan_moltenvk)',
+        re.IGNORECASE
+    )
+    out.append('\n===== GREP: SDK (src/, include/, cmake/) =====')
+    for base, subdirs in ((SDK, ('src', 'include', 'cmake')), (PC / 'app', ('src',))):
+        for sub in subdirs:
+            d = base / sub
+            if not d.is_dir():
+                continue
+            for f in sorted(d.rglob('*')):
+                if not f.is_file() or f.suffix not in ('.h', '.hpp', '.c', '.cpp', '.mm', '.m', '.inc', '.cmake', '.txt'):
+                    continue
+                for idx, line in enumerate(f.read_text(errors='replace').splitlines(), 1):
+                    if pattern.search(line):
+                        out.append(f'{base.name}/{f.relative_to(base)}:{idx}: {line.strip()[:160]}')
+
+    AUDIT_OUT.write_text('\n'.join(out) + '\n')
+    print(f'[AUDIT] Written {AUDIT_OUT} ({AUDIT_OUT.stat().st_size / 1024:.1f} KB)', flush=True)
 
 
 def build_manifest():
@@ -204,7 +270,6 @@ def package_ipa(moltenvk_fw):
     for rpath in ('@executable_path/Frameworks', '@executable_path/Frameworks/MoltenVK.framework'):
         subprocess.run(['install_name_tool', '-add_rpath', rpath, str(target_exe)], env=ENV, check=False)
 
-    # Вшиваем нативный динамический MoltenVK.framework (ios-arm64)
     shutil.copytree(moltenvk_fw, frameworks / 'MoltenVK.framework', dirs_exist_ok=True)
 
     for lib in binaries.rglob('*.dylib'):
@@ -213,6 +278,7 @@ def package_ipa(moltenvk_fw):
         dst = frameworks / lib.name
         shutil.copy2(lib, dst)
         strip_binary(dst)
+        subprocess.run(['install_name_tool', '-id', f'@rpath/{lib.name}', str(dst)], env=ENV, check=False)
 
     if (binaries / 'defaults').is_dir():
         shutil.copytree(binaries / 'defaults', app_dir / 'defaults', dirs_exist_ok=True)
@@ -269,11 +335,8 @@ def package_ipa(moltenvk_fw):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
+    parser.add_argument('--audit-only', action='store_true')
     args = parser.parse_args()
-
-    prepare_game_files()
-    best_cpu = detect_best_apple_cpu()
-    moltenvk_fw = fetch_moltenvk_ios()
 
     checkout(MACOS_PORT, 'https://github.com/QRMods/naruto-rise-macos.git')
     sources = json.loads((MACOS_PORT / 'sources.json').read_text())
@@ -282,6 +345,18 @@ def main():
     checkout(SDK, sources['sdk']['url'], sources['sdk']['commit'])
     checkout(PLUME, sources['plume']['url'], sources['plume']['commit'])
 
+    apply_patches(PC, sorted((MACOS_PORT / 'macos/patches/pc').glob('*.patch')))
+    apply_patches(SDK, [*sorted((PC / 'patches/sdk').glob('*.patch')),
+                        *sorted((MACOS_PORT / 'macos/patches/sdk').glob('*.patch'))])
+
+    if args.audit_only:
+        run_audit()
+        return
+
+    prepare_game_files()
+    best_cpu = detect_best_apple_cpu()
+    moltenvk_fw = fetch_moltenvk_ios()
+
     run('git', '-C', SDK, 'submodule', 'update', '--init', '--depth', '1', '--jobs', args.jobs)
     run('git', '-C', PC, 'submodule', 'update', '--init', '--depth', '1', '--jobs', args.jobs,
         *(f'tools/xenosrecomp/thirdparty/{n}' for n in ('dxc-bin', 'fmt', 'smol-v', 'xxHash', 'zstd')),
@@ -289,20 +364,28 @@ def main():
     run('git', '-C', PLUME, 'submodule', 'update', '--init', '--depth', '1', '--jobs', args.jobs,
         'contrib/volk', 'contrib/Vulkan-Headers', 'contrib/VulkanMemoryAllocator')
 
-    apply_patches(PC, sorted((MACOS_PORT / 'macos/patches/pc').glob('*.patch')))
-    apply_patches(SDK, [*sorted((PC / 'patches/sdk').glob('*.patch')),
-                        *sorted((MACOS_PORT / 'macos/patches/sdk').glob('*.patch'))])
-
-    # Накатываем iOS + A19 патчи (все изменения строго под TARGET_OS_IPHONE / if(IOS))
     apply_ios_patches(ROOT, PC, SDK, PLUME)
 
-    gen = ['-G', 'Ninja'] if shutil.which('ninja') else []
+    has_ninja = bool(shutil.which('ninja'))
+    gen = ['-G', 'Ninja'] if has_ninja else []
+    ninja_keep = ['--', '-k', '0'] if has_ninja else []
 
-    # 1. HOST (macOS ARM64): rexglue codegen + spirv-val (пропускаем, если поднято из кэша)
+    ccache_flags = []
+    if shutil.which('ccache'):
+        ccache_flags = [
+            '-DCMAKE_C_COMPILER_LAUNCHER=ccache',
+            '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache',
+            '-DCMAKE_OBJC_COMPILER_LAUNCHER=ccache',
+            '-DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache',
+        ]
+        print('[CACHE] ccache enabled', flush=True)
+
+    # 1. HOST (macOS ARM64): rexglue codegen + spirv-val
     rexglue_bin = BUILD / 'sdk-host-install/bin/rexglue'
     if not rexglue_bin.is_file():
         run('cmake', *gen, '-S', SDK, '-B', BUILD / 'sdk-host', '-DCMAKE_BUILD_TYPE=Release',
-            '-DCMAKE_OSX_ARCHITECTURES=arm64', f'-DCMAKE_INSTALL_PREFIX={BUILD / "sdk-host-install"}',
+            '-DCMAKE_OSX_ARCHITECTURES=arm64', *ccache_flags,
+            f'-DCMAKE_INSTALL_PREFIX={BUILD / "sdk-host-install"}',
             f'-DCPM_SOURCE_CACHE={BUILD / "dependencies"}', '-DREXGLUE_ENABLE_TRACY=OFF',
             '-DREXGLUE_ENABLE_FIDELITYFX=OFF', '-DREXGLUE_ENABLE_PERF_COUNTERS=OFF')
         run('cmake', '--build', BUILD / 'sdk-host', '--target', 'install', '--parallel', args.jobs)
@@ -316,7 +399,8 @@ def main():
     if not validator.is_file():
         spirv = SDK / 'thirdparty'
         run('cmake', *gen, '-S', spirv / 'spirv-tools', '-B', BUILD / 'spirv-tools', '-DCMAKE_BUILD_TYPE=Release',
-            '-DCMAKE_OSX_ARCHITECTURES=arm64', f'-DSPIRV-Headers_SOURCE_DIR={spirv / "spirv-headers"}',
+            '-DCMAKE_OSX_ARCHITECTURES=arm64', *ccache_flags,
+            f'-DSPIRV-Headers_SOURCE_DIR={spirv / "spirv-headers"}',
             '-DSPIRV_SKIP_TESTS=ON', '-DSPIRV_WERROR=OFF')
         run('cmake', '--build', BUILD / 'spirv-tools', '--target', 'spirv-val', '--parallel', args.jobs)
     else:
@@ -336,6 +420,7 @@ def main():
         '-DCMAKE_OSX_DEPLOYMENT_TARGET=18.0',
         '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY',
         '-DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO',
+        *ccache_flags,
         f'-DCMAKE_C_FLAGS_RELEASE={opt_c}',
         f'-DCMAKE_CXX_FLAGS_RELEASE={opt_cxx}',
         '-DCMAKE_EXE_LINKER_FLAGS_RELEASE=-flto=thin -Wl,-dead_strip',
@@ -343,13 +428,13 @@ def main():
         f'-DCMAKE_FRAMEWORK_PATH={moltenvk_fw.parent}',
     ]
 
-    # 3. Кросс-компиляция SDK под iOS
+    # 3. Кросс-компиляция SDK под iOS (-k 0 выведет все ошибки за один прогон)
     run('cmake', *gen, '-S', SDK, '-B', BUILD / 'sdk-ios', '-DCMAKE_BUILD_TYPE=Release',
         *ios_flags, f'-DCMAKE_INSTALL_PREFIX={BUILD / "sdk-ios-install"}',
         f'-DCPM_SOURCE_CACHE={BUILD / "dependencies"}', '-DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON',
         '-DREXGLUE_ENABLE_TRACY=OFF', '-DREXGLUE_ENABLE_FIDELITYFX=OFF',
         '-DREXGLUE_ENABLE_PERF_COUNTERS=OFF')
-    run('cmake', '--build', BUILD / 'sdk-ios', '--target', 'install', '--parallel', args.jobs)
+    run('cmake', '--build', BUILD / 'sdk-ios', '--target', 'install', '--parallel', args.jobs, *ninja_keep)
 
     # 4. Кросс-компиляция игры и гостевых модулей под iOS
     run('cmake', *gen, '-S', PC / 'app', '-B', BUILD / 'app-ios', '-DCMAKE_BUILD_TYPE=Release',
@@ -360,7 +445,7 @@ def main():
 
     modules = sorted(f'narutorise_{f.name}' for f in (PC / 'app/generated').iterdir()
                      if f.name != 'default' and (f / 'sources.cmake').is_file())
-    run('cmake', '--build', BUILD / 'app-ios', '--target', 'narutorise', *modules, '--parallel', args.jobs)
+    run('cmake', '--build', BUILD / 'app-ios', '--target', 'narutorise', *modules, '--parallel', args.jobs, *ninja_keep)
 
     package_ipa(moltenvk_fw)
 
