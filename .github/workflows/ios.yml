@@ -47,12 +47,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           AUDIT_ONLY: ${{ inputs.audit_only }}
         run: |
-          flag=$(printf '%s' "$AUDIT_ONLY" | tr '[:upper:]' '[:lower:]')
-          if [ "$flag" = "true" ]; then
-            python3 build_ios.py --audit-only
-          else
-            python3 build_ios.py
-          fi
+          python3 -u build_ios.py $( [ "$AUDIT_ONLY" = "true" ] && echo "--audit-only" )
+          ls -la dist || true
 
       - name: Check Host Tools Ready
         id: check_host
