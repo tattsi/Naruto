@@ -178,34 +178,51 @@ def run_audit():
         if len(lines) > max_lines:
             out.append(f'... <truncated {len(lines) - max_lines} lines>')
 
+    dump_file('App home_button_mac.mm', PC / 'app/src/menu/home_button_mac.mm')
+    dump_file('App formats.h', PC / 'app/src/gpu/backend/vulkan/formats.h')
     dump_file('SDK CMakeLists.txt', SDK / 'CMakeLists.txt')
     dump_file('SDK thirdparty/CMakeLists.txt', SDK / 'thirdparty/CMakeLists.txt')
-    for p in sorted(SDK.rglob('platform.h'))[:2]:
-        dump_file(f'SDK {p.relative_to(SDK)}', p)
     dump_file('Plume plume_apple.mm', PLUME / 'plume_apple.mm')
     dump_file('App app_entry.cpp', PC / 'app/src/app_entry.cpp')
-    dump_file('App shader-cache.cmake', PC / 'tools/native-renderer/shader-cache.cmake')
-
-    pattern = re.compile(
-        r'(AppKit|Cocoa|IOKit|CoreAudio|kAudioUnitSubType|REX_PLATFORM_MAC|'
-        r'textureCompressionBC|VK_FORMAT_BC|SDL_main|MoltenVK|vulkan_moltenvk)',
-        re.IGNORECASE
-    )
-    out.append('\n===== GREP: SDK (src/, include/, cmake/) =====')
-    for base, subdirs in ((SDK, ('src', 'include', 'cmake')), (PC / 'app', ('src',))):
-        for sub in subdirs:
-            d = base / sub
-            if not d.is_dir():
-                continue
-            for f in sorted(d.rglob('*')):
-                if not f.is_file() or f.suffix not in ('.h', '.hpp', '.c', '.cpp', '.mm', '.m', '.inc', '.cmake', '.txt'):
-                    continue
-                for idx, line in enumerate(f.read_text(errors='replace').splitlines(), 1):
-                    if pattern.search(line):
-                        out.append(f'{base.name}/{f.relative_to(base)}:{idx}: {line.strip()[:160]}')
 
     AUDIT_OUT.write_text('\n'.join(out) + '\n')
     print(f'[AUDIT] Written {AUDIT_OUT} ({AUDIT_OUT.stat().st_size / 1024:.1f} KB)', flush=True)
+
+
+def build_host_shader_tools(gen, ccache_flags, jobs):
+    """Собирает shader_compress и smolv_encode как хостовые macOS-утилиты для шага шейдер-кэша."""
+    src_dir = BUILD / 'host-shader-tools-src'
+    build_dir = BUILD / 'host-shader-tools'
+    compress_bin = build_dir / 'shader_compress'
+    smolv_bin = build_dir / 'smolv_encode'
+    if compress_bin.is_file() and smolv_bin.is_file():
+        return compress_bin, smolv_bin
+
+    tools = (PC / 'tools/native-renderer').as_posix()
+    thirdparty = (PC / 'tools/xenosrecomp/thirdparty').as_posix()
+    src_dir.mkdir(parents=True, exist_ok=True)
+    (src_dir / 'CMakeLists.txt').write_text(
+        'cmake_minimum_required(VERSION 3.25)\n'
+        'project(HostShaderTools LANGUAGES C CXX)\n'
+        'set(CMAKE_CXX_STANDARD 23)\n'
+        'set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)\n'
+        'set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)\n'
+        'set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)\n'
+        'set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)\n'
+        'set(ZSTD_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)\n'
+        'set(ZSTD_BUILD_DICTBUILDER OFF CACHE BOOL "" FORCE)\n'
+        'set(ZSTD_MULTITHREAD_SUPPORT OFF CACHE BOOL "" FORCE)\n'
+        'set(ZSTD_LEGACY_SUPPORT OFF CACHE BOOL "" FORCE)\n'
+        f'add_subdirectory("{thirdparty}/zstd/build/cmake" zstd)\n'
+        f'add_executable(shader_compress "{tools}/shader-compress.cpp")\n'
+        'target_link_libraries(shader_compress PRIVATE libzstd_static)\n'
+        f'add_executable(smolv_encode "{tools}/smolv-encode.cpp" "{thirdparty}/smol-v/source/smolv.cpp")\n'
+        f'target_include_directories(smolv_encode PRIVATE "{thirdparty}/smol-v/source")\n'
+    )
+    run('cmake', *gen, '-S', src_dir, '-B', build_dir, '-DCMAKE_BUILD_TYPE=Release',
+        '-DCMAKE_OSX_ARCHITECTURES=arm64', *ccache_flags)
+    run('cmake', '--build', build_dir, '--parallel', jobs)
+    return compress_bin, smolv_bin
 
 
 def build_manifest():
@@ -380,7 +397,7 @@ def main():
         ]
         print('[CACHE] ccache enabled', flush=True)
 
-    # 1. HOST (macOS ARM64): rexglue codegen + spirv-val
+    # 1. HOST (macOS ARM64): rexglue codegen + spirv-val + shader tools
     rexglue_bin = BUILD / 'sdk-host-install/bin/rexglue'
     if not rexglue_bin.is_file():
         run('cmake', *gen, '-S', SDK, '-B', BUILD / 'sdk-host', '-DCMAKE_BUILD_TYPE=Release',
@@ -406,6 +423,8 @@ def main():
     else:
         print(f'[CACHE] Reusing host spirv-val: {validator}', flush=True)
 
+    host_compress, host_smolv = build_host_shader_tools(gen, ccache_flags, args.jobs)
+
     # 2. TARGET (iOS ARM64 / A19)
     opt_c = (
         f'-O3 -flto=thin -mcpu={best_cpu} -fomit-frame-pointer '
@@ -428,12 +447,12 @@ def main():
         f'-DCMAKE_FRAMEWORK_PATH={moltenvk_fw.parent}',
     ]
 
-    # 3. Кросс-компиляция SDK под iOS (-k 0 выведет все ошибки за один прогон)
+    # 3. Кросс-компиляция SDK под iOS (без хостовых CLI-утилит и десктопного MoltenVK)
     run('cmake', *gen, '-S', SDK, '-B', BUILD / 'sdk-ios', '-DCMAKE_BUILD_TYPE=Release',
         *ios_flags, f'-DCMAKE_INSTALL_PREFIX={BUILD / "sdk-ios-install"}',
         f'-DCPM_SOURCE_CACHE={BUILD / "dependencies"}', '-DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON',
-        '-DREXGLUE_ENABLE_TRACY=OFF', '-DREXGLUE_ENABLE_FIDELITYFX=OFF',
-        '-DREXGLUE_ENABLE_PERF_COUNTERS=OFF')
+        '-DREXGLUE_BUILD_TOOLS=OFF', '-DREXGLUE_ENABLE_TRACY=OFF',
+        '-DREXGLUE_ENABLE_FIDELITYFX=OFF', '-DREXGLUE_ENABLE_PERF_COUNTERS=OFF')
     run('cmake', '--build', BUILD / 'sdk-ios', '--target', 'install', '--parallel', args.jobs, *ninja_keep)
 
     # 4. Кросс-компиляция игры и гостевых модулей под iOS
@@ -441,7 +460,10 @@ def main():
         *ios_flags, f'-DCMAKE_PREFIX_PATH={BUILD / "sdk-ios-install"}',
         '-DNARUTORISE_NATIVE_RENDERER_BOOTSTRAP=ON', f'-DNATIVE_RENDERER_PLUME_SOURCE={PLUME}',
         f'-DNARUTORISE_GAME_DIR={GAME_DIR}', f'-DNARUTORISE_SHADER_STORE={BUILD / "shader-store"}',
-        f'-DNARUTORISE_SPIRV_VAL={validator}', '-DNARUTORISE_ENABLE_SENTRY=OFF')
+        f'-DNARUTORISE_SPIRV_VAL={validator}',
+        f'-DNARUTORISE_HOST_SHADER_COMPRESS={host_compress}',
+        f'-DNARUTORISE_HOST_SMOLV_ENCODE={host_smolv}',
+        '-DNARUTORISE_ENABLE_SENTRY=OFF')
 
     modules = sorted(f'narutorise_{f.name}' for f in (PC / 'app/generated').iterdir()
                      if f.name != 'default' and (f / 'sources.cmake').is_file())
