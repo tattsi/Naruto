@@ -47,7 +47,17 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           AUDIT_ONLY: ${{ inputs.audit_only }}
         run: |
-          python3 -u build_ios.py $( [ "$AUDIT_ONLY" = "true" ] && echo "--audit-only" )
+          echo "=== GIT / FILE CHECK ==="
+          git rev-parse --short HEAD || true
+          ls -la build_ios.py ios_patcher.py || true
+          tail -n 15 build_ios.py || true
+          echo "=== RUN BUILD ==="
+          flag=$(printf '%s' "$AUDIT_ONLY" | tr '[:upper:]' '[:lower:]')
+          if [ "$flag" = "true" ]; then
+            python3 -u build_ios.py --audit-only
+          else
+            python3 -u build_ios.py
+          fi
           ls -la dist || true
 
       - name: Check Host Tools Ready
