@@ -280,10 +280,10 @@ def build_ios_icons(app_dir: Path):
 
 def find_built_executable(binaries: Path) -> Path:
     candidates = [
-        binaries / 'narutorise',
-        binaries / 'Release-iphoneos/narutorise',
         binaries / 'narutorise.app/narutorise',
         binaries / 'Release-iphoneos/narutorise.app/narutorise',
+        binaries / 'narutorise',
+        binaries / 'Release-iphoneos/narutorise',
     ]
     for p in candidates:
         if p.is_file():
@@ -294,8 +294,32 @@ def find_built_executable(binaries: Path) -> Path:
     raise RuntimeError('Бинарник narutorise не найден после сборки!')
 
 
+def fix_macho_deps(binary: Path, bundled_dylibs: set[str], is_dylib: bool = False):
+    """Переписывает абсолютные пути раннера в Mach-O бинарниках и dylib на @rpath/... для запуска на iPhone."""
+    if is_dylib:
+        subprocess.run(['install_name_tool', '-id', f'@rpath/{binary.name}', str(binary)], env=ENV, check=False)
+    for rpath in ('@executable_path/Frameworks', '@executable_path/Frameworks/MoltenVK.framework', '@loader_path'):
+        subprocess.run(['install_name_tool', '-add_rpath', rpath, str(binary)], env=ENV, check=False)
+    out = subprocess.check_output(['otool', '-L', str(binary)], env=ENV, text=True)
+    for line in out.splitlines()[1:]:
+        dep = line.strip().split(' (', 1)[0]
+        if not dep or dep.startswith(('/usr/lib/', '/System/Library/')):
+            continue
+        dep_name = Path(dep).name
+        if is_dylib and dep_name == binary.name:
+            continue
+        if dep_name in bundled_dylibs and dep != f'@rpath/{dep_name}':
+            subprocess.run(['install_name_tool', '-change', dep, f'@rpath/{dep_name}', str(binary)], env=ENV, check=False)
+        elif 'moltenvk' in dep_name.lower() and dep != '@rpath/MoltenVK.framework/MoltenVK':
+            subprocess.run(
+                ['install_name_tool', '-change', dep, '@rpath/MoltenVK.framework/MoltenVK', str(binary)],
+                env=ENV, check=False
+            )
+
+
 def package_ipa(moltenvk_fw):
     binaries = BUILD / 'app-ios'
+    sdk_ios_install = BUILD / 'sdk-ios-install'
     payload = BUILD / 'Payload'
     app_dir = payload / 'NarutoRise.app'
     frameworks = app_dir / 'Frameworks'
@@ -307,18 +331,48 @@ def package_ipa(moltenvk_fw):
     target_exe = app_dir / 'narutorise'
     shutil.copy2(exe, target_exe)
     strip_binary(target_exe)
-    for rpath in ('@executable_path/Frameworks', '@executable_path/Frameworks/MoltenVK.framework'):
-        subprocess.run(['install_name_tool', '-add_rpath', rpath, str(target_exe)], env=ENV, check=False)
 
+    # Копируем MoltenVK.framework
     shutil.copytree(moltenvk_fw, frameworks / 'MoltenVK.framework', dirs_exist_ok=True)
 
-    for lib in binaries.rglob('*.dylib'):
-        if 'moltenvk' in lib.name.lower() or 'CMakeFiles' in lib.parts:
+    # Собираем ВСЕ .dylib из app-ios, sdk-ios-install и sdk/out/ios-arm64 (librexruntime, librexgpu-xenos, модули игры)
+    bundled_dylibs: set[str] = set()
+    search_roots = [binaries, sdk_ios_install, SDK / 'out/ios-arm64']
+    for root_dir in search_roots:
+        if not root_dir.is_dir():
             continue
-        dst = frameworks / lib.name
-        shutil.copy2(lib, dst)
-        strip_binary(dst)
-        subprocess.run(['install_name_tool', '-id', f'@rpath/{lib.name}', str(dst)], env=ENV, check=False)
+        for lib in root_dir.rglob('*.dylib'):
+            if lib.is_symlink() or not lib.is_file():
+                continue
+            if 'moltenvk' in lib.name.lower() or 'CMakeFiles' in lib.parts:
+                continue
+            if lib.name in bundled_dylibs:
+                continue
+            dst = frameworks / lib.name
+            shutil.copy2(lib, dst)
+            strip_binary(dst)
+            bundled_dylibs.add(lib.name)
+            print(f'[IPA] Bundled dylib: {lib.name}', flush=True)
+
+    # Переписываем rpath и зависимости на @rpath/...
+    for dylib_name in sorted(bundled_dylibs):
+        fix_macho_deps(frameworks / dylib_name, bundled_dylibs, is_dylib=True)
+    fix_macho_deps(target_exe, bundled_dylibs, is_dylib=False)
+
+    print('[IPA] Final otool -L narutorise:', flush=True)
+    print(subprocess.check_output(['otool', '-L', str(target_exe)], env=ENV, text=True), flush=True)
+
+    # Копируем ресурсы, которые CMake сложил рядом с бинарником (в narutorise.app/ или build/app-ios/)
+    skip_names = {'narutorise', 'Info.plist', 'Frameworks', '_CodeSignature', 'PkgInfo'}
+    if exe.parent.name.endswith('.app'):
+        for item in exe.parent.iterdir():
+            if item.name in skip_names:
+                continue
+            dst = app_dir / item.name
+            if item.is_dir():
+                shutil.copytree(item, dst, dirs_exist_ok=True)
+            elif item.is_file() and item.suffix != '.dylib':
+                shutil.copy2(item, dst)
 
     if (binaries / 'defaults').is_dir():
         shutil.copytree(binaries / 'defaults', app_dir / 'defaults', dirs_exist_ok=True)
@@ -344,6 +398,7 @@ def package_ipa(moltenvk_fw):
         'CFBundleVersion': '1',
         'LSRequiresIPhoneOS': True,
         'MinimumOSVersion': '18.0',
+        'UILaunchScreen': {},
         'UIRequiredDeviceCapabilities': ['arm64', 'metal'],
         'UIFileSharingEnabled': True,
         'LSSupportsOpeningDocumentsInPlace': True,
