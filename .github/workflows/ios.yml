@@ -2,6 +2,11 @@ name: Build Naruto Rise iOS (A19)
 
 on:
   workflow_dispatch:
+    inputs:
+      audit_only:
+        description: 'Только быстрая разведка кода (~40 сек, без компиляции)'
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -10,11 +15,13 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Install Ninja
-        run: brew install ninja
+      - name: Install Ninja & ccache
+        if: ${{ !inputs.audit_only }}
+        run: brew install ninja ccache
 
-      - name: Restore Cache
-        id: cache
+      - name: Restore Host Tools Cache
+        id: host_cache
+        if: ${{ !inputs.audit_only }}
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -22,13 +29,40 @@ jobs:
             build-ios/moltenvk
             build-ios/sdk-host-install
             build-ios/spirv-tools/tools/spirv-val
-          key: ${{ runner.os }}-naruto-ios-v2
+          key: ${{ runner.os }}-naruto-host-v3
+
+      - name: Restore ccache
+        if: ${{ !inputs.audit_only }}
+        uses: actions/cache/restore@v4
+        with:
+          path: build-ios/ccache
+          key: ${{ runner.os }}-naruto-ccache-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-naruto-ccache-
 
       - name: Build optimized A19 IPA
-        run: python3 build_ios.py
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ inputs.audit_only }}" = "true" ]; then
+            python3 build_ios.py --audit-only
+          else
+            python3 build_ios.py
+          fi
 
-      - name: Save Cache (always)
-        if: always() && steps.cache.outputs.cache-hit != 'true'
+      - name: Check Host Tools Ready
+        id: check_host
+        if: always() && !inputs.audit_only
+        run: |
+          if [ -f build-ios/sdk-host-install/bin/rexglue ] && [ -f build-ios/spirv-tools/tools/spirv-val ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -d build-ios/ccache ]; then
+            echo "has_ccache=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save Host Tools Cache
+        if: always() && steps.host_cache.outputs.cache-hit != 'true' && steps.check_host.outputs.ready == 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -36,9 +70,24 @@ jobs:
             build-ios/moltenvk
             build-ios/sdk-host-install
             build-ios/spirv-tools/tools/spirv-val
-          key: ${{ runner.os }}-naruto-ios-v2
+          key: ${{ runner.os }}-naruto-host-v3
+
+      - name: Save ccache
+        if: always() && steps.check_host.outputs.has_ccache == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build-ios/ccache
+          key: ${{ runner.os }}-naruto-ccache-${{ github.run_id }}
+
+      - name: Upload Audit Report
+        if: ${{ inputs.audit_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-audit-report
+          path: dist/ios_audit.txt
 
       - name: Upload IPA
+        if: ${{ !inputs.audit_only }}
         uses: actions/upload-artifact@v4
         with:
           name: NarutoRise-A19-iOS
