@@ -22,6 +22,7 @@ jobs:
             build-ios/sdk-host-install
             build-ios/spirv-tools/tools/spirv-val
           key: ${{ runner.os }}-naruto-ios-v2
+          save-always: true
 
       - name: Build optimized A19 IPA
         run: python3 build_ios.py
