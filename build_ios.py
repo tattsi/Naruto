@@ -11,6 +11,8 @@ import tarfile
 import urllib.request
 import zipfile
 
+from ios_patcher import apply_ios_patches
+
 ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / 'build-ios'
 MACOS_PORT = BUILD / 'naruto-rise-macos'
@@ -48,11 +50,9 @@ def detect_best_apple_cpu():
 
 
 def prepare_game_files():
-    """Подхватывает default.xex, AI2C.dll, xeshader.sdb прямо из корня репо (или game/)."""
     GAME_DIR.mkdir(parents=True, exist_ok=True)
-    search_dirs = [ROOT, ROOT / 'game']
     copied = []
-    for d in search_dirs:
+    for d in (ROOT, ROOT / 'game'):
         if not d.is_dir():
             continue
         for p in d.iterdir():
@@ -64,15 +64,25 @@ def prepare_game_files():
     print(f'[GAME] Prepared files: {sorted(set(copied))}', flush=True)
 
 
+def find_dynamic_moltenvk_ios():
+    """Находит именно ДИНАМИЧЕСКИЙ MoltenVK.framework под ios-arm64 (не static и не simulator)."""
+    for fw in MOLTENVK_DIR.rglob('MoltenVK.framework'):
+        posix = fw.as_posix().lower()
+        if 'ios-arm64' not in posix or 'simulator' in posix or 'static' in posix:
+            continue
+        binary = fw / 'MoltenVK'
+        if not binary.is_file():
+            continue
+        info = subprocess.check_output(['file', str(binary)], text=True)
+        if 'dynamically linked shared library' in info:
+            return fw
+    return None
+
+
 def fetch_moltenvk_ios():
-    """Скачивает свежий официальный MoltenVK.framework для ios-arm64."""
-    existing = next(
-        (p for p in MOLTENVK_DIR.rglob('MoltenVK.framework')
-         if 'ios-arm64' in p.as_posix() and 'simulator' not in p.as_posix()),
-        None
-    )
+    existing = find_dynamic_moltenvk_ios()
     if existing:
-        print(f'[MoltenVK] Cached: {existing}', flush=True)
+        print(f'[MoltenVK] Cached dynamic framework: {existing}', flush=True)
         return existing
 
     MOLTENVK_DIR.mkdir(parents=True, exist_ok=True)
@@ -88,7 +98,7 @@ def fetch_moltenvk_ios():
     if not asset:
         asset = next((a for a in assets if a['name'] == 'MoltenVK-all.tar'), None)
     if not asset:
-        raise RuntimeError('Не найден архив MoltenVK-ios.tar в релизах KhronosGroup/MoltenVK')
+        raise RuntimeError('Не найден MoltenVK-ios.tar / MoltenVK-all.tar в релизах KhronosGroup/MoltenVK')
 
     tar_path = MOLTENVK_DIR / asset['name']
     print(f'[MoltenVK] Downloading {asset["browser_download_url"]}', flush=True)
@@ -98,14 +108,10 @@ def fetch_moltenvk_ios():
         tf.extractall(MOLTENVK_DIR)
     tar_path.unlink(missing_ok=True)
 
-    fw = next(
-        (p for p in MOLTENVK_DIR.rglob('MoltenVK.framework')
-         if 'ios-arm64' in p.as_posix() and 'simulator' not in p.as_posix()),
-        None
-    )
+    fw = find_dynamic_moltenvk_ios()
     if not fw:
-        raise RuntimeError('MoltenVK.framework (ios-arm64) не найден после распаковки')
-    print(f'[MoltenVK] Ready: {fw}', flush=True)
+        raise RuntimeError('Динамический ios-arm64 MoltenVK.framework не найден после распаковки!')
+    print(f'[MoltenVK] Ready dynamic framework: {fw}', flush=True)
     return fw
 
 
@@ -166,6 +172,21 @@ def strip_binary(path):
     subprocess.run(['strip', '-x', str(path)], env=ENV, check=False)
 
 
+def build_ios_icons(app_dir: Path):
+    """Если в корне репо лежит icon.png или icon.jpg — нарезает iOS AppIcon через sips."""
+    src = next((ROOT / f'icon.{ext}' for ext in ('png', 'jpg', 'jpeg') if (ROOT / f'icon.{ext}').is_file()), None)
+    if not src:
+        return []
+    generated = []
+    for name, px in (('AppIcon60x60@2x.png', 120), ('AppIcon60x60@3x.png', 180), ('AppIcon76x76@2x.png', 152)):
+        out = app_dir / name
+        subprocess.run(['sips', '-s', 'format', 'png', '-z', str(px), str(px), str(src), '--out', str(out)],
+                       env=ENV, check=True, stdout=subprocess.DEVNULL)
+        generated.append(name)
+    print(f'[ICON] Generated iOS icons from {src.name}', flush=True)
+    return generated
+
+
 def package_ipa(moltenvk_fw):
     binaries = BUILD / 'app-ios'
     payload = BUILD / 'Payload'
@@ -180,15 +201,12 @@ def package_ipa(moltenvk_fw):
     target_exe = app_dir / 'narutorise'
     shutil.copy2(exe, target_exe)
     strip_binary(target_exe)
-    subprocess.run(
-        ['install_name_tool', '-add_rpath', '@executable_path/Frameworks', str(target_exe)],
-        env=ENV, check=False
-    )
+    for rpath in ('@executable_path/Frameworks', '@executable_path/Frameworks/MoltenVK.framework'):
+        subprocess.run(['install_name_tool', '-add_rpath', rpath, str(target_exe)], env=ENV, check=False)
 
-    # Вшиваем нативный iOS MoltenVK.framework
+    # Вшиваем нативный динамический MoltenVK.framework (ios-arm64)
     shutil.copytree(moltenvk_fw, frameworks / 'MoltenVK.framework', dirs_exist_ok=True)
 
-    # Копируем гостевые модули (.dylib), кроме macOS-версии MoltenVK если вдруг попалась
     for lib in binaries.rglob('*.dylib'):
         if 'moltenvk' in lib.name.lower():
             continue
@@ -199,7 +217,6 @@ def package_ipa(moltenvk_fw):
     if (binaries / 'defaults').is_dir():
         shutil.copytree(binaries / 'defaults', app_dir / 'defaults', dirs_exist_ok=True)
 
-    # Конфиг под A19: ровные 60 FPS + VSync без лишнего троттлинга
     defaults_toml = app_dir / 'defaults/narutorise.toml'
     defaults_toml.parent.mkdir(parents=True, exist_ok=True)
     base_cfg = (PC / 'app/narutorise.toml').read_text() if (PC / 'app/narutorise.toml').is_file() else ''
@@ -207,6 +224,8 @@ def package_ipa(moltenvk_fw):
     defaults_toml.write_text(
         base_cfg + '\n' + macos_cfg + '\n# iOS A19 Tuning\nfps_limit = 60\nvsync = true\n'
     )
+
+    icon_files = build_ios_icons(app_dir)
 
     info = {
         'CFBundleIdentifier': 'local.narutorise.ios',
@@ -232,21 +251,10 @@ def package_ipa(moltenvk_fw):
             'UIInterfaceOrientationLandscapeLeft',
             'UIInterfaceOrientationLandscapeRight',
         ],
-        # Максимальный тюнинг MoltenVK под Apple GPU (A19)
-        'LSEnvironment': {
-            'MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS': '1',
-            'MVK_CONFIG_USE_MTLHEAP': '1',
-            'MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS': '0',
-            'MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS': '1',
-            'MVK_CONFIG_FAST_MATH_ENABLED': '1',
-            'MVK_CONFIG_FULL_IMAGE_VIEW_SWIZZLE': '0',
-            'MVK_CONFIG_PERFORMANCE_TRACKING': '0',
-            'MVK_CONFIG_LOG_LEVEL': '0',
-            'MVK_CONFIG_DEBUG': '0',
-            'MVK_CONFIG_RESUME_LOST_DEVICE': '1',
-            'MVK_CONFIG_DISPLAY_WATERMARK': '0',
-        },
     }
+    if icon_files:
+        info['CFBundleIcons'] = {'CFBundlePrimaryIcon': {'CFBundleIconFiles': icon_files}}
+
     with (app_dir / 'Info.plist').open('wb') as f:
         plistlib.dump(info, f)
 
@@ -267,7 +275,6 @@ def main():
     best_cpu = detect_best_apple_cpu()
     moltenvk_fw = fetch_moltenvk_ios()
 
-    # Выкачиваем обёртку macOS-порта и все апстримы
     checkout(MACOS_PORT, 'https://github.com/QRMods/naruto-rise-macos.git')
     sources = json.loads((MACOS_PORT / 'sources.json').read_text())
     checkout(PC, sources['pc']['url'], sources['pc']['commit'])
@@ -286,30 +293,41 @@ def main():
     apply_patches(SDK, [*sorted((PC / 'patches/sdk').glob('*.patch')),
                         *sorted((MACOS_PORT / 'macos/patches/sdk').glob('*.patch'))])
 
+    # Накатываем iOS + A19 патчи (все изменения строго под TARGET_OS_IPHONE / if(IOS))
+    apply_ios_patches(ROOT, PC, SDK, PLUME)
+
     gen = ['-G', 'Ninja'] if shutil.which('ninja') else []
 
-    # 1. HOST (macOS ARM64): rexglue codegen + spirv-val
-    run('cmake', *gen, '-S', SDK, '-B', BUILD / 'sdk-host', '-DCMAKE_BUILD_TYPE=Release',
-        '-DCMAKE_OSX_ARCHITECTURES=arm64', f'-DCMAKE_INSTALL_PREFIX={BUILD / "sdk-host-install"}',
-        f'-DCPM_SOURCE_CACHE={BUILD / "dependencies"}', '-DREXGLUE_ENABLE_TRACY=OFF',
-        '-DREXGLUE_ENABLE_FIDELITYFX=OFF', '-DREXGLUE_ENABLE_PERF_COUNTERS=OFF')
-    run('cmake', '--build', BUILD / 'sdk-host', '--target', 'install', '--parallel', args.jobs)
+    # 1. HOST (macOS ARM64): rexglue codegen + spirv-val (пропускаем, если поднято из кэша)
+    rexglue_bin = BUILD / 'sdk-host-install/bin/rexglue'
+    if not rexglue_bin.is_file():
+        run('cmake', *gen, '-S', SDK, '-B', BUILD / 'sdk-host', '-DCMAKE_BUILD_TYPE=Release',
+            '-DCMAKE_OSX_ARCHITECTURES=arm64', f'-DCMAKE_INSTALL_PREFIX={BUILD / "sdk-host-install"}',
+            f'-DCPM_SOURCE_CACHE={BUILD / "dependencies"}', '-DREXGLUE_ENABLE_TRACY=OFF',
+            '-DREXGLUE_ENABLE_FIDELITYFX=OFF', '-DREXGLUE_ENABLE_PERF_COUNTERS=OFF')
+        run('cmake', '--build', BUILD / 'sdk-host', '--target', 'install', '--parallel', args.jobs)
+    else:
+        print(f'[CACHE] Reusing host rexglue: {rexglue_bin}', flush=True)
 
-    run(BUILD / 'sdk-host-install/bin/rexglue', 'codegen', build_manifest(), cwd=PC / 'app')
+    run(rexglue_bin, 'codegen', build_manifest(), cwd=PC / 'app')
     (PC / 'app/generated/default/codegen.build.stamp').touch()
 
-    spirv = SDK / 'thirdparty'
-    run('cmake', *gen, '-S', spirv / 'spirv-tools', '-B', BUILD / 'spirv-tools', '-DCMAKE_BUILD_TYPE=Release',
-        '-DCMAKE_OSX_ARCHITECTURES=arm64', f'-DSPIRV-Headers_SOURCE_DIR={spirv / "spirv-headers"}',
-        '-DSPIRV_SKIP_TESTS=ON', '-DSPIRV_WERROR=OFF')
-    run('cmake', '--build', BUILD / 'spirv-tools', '--target', 'spirv-val', '--parallel', args.jobs)
     validator = BUILD / 'spirv-tools/tools/spirv-val'
+    if not validator.is_file():
+        spirv = SDK / 'thirdparty'
+        run('cmake', *gen, '-S', spirv / 'spirv-tools', '-B', BUILD / 'spirv-tools', '-DCMAKE_BUILD_TYPE=Release',
+            '-DCMAKE_OSX_ARCHITECTURES=arm64', f'-DSPIRV-Headers_SOURCE_DIR={spirv / "spirv-headers"}',
+            '-DSPIRV_SKIP_TESTS=ON', '-DSPIRV_WERROR=OFF')
+        run('cmake', '--build', BUILD / 'spirv-tools', '--target', 'spirv-val', '--parallel', args.jobs)
+    else:
+        print(f'[CACHE] Reusing host spirv-val: {validator}', flush=True)
 
-    # 2. TARGET (iOS ARM64 / A19): флаги компиляции и линковки
-    opt_flags = (
+    # 2. TARGET (iOS ARM64 / A19)
+    opt_c = (
         f'-O3 -flto=thin -mcpu={best_cpu} -fomit-frame-pointer '
         '-fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections -DNDEBUG'
     )
+    opt_cxx = f'{opt_c} -fvisibility-inlines-hidden'
     ios_flags = [
         '-DCMAKE_SYSTEM_NAME=iOS',
         '-DCMAKE_OSX_SYSROOT=iphoneos',
@@ -317,8 +335,8 @@ def main():
         '-DCMAKE_OSX_DEPLOYMENT_TARGET=18.0',
         '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY',
         '-DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO',
-        f'-DCMAKE_C_FLAGS_RELEASE={opt_flags}',
-        f'-DCMAKE_CXX_FLAGS_RELEASE={opt_flags}',
+        f'-DCMAKE_C_FLAGS_RELEASE={opt_c}',
+        f'-DCMAKE_CXX_FLAGS_RELEASE={opt_cxx}',
         '-DCMAKE_EXE_LINKER_FLAGS_RELEASE=-flto=thin -Wl,-dead_strip',
         '-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=-flto=thin -Wl,-dead_strip',
         f'-DCMAKE_FRAMEWORK_PATH={moltenvk_fw.parent}',
