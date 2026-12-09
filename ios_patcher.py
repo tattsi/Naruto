@@ -229,6 +229,21 @@ def patch_app_entry(pc: Path):
     patch_file(target, transform)
 
 
+def patch_home_button_mac(pc: Path):
+    """На iOS AppKit недоступен — отключаем код home_button_mac.mm под TARGET_OS_IPHONE."""
+    target = pc / 'app/src/menu/home_button_mac.mm'
+
+    def transform(text: str) -> str:
+        return (
+            '#include <TargetConditionals.h>\n'
+            '#if !TARGET_OS_IPHONE\n'
+            + text +
+            '\n#endif\n'
+        )
+
+    patch_file(target, transform)
+
+
 def patch_data_paths(pc: Path):
     target = pc / 'app/src/data_paths.cpp'
 
@@ -426,9 +441,45 @@ def patch_shader_cache(pc: Path):
     patch_file(target, transform, marker=CMAKE_MARKER)
 
 
+def _wrap_cmake_commands_if_not_ios(text: str, cmd_names: tuple[str, ...], keywords: tuple[str, ...]) -> str:
+    """Оборачивает команды CMake (с учётом вложенных скобок) в if(NOT IOS)...endif(), если в них есть keywords."""
+    cmd_re = re.compile(r'(?i)^\s*(?:' + '|'.join(re.escape(c) for c in cmd_names) + r')\s*\(')
+    lines = text.splitlines(keepends=True)
+    out = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if cmd_re.match(line):
+            depth = 0
+            buf = []
+            j = i
+            while j < len(lines):
+                cur = lines[j]
+                buf.append(cur)
+                for ch in cur:
+                    if ch == '(':
+                        depth += 1
+                    elif ch == ')':
+                        depth -= 1
+                j += 1
+                if depth <= 0:
+                    break
+            block = ''.join(buf)
+            if any(k in block for k in keywords):
+                out.append('if(NOT IOS)\n')
+                out.append(block)
+                if not block.endswith('\n'):
+                    out.append('\n')
+                out.append('endif()\n')
+                i = j
+                continue
+        out.append(line)
+        i += 1
+    return ''.join(out)
+
+
 def patch_sdk_ios(sdk: Path):
     """Отключает сборку десктопных vulkan-loader/moltenvk под iOS, разводит out/ios-arm64 и фиксит SDL/Vulkan."""
-    # 1. Изолируем output dir для iOS, чтобы не перезаписывать mac-arm64
     patch_file(
         sdk / 'CMakeLists.txt',
         lambda t: t.replace(
@@ -438,7 +489,6 @@ def patch_sdk_ios(sdk: Path):
         marker=CMAKE_MARKER
     )
 
-    # 2. Пропускаем vulkan-loader и moltenvk при кросс-компиляции под iOS
     def transform_thirdparty(text: str) -> str:
         text = text.replace(
             '    if(APPLE)\n        list(APPEND REQUIRED_SUBMODULES vulkan-loader moltenvk)\n    endif()',
@@ -452,18 +502,21 @@ def patch_sdk_ios(sdk: Path):
 
     patch_file(sdk / 'thirdparty/CMakeLists.txt', transform_thirdparty, marker=CMAKE_MARKER)
 
-    # 3. Не устанавливаем несуществующие на iOS таргеты MoltenVK::MoltenVK / Vulkan::Loader
     def transform_install(text: str) -> str:
-        return re.sub(
-            r'install\([^)]*?(?:MoltenVK::MoltenVK|Vulkan::Loader|MoltenVK_icd\.json|libvulkan)[^)]*\)',
-            lambda m: f'if(NOT IOS)\n{m.group(0)}\nendif()',
+        text = _wrap_cmake_commands_if_not_ios(
             text,
-            flags=re.DOTALL
+            cmd_names=('set_target_properties', 'get_target_property', 'set_property'),
+            keywords=('rexcodegen', 'rexglue'),
         )
+        text = _wrap_cmake_commands_if_not_ios(
+            text,
+            cmd_names=('install',),
+            keywords=('rexcodegen', 'rexglue', 'MoltenVK::MoltenVK', 'Vulkan::Loader', 'MoltenVK_icd.json', 'libvulkan'),
+        )
+        return text
 
-    patch_file(sdk / 'cmake/rexglue_install.cmake', transform_install, marker=CMAKE_MARKER)
+    patch_file(sdk / 'cmake/rexglue_install.cmake', transform_install, marker=f'{CMAKE_MARKER}_V2')
 
-    # 4. SDL3 video driver на iOS — uikit, а не cocoa
     def transform_sdl_ctx(text: str) -> str:
         header = '#if defined(__APPLE__)\n#include <TargetConditionals.h>\n#endif\n'
         return header + text.replace(
@@ -477,7 +530,6 @@ def patch_sdk_ios(sdk: Path):
 
     patch_file(sdk / 'src/ui/windowed_app_context_sdl.cpp', transform_sdl_ctx)
 
-    # 5. Прямой путь к MoltenVK.framework в vulkan_instance.cpp
     def transform_vk_inst(text: str) -> str:
         header = '#if defined(__APPLE__)\n#include <TargetConditionals.h>\n#endif\n'
         return header + text.replace(
@@ -491,7 +543,6 @@ def patch_sdk_ios(sdk: Path):
 
     patch_file(sdk / 'src/ui/vulkan/vulkan_instance.cpp', transform_vk_inst)
 
-    # 6. Поиск гостевых .dylib (libnarutorise_ai2c.dylib) внутри Frameworks/
     def transform_dynlib(text: str) -> str:
         old = (
             '    auto module_path = rex::filesystem::GetExecutableFolder() /\n'
@@ -535,18 +586,11 @@ def hook_ios_bootstrap(root: Path, pc: Path):
     patch_file(cmakelists, transform, marker=CMAKE_MARKER)
 
 
-def dump_home_button_info(pc: Path):
-    hb = pc / 'app/src/menu/home_button_mac.mm'
-    if hb.is_file():
-        print('===== INFO: app/src/menu/home_button_mac.mm =====', flush=True)
-        print(hb.read_text(errors='replace')[:4000], flush=True)
-        print('=================================================', flush=True)
-
-
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path):
     print('[PATCH] Applying iOS + Apple A19 patches...', flush=True)
     patch_platform_posix(pc)
     patch_app_entry(pc)
+    patch_home_button_mac(pc)
     patch_data_paths(pc)
     patch_fork_calls(pc)
     patch_plume(pc, plume)
@@ -554,4 +598,3 @@ def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path):
     patch_shader_cache(pc)
     patch_sdk_ios(sdk)
     hook_ios_bootstrap(root, pc)
-    dump_home_button_info(pc)
