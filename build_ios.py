@@ -254,8 +254,10 @@ def build_manifest():
             elif key == 'file_path':
                 line = 'file_path = ' + quote(GAME_DIR / Path(value(line)).name)
             lines.append(line)
+        content = '\n'.join(lines) + '\n'
+    (app / 'narutorise_manifest.toml').write_text(content)
     target = app / 'narutorise_manifest.ios.toml'
-    target.write_text('\n'.join(lines) + '\n')
+    target.write_text(content)
     return target
 
 
