@@ -65,13 +65,20 @@ jobs:
             python3 -u build_ios.py --audit-only
           else
             python3 -u build_ios.py 2>&1 | tee build.log || {
-              echo "================ FAILED TARGETS ================"
-              grep -nE -A 6 "(FAILED:|CMake Error|Undefined symbols|ld:)" build.log | head -n 80 || true
-              echo "================ UNIQUE ERRORS ================="
-              grep -E "(error:|fatal error:)" build.log | sort -u | head -n 40 || true
-              echo "================ TAIL OF LOG ==================="
-              tail -n 25 build.log || true
-              echo "================================================"
+              python3 - <<'PY' | tee short_error.txt
+          import re
+          lines = open('build.log', errors='replace').read().splitlines()
+          out = ['================ CLEAN ERROR SUMMARY ================']
+          for i, l in enumerate(lines):
+              if re.search(r'(^FAILED:|CMake Error|Undefined symbols|ld: symbol|error:|fatal error:|Error copying|RuntimeError:|FileNotFoundError:)', l):
+                  out.append(f'L{i+1}: ' + (l[:220] + ' ...[trimmed]' if len(l) > 220 else l))
+                  if 'Undefined symbols' in l or 'CMake Error' in l:
+                      for nxt in lines[i+1:i+15]:
+                          out.append('  ' + nxt[:220])
+          if len(out) == 1:
+              out.extend(lines[-30:])
+          print('\n'.join(out[:60]))
+          PY
               exit 1
             }
           fi
@@ -81,7 +88,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-error-log
-          path: build.log
+          path: |
+            short_error.txt
+            build.log
           if-no-files-found: ignore
 
       - name: Check Caches Ready
