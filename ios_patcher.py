@@ -7,6 +7,51 @@ import shutil
 MARKER = '/* NARUTO_IOS_A19_PATCHED */'
 CMAKE_MARKER = '# NARUTO_IOS_A19_PATCHED'
 
+MACH_VM_IOS_SHIM = r'''#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <mach/mach.h>
+#include <mach/vm_map.h>
+static inline kern_return_t mach_vm_region(
+    vm_map_t target_task, mach_vm_address_t* address, mach_vm_size_t* size,
+    vm_region_flavor_t flavor, vm_region_info_t info,
+    mach_msg_type_number_t* infoCnt, mach_port_t* object_name) {
+  vm_address_t addr = static_cast<vm_address_t>(*address);
+  vm_size_t sz = static_cast<vm_size_t>(*size);
+  kern_return_t kr = vm_region_64(target_task, &addr, &sz, flavor, info, infoCnt, object_name);
+  *address = static_cast<mach_vm_address_t>(addr);
+  *size = static_cast<mach_vm_size_t>(sz);
+  return kr;
+}
+static inline kern_return_t mach_vm_allocate(
+    vm_map_t target_task, mach_vm_address_t* address, mach_vm_size_t size, int flags) {
+  vm_address_t addr = static_cast<vm_address_t>(*address);
+  kern_return_t kr = vm_allocate(target_task, &addr, static_cast<vm_size_t>(size), flags);
+  *address = static_cast<mach_vm_address_t>(addr);
+  return kr;
+}
+static inline kern_return_t mach_vm_deallocate(
+    vm_map_t target_task, mach_vm_address_t address, mach_vm_size_t size) {
+  return vm_deallocate(target_task, static_cast<vm_address_t>(address), static_cast<vm_size_t>(size));
+}
+static inline kern_return_t mach_vm_protect(
+    vm_map_t target_task, mach_vm_address_t address, mach_vm_size_t size,
+    boolean_t set_maximum, vm_prot_t new_protection) {
+  return vm_protect(target_task, static_cast<vm_address_t>(address), static_cast<vm_size_t>(size),
+                    set_maximum, new_protection);
+}
+static inline kern_return_t mach_vm_read_overwrite(
+    vm_map_t target_task, mach_vm_address_t address, mach_vm_size_t size,
+    mach_vm_address_t data, mach_vm_size_t* outsize) {
+  vm_size_t out = 0;
+  kern_return_t kr = vm_read_overwrite(target_task, static_cast<vm_address_t>(address),
+                                       static_cast<vm_size_t>(size), static_cast<vm_address_t>(data), &out);
+  if (outsize) *outsize = static_cast<mach_vm_size_t>(out);
+  return kr;
+}
+#else
+#include <mach/mach_vm.h>
+#endif'''
+
 PLUME_IOS_UIKIT_IMPL = r'''
 #include "plume_apple.h"
 
@@ -142,18 +187,18 @@ def patch_file(path: Path, transform, marker=MARKER):
     if updated != text:
         path.write_text(f'{marker}\n{updated}')
         print(f'[PATCH][OK] {path.name}', flush=True)
+    else:
+        print(f'[PATCH][WARN] Pattern not matched in {path}', flush=True)
 
 
 def patch_platform_posix(pc: Path):
     target = pc / 'app/src/gpu/common/platform_posix.cpp'
 
     def transform(text: str) -> str:
-        text = text.replace(
-            '#include <mach/mach_vm.h>',
-            '#include <TargetConditionals.h>\n'
-            '#if !TARGET_OS_IPHONE\n'
-            '#include <mach/mach_vm.h>\n'
-            '#endif'
+        text = re.sub(
+            r'#\s*include\s*[<"]mach/mach_vm\.h[>"]',
+            lambda _: MACH_VM_IOS_SHIM,
+            text,
         )
         text = text.replace(
             'pthread_set_qos_class_self_np(priority == ThreadPriority::kLowest ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT, 0);',
@@ -165,21 +210,6 @@ def patch_platform_posix(pc: Path):
             '      priority == ThreadPriority::kLowest ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT, 0);\n'
             '#endif'
         )
-        old_vm = (
-            '  mach_vm_size_t read = 0;\n'
-            '  const kern_return_t result = mach_vm_read_overwrite(mach_task_self(), page, 1, mach_vm_address_t(&byte), &read);'
-        )
-        new_vm = (
-            '#if TARGET_OS_IPHONE\n'
-            '  vm_size_t read = 0;\n'
-            '  const kern_return_t result = vm_read_overwrite(mach_task_self(), vm_address_t(page), 1, vm_address_t(&byte), &read);\n'
-            '#else\n'
-            '  mach_vm_size_t read = 0;\n'
-            '  const kern_return_t result = mach_vm_read_overwrite(mach_task_self(), page, 1, mach_vm_address_t(&byte), &read);\n'
-            '#endif'
-        )
-        text = text.replace(old_vm, new_vm)
-
         old_loader = 'void PrepareVulkanLoader() {\n  static std::once_flag once;\n  std::call_once(once, [] {'
         new_loader = (
             'void PrepareVulkanLoader() {\n'
@@ -230,8 +260,12 @@ def patch_app_entry(pc: Path):
 
 
 def patch_home_button_mac(pc: Path):
-    """На iOS AppKit недоступен — отключаем код home_button_mac.mm под TARGET_OS_IPHONE."""
+    """На iOS AppKit недоступен — отключаем код home_button_mac.mm под TARGET_OS_IPHONE и логируем его сигнатуры."""
     target = pc / 'app/src/menu/home_button_mac.mm'
+    if target.is_file():
+        preview = [l for l in target.read_text(errors='replace').splitlines() if '(' in l and not l.strip().startswith('//')][:12]
+        if preview:
+            print('[PATCH][INFO] home_button_mac.mm signatures preview:\n  ' + '\n  '.join(preview), flush=True)
 
     def transform(text: str) -> str:
         return (
@@ -248,13 +282,6 @@ def patch_data_paths(pc: Path):
     target = pc / 'app/src/data_paths.cpp'
 
     def transform(text: str) -> str:
-        header_add = (
-            '#if defined(__APPLE__)\n'
-            '#include <TargetConditionals.h>\n'
-            '#include <cstdlib>\n'
-            '#endif\n'
-        )
-        text = header_add + text
         old_apple = (
             '#if defined(__APPLE__)\n'
             '    // In a macOS app bundle the executable is in Contents/MacOS; the defaults\n'
@@ -264,6 +291,14 @@ def patch_data_paths(pc: Path):
             '      paths.distribution_dir = paths.resources_dir =\n'
             '          paths.install_dir.parent_path() / "Resources";\n'
             '#endif'
+        )
+        if old_apple not in text:
+            return text
+        header_add = (
+            '#if defined(__APPLE__)\n'
+            '#include <TargetConditionals.h>\n'
+            '#include <cstdlib>\n'
+            '#endif\n'
         )
         new_apple = (
             '#if defined(__APPLE__)\n'
@@ -279,36 +314,46 @@ def patch_data_paths(pc: Path):
             '#endif\n'
             '#endif'
         )
-        return text.replace(old_apple, new_apple)
+        return header_add + text.replace(old_apple, new_apple)
 
     patch_file(target, transform)
 
 
 def patch_fork_calls(pc: Path):
-    """iOS SDK запрещает fork() на этапе компиляции (API_UNAVAILABLE(ios))."""
+    """iOS SDK запрещает fork() на этапе компиляции (API_UNAVAILABLE(ios)). Комментарии не трогаем."""
+    fork_repl = (
+        '([]() -> pid_t {\n'
+        '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+        '  return -1;\n'
+        '#else\n'
+        '  return ::fork();\n'
+        '#endif\n'
+        '}())'
+    )
     for rel in ('app/src/narutorise_app.h', 'app/src/diagnostics/supervisor.cpp'):
         target = pc / rel
 
         def transform(text: str) -> str:
-            if 'fork()' not in text:
+            changed = False
+            out_lines = []
+            for line in text.splitlines(keepends=True):
+                stripped = line.lstrip()
+                if stripped.startswith(('//', '/*', '*')):
+                    out_lines.append(line)
+                    continue
+                code, sep, comment = line.partition('//')
+                if re.search(r'\bfork\s*\(\s*\)', code):
+                    code = re.sub(r'\bfork\s*\(\s*\)', lambda _: fork_repl, code)
+                    changed = True
+                out_lines.append(code + sep + comment)
+            if not changed:
                 return text
             header = (
                 '#if defined(__APPLE__)\n'
                 '#include <TargetConditionals.h>\n'
                 '#endif\n'
             )
-            text = header + text
-            return re.sub(
-                r'\bfork\s*\(\s*\)',
-                '([]() -> pid_t {\n'
-                '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
-                '  return -1;\n'
-                '#else\n'
-                '  return ::fork();\n'
-                '#endif\n'
-                '}())',
-                text
-            )
+            return header + ''.join(out_lines)
 
         patch_file(target, transform)
 
@@ -441,8 +486,33 @@ def patch_shader_cache(pc: Path):
     patch_file(target, transform, marker=CMAKE_MARKER)
 
 
-def _wrap_cmake_commands_if_not_ios(text: str, cmd_names: tuple[str, ...], keywords: tuple[str, ...]) -> str:
-    """Оборачивает команды CMake (с учётом вложенных скобок) в if(NOT IOS)...endif(), если в них есть keywords."""
+def _count_cmake_parens(line: str) -> int:
+    """Считает баланс скобок в строке CMake, игнорируя строки в кавычках и #-комментарии."""
+    in_quote = False
+    escaped = False
+    delta = 0
+    for ch in line:
+        if escaped:
+            escaped = False
+            continue
+        if ch == '\\' and in_quote:
+            escaped = True
+            continue
+        if ch == '"':
+            in_quote = not in_quote
+            continue
+        if ch == '#' and not in_quote:
+            break
+        if not in_quote:
+            if ch == '(':
+                delta += 1
+            elif ch == ')':
+                delta -= 1
+    return delta
+
+
+def _wrap_cmake_commands_if_not_ios(text: str, cmd_names: tuple[str, ...], predicate) -> str:
+    """Оборачивает команды CMake в if(NOT IOS)...endif(), если predicate(block) истинен."""
     cmd_re = re.compile(r'(?i)^\s*(?:' + '|'.join(re.escape(c) for c in cmd_names) + r')\s*\(')
     lines = text.splitlines(keepends=True)
     out = []
@@ -456,16 +526,12 @@ def _wrap_cmake_commands_if_not_ios(text: str, cmd_names: tuple[str, ...], keywo
             while j < len(lines):
                 cur = lines[j]
                 buf.append(cur)
-                for ch in cur:
-                    if ch == '(':
-                        depth += 1
-                    elif ch == ')':
-                        depth -= 1
+                depth += _count_cmake_parens(cur)
                 j += 1
                 if depth <= 0:
                     break
             block = ''.join(buf)
-            if any(k in block for k in keywords):
+            if predicate(block):
                 out.append('if(NOT IOS)\n')
                 out.append(block)
                 if not block.endswith('\n'):
@@ -479,38 +545,17 @@ def _wrap_cmake_commands_if_not_ios(text: str, cmd_names: tuple[str, ...], keywo
 
 
 def patch_sdk_memory_posix(sdk: Path):
-    """На iOS SDK <mach/mach_vm.h> и mach_vm_region недоступны."""
+    """Заменяет недоступный на iOS <mach/mach_vm.h> на обёртки поверх <mach/vm_map.h>."""
     target = sdk / 'src/core/memory_posix.cpp'
 
     def transform(text: str) -> str:
-        text = text.replace(
-            '#include <mach/mach_vm.h>',
-            '#include <TargetConditionals.h>\n'
-            '#if !TARGET_OS_IPHONE\n'
-            '#include <mach/mach_vm.h>\n'
-            '#endif'
+        return re.sub(
+            r'#\s*include\s*[<"]mach/mach_vm\.h[>"]',
+            lambda _: MACH_VM_IOS_SHIM,
+            text,
         )
-        text = re.sub(
-            r'\bmach_vm_region\s*\([^\)]*(?:\([^\)]*\)[^\)]*)*\)',
-            '([]() -> kern_return_t {\n'
-            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
-            '  return KERN_FAILURE;\n'
-            '#else\n'
-            '  return KERN_FAILURE;\n'
-            '#endif\n'
-            '}())',
-            text
-        )
-        # Если в коде выше мы заменили вызов mach_vm_region на лямбду, вернём реальный вызов для !TARGET_OS_IPHONE:
-        if 'mach_vm_region(' not in text:
-            text = re.sub(
-                r'mach_vm_region\s*\(',
-                'mach_vm_region(',
-                text
-            )
-        return text
 
-    patch_file(target, transform, marker=f'{MARKER}_MEM_POSIX_V1')
+    patch_file(target, transform, marker=f'{MARKER}_MEM_POSIX_V2')
 
 
 def patch_sdk_ios(sdk: Path):
@@ -539,25 +584,34 @@ def patch_sdk_ios(sdk: Path):
 
     patch_file(sdk / 'thirdparty/CMakeLists.txt', transform_thirdparty, marker=CMAKE_MARKER)
 
+    tool_target_re = re.compile(r'(?<![/\w.-])(?:rexcodegen|rexglue)(?![/\w.-])')
+    desktop_vk_keywords = ('MoltenVK::MoltenVK', 'Vulkan::Loader', 'MoltenVK_icd.json', 'libvulkan')
+
     def transform_install(text: str) -> str:
         text = _wrap_cmake_commands_if_not_ios(
             text,
             cmd_names=('set_target_properties', 'get_target_property', 'set_property'),
-            keywords=('rexcodegen', 'rexglue'),
+            predicate=lambda b: bool(tool_target_re.search(b)),
         )
         text = _wrap_cmake_commands_if_not_ios(
             text,
             cmd_names=('install',),
-            keywords=('rexcodegen', 'rexglue', 'MoltenVK::MoltenVK', 'Vulkan::Loader', 'MoltenVK_icd.json', 'libvulkan'),
+            predicate=lambda b: (
+                any(k in b for k in desktop_vk_keywords)
+                or (bool(re.search(r'(?i)\bTARGETS\b', b)) and bool(tool_target_re.search(b)))
+            ),
         )
         return text
 
-    patch_file(sdk / 'cmake/rexglue_install.cmake', transform_install, marker=f'{CMAKE_MARKER}_V2')
+    patch_file(sdk / 'cmake/rexglue_install.cmake', transform_install, marker=f'{CMAKE_MARKER}_V3')
 
     def transform_sdl_ctx(text: str) -> str:
+        needle = 'requested_driver = "cocoa";'
+        if needle not in text:
+            return text
         header = '#if defined(__APPLE__)\n#include <TargetConditionals.h>\n#endif\n'
         return header + text.replace(
-            'requested_driver = "cocoa";',
+            needle,
             '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
             '  requested_driver = "uikit";\n'
             '#else\n'
@@ -568,9 +622,12 @@ def patch_sdk_ios(sdk: Path):
     patch_file(sdk / 'src/ui/windowed_app_context_sdl.cpp', transform_sdl_ctx)
 
     def transform_vk_inst(text: str) -> str:
+        needle = 'loader_candidates.emplace_back("libMoltenVK.dylib");'
+        if needle not in text:
+            return text
         header = '#if defined(__APPLE__)\n#include <TargetConditionals.h>\n#endif\n'
         return header + text.replace(
-            'loader_candidates.emplace_back("libMoltenVK.dylib");',
+            needle,
             '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
             '  loader_candidates.emplace_back("@executable_path/Frameworks/MoltenVK.framework/MoltenVK");\n'
             '  loader_candidates.emplace_back("MoltenVK.framework/MoltenVK");\n'
