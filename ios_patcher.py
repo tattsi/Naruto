@@ -756,6 +756,33 @@ def patch_sdk_ios(sdk: Path):
     patch_file(sdk / 'src/core/dynlib_posix.cpp', transform_dynlib, tag='DYNLIB_IOS')
 
 
+def patch_app_cmake(pc: Path):
+    """Создаёт IMPORTED-таргет rex::rexglue из хостового macOS-бинарника для $<TARGET_FILE:rex::rexglue>."""
+    cmakelists = pc / 'app/CMakeLists.txt'
+    snippet = (
+        '\nif(IOS AND NOT TARGET rex::rexglue AND NARUTORISE_HOST_REXGLUE)\n'
+        '    add_executable(rex::rexglue IMPORTED GLOBAL)\n'
+        '    set_target_properties(rex::rexglue PROPERTIES IMPORTED_LOCATION "${NARUTORISE_HOST_REXGLUE}")\n'
+        'endif()\n'
+    )
+
+    def transform(text: str) -> str:
+        inserted = [False]
+
+        def handle_find_pkg(block: str) -> str:
+            if not inserted[0] and re.search(r'(?i)\brexglue\b', block):
+                inserted[0] = True
+                return block + snippet
+            return block
+
+        updated = _transform_cmake_blocks(text, ('find_package',), handle_find_pkg)
+        if not inserted[0]:
+            updated = updated + snippet
+        return updated
+
+    patch_file(cmakelists, transform, tag='HOST_REXGLUE_TARGET', is_cmake=True)
+
+
 def hook_ios_bootstrap(root: Path, pc: Path):
     """Копирует ios_bootstrap.c в проект и привязывает его к таргету narutorise под iOS."""
     src = root / 'ios_bootstrap.c'
@@ -807,5 +834,6 @@ def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path):
     patch_volk_ios(plume)
     patch_shader_cache(pc)
     patch_sdk_ios(sdk)
+    patch_app_cmake(pc)
     hook_ios_bootstrap(root, pc)
     audit_ios_hazards(pc, sdk, plume)
