@@ -30,8 +30,17 @@ jobs:
             build-ios/sdk-host-install
             build-ios/spirv-tools/tools/spirv-val
             build-ios/host-shader-tools
-            build-ios/shader-store
           key: ${{ runner.os }}-naruto-host-v4
+
+      - name: Restore Shader Store Cache
+        id: shader_cache
+        if: ${{ !inputs.audit_only }}
+        uses: actions/cache/restore@v4
+        with:
+          path: build-ios/shader-store
+          key: ${{ runner.os }}-naruto-shaders-v1-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-naruto-shaders-v1-
 
       - name: Restore ccache
         if: ${{ !inputs.audit_only }}
@@ -47,20 +56,20 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           AUDIT_ONLY: ${{ inputs.audit_only }}
         run: |
-          echo "=== GIT / FILE CHECK ==="
-          git rev-parse --short HEAD || true
-          ls -la build_ios.py ios_patcher.py || true
-          tail -n 15 build_ios.py || true
-          echo "=== RUN BUILD ==="
+          set -o pipefail
           flag=$(printf '%s' "$AUDIT_ONLY" | tr '[:upper:]' '[:lower:]')
           if [ "$flag" = "true" ]; then
             python3 -u build_ios.py --audit-only
           else
-            python3 -u build_ios.py
+            python3 -u build_ios.py 2>&1 | tee build.log || {
+              echo "================ SUMMARY OF ERRORS ================"
+              grep -nE -C 2 "(FAILED:|error:|fatal error:|CMake Error|Undefined symbols|ld:)" build.log | tail -n 120
+              echo "==================================================="
+              exit 1
+            }
           fi
-          ls -la dist || true
 
-      - name: Check Host Tools Ready
+      - name: Check Caches Ready
         id: check_host
         if: always() && !inputs.audit_only
         run: |
@@ -69,6 +78,9 @@ jobs:
           fi
           if [ -d build-ios/ccache ]; then
             echo "has_ccache=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -d build-ios/shader-store ] && [ -n "$(ls -A build-ios/shader-store 2>/dev/null)" ]; then
+            echo "has_shaders=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Save Host Tools Cache
@@ -81,8 +93,14 @@ jobs:
             build-ios/sdk-host-install
             build-ios/spirv-tools/tools/spirv-val
             build-ios/host-shader-tools
-            build-ios/shader-store
           key: ${{ runner.os }}-naruto-host-v4
+
+      - name: Save Shader Store Cache
+        if: always() && steps.check_host.outputs.has_shaders == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build-ios/shader-store
+          key: ${{ runner.os }}-naruto-shaders-v1-${{ github.run_id }}
 
       - name: Save ccache
         if: always() && steps.check_host.outputs.has_ccache == 'true'
@@ -104,3 +122,4 @@ jobs:
         with:
           name: NarutoRise-A19-iOS
           path: dist/NarutoRise-A19.ipa
+          if-no-files-found: error
