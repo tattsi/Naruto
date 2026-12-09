@@ -16,6 +16,7 @@ static void naruto_ios_a19_bootstrap(void) {
     setenv("MVK_CONFIG_USE_MTLHEAP", "1", 1);
     setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0", 1);
     setenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS", "1", 1);
+    setenv("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1", 1);
     setenv("MVK_CONFIG_FAST_MATH_ENABLED", "1", 1);
     setenv("MVK_CONFIG_FULL_IMAGE_VIEW_SWIZZLE", "0", 1);
     setenv("MVK_CONFIG_PERFORMANCE_TRACKING", "0", 1);
@@ -58,19 +59,19 @@ static void naruto_ios_a19_bootstrap(void) {
     setenv("XDG_CACHE_HOME", cache_dir, 1);
     chdir(docs);
 
-    /* Всегда обновляем data_location.json, чтобы пути не ломались после переустановки/обновления IPA */
+    /* Актуализируем путь при каждом запуске (важно после переустановки IPA) */
     FILE *loc = fopen(loc_path, "w");
     if (loc) {
         fprintf(loc, "{\"version\": 1, \"mode\": \"custom\", \"path\": \"%s\"}\n", user_dir);
         fclose(loc);
     }
 
-    /* 3. Стартовый конфиг при первом запуске */
+    /* Стартовый конфиг под A19 при первом запуске */
     if (access(cfg_path, F_OK) != 0) {
         FILE *f = fopen(cfg_path, "w");
         if (f) {
             fprintf(f,
-                "# Auto-generated for iOS (A19)\n"
+                "# Auto-generated for iOS (Apple A19)\n"
                 "user_data_root = \"%s\"\n"
                 "cache_root = \"%s\"\n"
                 "custom_game_root = \"%s\"\n"
