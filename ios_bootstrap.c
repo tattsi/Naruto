@@ -1,0 +1,83 @@
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void ensure_dir(const char *path) {
+    mkdir(path, 0755);
+}
+
+__attribute__((constructor))
+static void naruto_ios_a19_bootstrap(void) {
+    /* 1. Тюнинг MoltenVK под Apple GPU (A19) — срабатывает до main() и до Vulkan */
+    setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1", 1);
+    setenv("MVK_CONFIG_USE_MTLHEAP", "1", 1);
+    setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0", 1);
+    setenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS", "1", 1);
+    setenv("MVK_CONFIG_FAST_MATH_ENABLED", "1", 1);
+    setenv("MVK_CONFIG_FULL_IMAGE_VIEW_SWIZZLE", "0", 1);
+    setenv("MVK_CONFIG_PERFORMANCE_TRACKING", "0", 1);
+    setenv("MVK_CONFIG_LOG_LEVEL", "0", 1);
+    setenv("MVK_CONFIG_DEBUG", "0", 1);
+    setenv("MVK_CONFIG_RESUME_LOST_DEVICE", "1", 1);
+    setenv("MVK_CONFIG_DISPLAY_WATERMARK", "0", 1);
+    setenv("MVK_CONFIG_MAX_ACTIVE_METAL_COMMAND_BUFFERS_PER_QUEUE", "64", 1);
+
+    /* 2. Песочница iOS: актуальный путь к Documents (виден в «Файлах») */
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) {
+        return;
+    }
+
+    char docs[PATH_MAX];
+    char game_dir[PATH_MAX];
+    char user_dir[PATH_MAX];
+    char cache_dir[PATH_MAX];
+    char logs_dir[PATH_MAX];
+    char cfg_path[PATH_MAX];
+    char loc_path[PATH_MAX];
+
+    snprintf(docs, sizeof(docs), "%s/Documents", home);
+    snprintf(game_dir, sizeof(game_dir), "%s/game", docs);
+    snprintf(user_dir, sizeof(user_dir), "%s/user", docs);
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", user_dir);
+    snprintf(logs_dir, sizeof(logs_dir), "%s/logs", user_dir);
+    snprintf(cfg_path, sizeof(cfg_path), "%s/narutorise.toml", user_dir);
+    snprintf(loc_path, sizeof(loc_path), "%s/data_location.json", docs);
+
+    ensure_dir(docs);
+    ensure_dir(game_dir);
+    ensure_dir(user_dir);
+    ensure_dir(cache_dir);
+    ensure_dir(logs_dir);
+
+    setenv("XDG_CONFIG_HOME", user_dir, 1);
+    setenv("XDG_DATA_HOME", user_dir, 1);
+    setenv("XDG_CACHE_HOME", cache_dir, 1);
+    chdir(docs);
+
+    /* Всегда обновляем data_location.json, чтобы пути не ломались после переустановки/обновления IPA */
+    FILE *loc = fopen(loc_path, "w");
+    if (loc) {
+        fprintf(loc, "{\"version\": 1, \"mode\": \"custom\", \"path\": \"%s\"}\n", user_dir);
+        fclose(loc);
+    }
+
+    /* 3. Стартовый конфиг при первом запуске */
+    if (access(cfg_path, F_OK) != 0) {
+        FILE *f = fopen(cfg_path, "w");
+        if (f) {
+            fprintf(f,
+                "# Auto-generated for iOS (A19)\n"
+                "user_data_root = \"%s\"\n"
+                "cache_root = \"%s\"\n"
+                "custom_game_root = \"%s\"\n"
+                "fps_limit = 60\n"
+                "vsync = true\n",
+                user_dir, cache_dir, game_dir);
+            fclose(f);
+        }
+    }
+}
