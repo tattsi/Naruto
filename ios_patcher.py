@@ -7,6 +7,129 @@ import shutil
 MARKER = '/* NARUTO_IOS_A19_PATCHED */'
 CMAKE_MARKER = '# NARUTO_IOS_A19_PATCHED'
 
+PLUME_IOS_UIKIT_IMPL = r'''
+#include "plume_apple.h"
+
+#import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
+#import <UIKit/UIKit.h>
+#include <cmath>
+#include <mutex>
+
+namespace plume {
+    RenderDeviceVendor getRenderDeviceVendor(uint64_t registryID) {
+        (void)registryID;
+        return RenderDeviceVendor(0x106B);
+    }
+
+    static void queryIOSWindowAttributes(void* windowHandle, CocoaWindowAttributes& out) {
+        CGRect bounds = [[UIScreen mainScreen] bounds];
+        CGFloat scale = [[UIScreen mainScreen] nativeScale];
+        if (windowHandle) {
+            id obj = (__bridge id)windowHandle;
+            if ([obj isKindOfClass:[UIWindow class]]) {
+                UIWindow* win = (UIWindow*)obj;
+                bounds = win.bounds;
+                if (win.screen) scale = win.screen.nativeScale;
+            } else if ([obj isKindOfClass:[UIView class]]) {
+                UIView* view = (UIView*)obj;
+                bounds = view.bounds;
+                if (view.contentScaleFactor > 0.0) scale = view.contentScaleFactor;
+            } else if ([obj isKindOfClass:[CALayer class]]) {
+                CALayer* layer = (CALayer*)obj;
+                bounds = layer.bounds;
+                if (layer.contentsScale > 0.0) scale = layer.contentsScale;
+            }
+        }
+        if (scale <= 0.0) scale = 1.0;
+        out.x = (int)std::lround(bounds.origin.x);
+        out.y = (int)std::lround(bounds.origin.y);
+        out.width = (int)std::lround(bounds.size.width * scale);
+        out.height = (int)std::lround(bounds.size.height * scale);
+    }
+
+    static int queryIOSRefreshRate(void* windowHandle) {
+        UIScreen* screen = [UIScreen mainScreen];
+        if (windowHandle) {
+            id obj = (__bridge id)windowHandle;
+            if ([obj isKindOfClass:[UIWindow class]] && ((UIWindow*)obj).screen) {
+                screen = ((UIWindow*)obj).screen;
+            }
+        }
+        int rate = (int)[screen maximumFramesPerSecond];
+        return rate > 0 ? rate : 60;
+    }
+
+    CocoaWindow::CocoaWindow(void* window)
+        : windowHandle(window), cachedRefreshRate(60) {
+        cachedAttributes = {0, 0, 0, 0};
+        updateWindowAttributesInternal(true);
+        updateRefreshRateInternal(true);
+    }
+
+    CocoaWindow::~CocoaWindow() {}
+
+    void CocoaWindow::updateWindowAttributesInternal(bool forceSync) {
+        auto updateBlock = ^{
+            CocoaWindowAttributes attrs{0, 0, 0, 0};
+            queryIOSWindowAttributes(windowHandle, attrs);
+            std::lock_guard<std::mutex> lock(attributesMutex);
+            cachedAttributes = attrs;
+        };
+        if ([NSThread isMainThread]) {
+            updateBlock();
+        } else if (forceSync) {
+            dispatch_sync(dispatch_get_main_queue(), updateBlock);
+        } else {
+            dispatch_async(dispatch_get_main_queue(), updateBlock);
+        }
+    }
+
+    void CocoaWindow::updateRefreshRateInternal(bool forceSync) {
+        auto updateBlock = ^{
+            cachedRefreshRate.store(queryIOSRefreshRate(windowHandle));
+        };
+        if ([NSThread isMainThread]) {
+            updateBlock();
+        } else if (forceSync) {
+            dispatch_sync(dispatch_get_main_queue(), updateBlock);
+        } else {
+            dispatch_async(dispatch_get_main_queue(), updateBlock);
+        }
+    }
+
+    void CocoaWindow::getWindowAttributes(CocoaWindowAttributes* attributes) const {
+        if ([NSThread isMainThread]) {
+            CocoaWindowAttributes attrs{0, 0, 0, 0};
+            queryIOSWindowAttributes(windowHandle, attrs);
+            std::lock_guard<std::mutex> lock(attributesMutex);
+            const_cast<CocoaWindow*>(this)->cachedAttributes = attrs;
+            *attributes = attrs;
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(attributesMutex);
+                *attributes = cachedAttributes;
+            }
+            const_cast<CocoaWindow*>(this)->updateWindowAttributesInternal(false);
+        }
+    }
+
+    int CocoaWindow::getRefreshRate() const {
+        if ([NSThread isMainThread]) {
+            int rate = queryIOSRefreshRate(windowHandle);
+            const_cast<CocoaWindow*>(this)->cachedRefreshRate.store(rate);
+            return rate;
+        } else {
+            int rate = cachedRefreshRate.load();
+            const_cast<CocoaWindow*>(this)->updateRefreshRateInternal(false);
+            return rate;
+        }
+    }
+
+    void CocoaWindow::toggleFullscreen() {}
+}
+'''
+
 
 def patch_file(path: Path, transform, marker=MARKER):
     if not path.is_file():
@@ -25,7 +148,6 @@ def patch_platform_posix(pc: Path):
     target = pc / 'app/src/gpu/common/platform_posix.cpp'
 
     def transform(text: str) -> str:
-        # 1. mach_vm.h отсутствует в iOS SDK
         text = text.replace(
             '#include <mach/mach_vm.h>',
             '#include <TargetConditionals.h>\n'
@@ -33,8 +155,6 @@ def patch_platform_posix(pc: Path):
             '#include <mach/mach_vm.h>\n'
             '#endif'
         )
-
-        # 2. A19 QoS: прибиваем горячие потоки к P-ядрам, фоновые к E-ядрам
         text = text.replace(
             'pthread_set_qos_class_self_np(priority == ThreadPriority::kLowest ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT, 0);',
             '#if TARGET_OS_IPHONE\n'
@@ -45,8 +165,6 @@ def patch_platform_posix(pc: Path):
             '      priority == ThreadPriority::kLowest ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT, 0);\n'
             '#endif'
         )
-
-        # 3. vm_read_overwrite вместо mach_vm_read_overwrite на 64-bit iOS
         old_vm = (
             '  mach_vm_size_t read = 0;\n'
             '  const kern_return_t result = mach_vm_read_overwrite(mach_task_self(), page, 1, mach_vm_address_t(&byte), &read);'
@@ -62,7 +180,6 @@ def patch_platform_posix(pc: Path):
         )
         text = text.replace(old_vm, new_vm)
 
-        # 4. На iOS напрямую грузим динамический MoltenVK.framework без macOS Vulkan Loader
         old_loader = 'void PrepareVulkanLoader() {\n  static std::once_flag once;\n  std::call_once(once, [] {'
         new_loader = (
             'void PrepareVulkanLoader() {\n'
@@ -82,6 +199,31 @@ def patch_platform_posix(pc: Path):
             '#endif'
         )
         text = text.replace(old_loader, new_loader)
+        return text
+
+    patch_file(target, transform)
+
+
+def patch_app_entry(pc: Path):
+    """Подключает SDL_main.h (UIApplicationMain) и обходит fork-супервизор на iOS."""
+    target = pc / 'app/src/app_entry.cpp'
+
+    def transform(text: str) -> str:
+        text = text.replace(
+            '#include <mach-o/dyld.h>',
+            '#include <mach-o/dyld.h>\n'
+            '#include <TargetConditionals.h>\n'
+            '#if TARGET_OS_IPHONE\n'
+            '#include <SDL3/SDL_main.h>\n'
+            '#endif'
+        )
+        text = text.replace(
+            'int RunWindowedApp(int argc, char** argv) {\n',
+            'int RunWindowedApp(int argc, char** argv) {\n'
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '  return RunChildWindowedApp(argc, argv);\n'
+            '#endif\n'
+        )
         return text
 
     patch_file(target, transform)
@@ -180,18 +322,14 @@ def patch_plume(pc: Path, plume: Path):
     plume_mm = plume / 'plume_apple.mm'
 
     def transform_mm(text: str) -> str:
-        if 'Cocoa/Cocoa.h' not in text and 'AppKit/AppKit.h' not in text:
-            return text
-        text = '#include <TargetConditionals.h>\n' + text
-        text = text.replace(
-            '#import <Cocoa/Cocoa.h>',
-            '#if TARGET_OS_IPHONE\n#import <UIKit/UIKit.h>\n#else\n#import <Cocoa/Cocoa.h>\n#endif'
+        return (
+            '#include <TargetConditionals.h>\n'
+            '#if !TARGET_OS_IPHONE\n'
+            + text +
+            '\n#else\n'
+            + PLUME_IOS_UIKIT_IMPL +
+            '\n#endif\n'
         )
-        text = text.replace(
-            '#import <AppKit/AppKit.h>',
-            '#if TARGET_OS_IPHONE\n#import <UIKit/UIKit.h>\n#else\n#import <AppKit/AppKit.h>\n#endif'
-        )
-        return text
 
     patch_file(plume_mm, transform_mm)
 
@@ -223,38 +361,138 @@ def patch_volk_ios(plume: Path):
     patch_file(target, transform)
 
 
-def patch_sdk_ios_vulkan(sdk: Path):
-    """Пропускает сборку десктопного macOS MoltenVK при таргете iOS (используем готовый MoltenVK.framework)."""
-    for rel in ('thirdparty/moltenvk/CMakeLists.txt', 'thirdparty/moltenvk/Common/CMakeLists.txt'):
-        target = sdk / rel
-
-        def transform(text: str) -> str:
-            return (
-                'if(IOS)\n'
-                '  message(STATUS "[iOS] Skipping bundled macOS MoltenVK build")\n'
-                '  return()\n'
-                'endif()\n'
-                + text
-            )
-
-        patch_file(target, transform, marker=CMAKE_MARKER)
-
-    # Логируем все упоминания MoltenVK / AppKit / Cocoa в CMake самого SDK для быстрой диагностики
-    patterns = re.compile(r'(moltenvk|appkit|cocoa|iokit)', re.IGNORECASE)
-    for cmake_file in [sdk / 'CMakeLists.txt', sdk / 'thirdparty/CMakeLists.txt',
-                       *sorted((sdk / 'cmake').glob('*.cmake'))]:
-        if not cmake_file.is_file():
-            continue
-        for lineno, line in enumerate(cmake_file.read_text().splitlines(), 1):
-            if patterns.search(line):
-                print(f'[SDK-SCAN] {cmake_file.relative_to(sdk)}:{lineno}: {line.strip()}', flush=True)
-
-
-def patch_sdk_dynlib(sdk: Path):
-    """Разрешаем поиск гостевых .dylib модулей (libnarutorise_ai2c.dylib) внутри Frameworks/."""
-    target = sdk / 'src/core/dynlib_posix.cpp'
+def patch_shader_cache(pc: Path):
+    """При кросс-компиляции под iOS использует хостовые macOS shader_compress, smolv_encode и XenosRecomp."""
+    target = pc / 'tools/native-renderer/shader-cache.cmake'
 
     def transform(text: str) -> str:
+        text = text.replace(
+            '  add_executable(${target}_shader_compress "${tools}/shader-compress.cpp")\n'
+            '  target_link_libraries(${target}_shader_compress PRIVATE libzstd_static)\n'
+            '  target_link_libraries(${target} PRIVATE libzstd_static)',
+            '  target_link_libraries(${target} PRIVATE libzstd_static)\n'
+            '  if(IOS AND NARUTORISE_HOST_SHADER_COMPRESS)\n'
+            '    set(_shader_compress_cmd "${NARUTORISE_HOST_SHADER_COMPRESS}")\n'
+            '    set(_shader_compress_dep "${NARUTORISE_HOST_SHADER_COMPRESS}")\n'
+            '  else()\n'
+            '    add_executable(${target}_shader_compress "${tools}/shader-compress.cpp")\n'
+            '    target_link_libraries(${target}_shader_compress PRIVATE libzstd_static)\n'
+            '    set(_shader_compress_cmd "$<TARGET_FILE:${target}_shader_compress>")\n'
+            '    set(_shader_compress_dep ${target}_shader_compress)\n'
+            '  endif()'
+        )
+        text = text.replace(
+            '    add_executable(${target}_smolv_encode "${tools}/smolv-encode.cpp")\n'
+            '    target_link_libraries(${target}_smolv_encode PRIVATE ${target}_smolv)\n'
+            '    target_link_libraries(${target} PRIVATE ${target}_smolv)\n'
+            '    target_compile_definitions(${target} PRIVATE NARUTORISE_SHADER_CACHE_SPIRV=1)\n'
+            '    set(spirv --spirv-val "${NARUTORISE_SPIRV_VAL}" --smolv-encode "$<TARGET_FILE:${target}_smolv_encode>"\n'
+            '              --passes "${passes}")\n'
+            '    set(spirv_outputs "${out}/shader_cache_spirv.bin" "${out}/shader_manifest.json")\n'
+            '    set(spirv_encoder ${target}_smolv_encode)  # Reruns the chain when the encoder changes.',
+            '    target_link_libraries(${target} PRIVATE ${target}_smolv)\n'
+            '    target_compile_definitions(${target} PRIVATE NARUTORISE_SHADER_CACHE_SPIRV=1)\n'
+            '    if(IOS AND NARUTORISE_HOST_SMOLV_ENCODE)\n'
+            '      set(_smolv_encode_cmd "${NARUTORISE_HOST_SMOLV_ENCODE}")\n'
+            '      set(spirv_encoder "${NARUTORISE_HOST_SMOLV_ENCODE}")\n'
+            '    else()\n'
+            '      add_executable(${target}_smolv_encode "${tools}/smolv-encode.cpp")\n'
+            '      target_link_libraries(${target}_smolv_encode PRIVATE ${target}_smolv)\n'
+            '      set(_smolv_encode_cmd "$<TARGET_FILE:${target}_smolv_encode>")\n'
+            '      set(spirv_encoder ${target}_smolv_encode)\n'
+            '    endif()\n'
+            '    set(spirv --spirv-val "${NARUTORISE_SPIRV_VAL}" --smolv-encode "${_smolv_encode_cmd}"\n'
+            '              --passes "${passes}")\n'
+            '    set(spirv_outputs "${out}/shader_cache_spirv.bin" "${out}/shader_manifest.json")'
+        )
+        text = text.replace(
+            '      CMAKE_ARGS -DCMAKE_BUILD_TYPE=RelWithDebInfo "-DCMAKE_C_COMPILER=${c_compiler}"\n'
+            '                 "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}" "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"',
+            '      CMAKE_ARGS -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_SYSTEM_NAME=Darwin\n'
+            '                 -DCMAKE_OSX_SYSROOT=macosx -DCMAKE_OSX_ARCHITECTURES=arm64\n'
+            '                 "-DCMAKE_C_COMPILER=/usr/bin/cc" "-DCMAKE_CXX_COMPILER=/usr/bin/c++"\n'
+            '                 "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"'
+        )
+        text = text.replace(
+            '--compressor "$<TARGET_FILE:${target}_shader_compress>"',
+            '--compressor "${_shader_compress_cmd}"'
+        )
+        text = text.replace(
+            '${scripts} ${spirv_encoder} ${pass_sources} ${target}_shader_compress',
+            '${scripts} ${spirv_encoder} ${pass_sources} ${_shader_compress_dep}'
+        )
+        return text
+
+    patch_file(target, transform, marker=CMAKE_MARKER)
+
+
+def patch_sdk_ios(sdk: Path):
+    """Отключает сборку десктопных vulkan-loader/moltenvk под iOS, разводит out/ios-arm64 и фиксит SDL/Vulkan."""
+    # 1. Изолируем output dir для iOS, чтобы не перезаписывать mac-arm64
+    patch_file(
+        sdk / 'CMakeLists.txt',
+        lambda t: t.replace(
+            'set(REX_PLATFORM "mac-arm64")',
+            'if(IOS)\n            set(REX_PLATFORM "ios-arm64")\n        else()\n            set(REX_PLATFORM "mac-arm64")\n        endif()'
+        ),
+        marker=CMAKE_MARKER
+    )
+
+    # 2. Пропускаем vulkan-loader и moltenvk при кросс-компиляции под iOS
+    def transform_thirdparty(text: str) -> str:
+        text = text.replace(
+            '    if(APPLE)\n        list(APPEND REQUIRED_SUBMODULES vulkan-loader moltenvk)\n    endif()',
+            '    if(APPLE AND NOT IOS)\n        list(APPEND REQUIRED_SUBMODULES vulkan-loader moltenvk)\n    endif()'
+        )
+        text = text.replace(
+            '    if(APPLE)\n        # Build the loader and MoltenVK revisions shipped by the pinned SDK.',
+            '    if(APPLE AND NOT IOS)\n        # Build the loader and MoltenVK revisions shipped by the pinned SDK.'
+        )
+        return text
+
+    patch_file(sdk / 'thirdparty/CMakeLists.txt', transform_thirdparty, marker=CMAKE_MARKER)
+
+    # 3. Не устанавливаем несуществующие на iOS таргеты MoltenVK::MoltenVK / Vulkan::Loader
+    def transform_install(text: str) -> str:
+        return re.sub(
+            r'install\([^)]*?(?:MoltenVK::MoltenVK|Vulkan::Loader|MoltenVK_icd\.json|libvulkan)[^)]*\)',
+            lambda m: f'if(NOT IOS)\n{m.group(0)}\nendif()',
+            text,
+            flags=re.DOTALL
+        )
+
+    patch_file(sdk / 'cmake/rexglue_install.cmake', transform_install, marker=CMAKE_MARKER)
+
+    # 4. SDL3 video driver на iOS — uikit, а не cocoa
+    def transform_sdl_ctx(text: str) -> str:
+        header = '#if defined(__APPLE__)\n#include <TargetConditionals.h>\n#endif\n'
+        return header + text.replace(
+            'requested_driver = "cocoa";',
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '  requested_driver = "uikit";\n'
+            '#else\n'
+            '  requested_driver = "cocoa";\n'
+            '#endif'
+        )
+
+    patch_file(sdk / 'src/ui/windowed_app_context_sdl.cpp', transform_sdl_ctx)
+
+    # 5. Прямой путь к MoltenVK.framework в vulkan_instance.cpp
+    def transform_vk_inst(text: str) -> str:
+        header = '#if defined(__APPLE__)\n#include <TargetConditionals.h>\n#endif\n'
+        return header + text.replace(
+            'loader_candidates.emplace_back("libMoltenVK.dylib");',
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '  loader_candidates.emplace_back("@executable_path/Frameworks/MoltenVK.framework/MoltenVK");\n'
+            '  loader_candidates.emplace_back("MoltenVK.framework/MoltenVK");\n'
+            '#endif\n'
+            '  loader_candidates.emplace_back("libMoltenVK.dylib");'
+        )
+
+    patch_file(sdk / 'src/ui/vulkan/vulkan_instance.cpp', transform_vk_inst)
+
+    # 6. Поиск гостевых .dylib (libnarutorise_ai2c.dylib) внутри Frameworks/
+    def transform_dynlib(text: str) -> str:
         old = (
             '    auto module_path = rex::filesystem::GetExecutableFolder() /\n'
             '                       ("lib" + path.string() + ".dylib");\n'
@@ -272,7 +510,7 @@ def patch_sdk_dynlib(sdk: Path):
         )
         return text.replace(old, new)
 
-    patch_file(target, transform)
+    patch_file(sdk / 'src/core/dynlib_posix.cpp', transform_dynlib)
 
 
 def hook_ios_bootstrap(root: Path, pc: Path):
@@ -297,13 +535,23 @@ def hook_ios_bootstrap(root: Path, pc: Path):
     patch_file(cmakelists, transform, marker=CMAKE_MARKER)
 
 
+def dump_home_button_info(pc: Path):
+    hb = pc / 'app/src/menu/home_button_mac.mm'
+    if hb.is_file():
+        print('===== INFO: app/src/menu/home_button_mac.mm =====', flush=True)
+        print(hb.read_text(errors='replace')[:4000], flush=True)
+        print('=================================================', flush=True)
+
+
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path):
     print('[PATCH] Applying iOS + Apple A19 patches...', flush=True)
     patch_platform_posix(pc)
+    patch_app_entry(pc)
     patch_data_paths(pc)
     patch_fork_calls(pc)
     patch_plume(pc, plume)
     patch_volk_ios(plume)
-    patch_sdk_ios_vulkan(sdk)
-    patch_sdk_dynlib(sdk)
+    patch_shader_cache(pc)
+    patch_sdk_ios(sdk)
     hook_ios_bootstrap(root, pc)
+    dump_home_button_info(pc)
