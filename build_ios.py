@@ -1,476 +1,571 @@
 #!/usr/bin/env python3
-"""Self-contained max-optimized Apple A19 / iOS (ARM64) builder for Naruto: Rise of a Ninja."""
-import argparse
-import json
-import os
+"""Automated idempotent iOS + Apple A19 patcher for Naruto: Rise of a Ninja."""
 from pathlib import Path
-import plistlib
 import re
 import shutil
-import subprocess
-import tarfile
-import urllib.request
-import zipfile
 
-from ios_patcher import apply_ios_patches
+MARKER = '/* NARUTO_IOS_A19_PATCHED */'
+CMAKE_MARKER = '# NARUTO_IOS_A19_PATCHED'
 
-ROOT = Path(__file__).resolve().parent
-BUILD = ROOT / 'build-ios'
-MACOS_PORT = BUILD / 'naruto-rise-macos'
-GAME_DIR = BUILD / 'game'
-MOLTENVK_DIR = BUILD / 'moltenvk'
-PC = BUILD / 'upstream/naruto-rise-recomp'
-PS5 = BUILD / 'upstream/naruto-ps5'
-SDK = PC / 'sdk'
-PLUME = BUILD / 'upstream/plume'
-IPA = ROOT / 'dist/NarutoRise-A19.ipa'
-AUDIT_OUT = ROOT / 'dist/ios_audit.txt'
+PLUME_IOS_UIKIT_IMPL = r'''
+#include "plume_apple.h"
 
-ENV = dict(os.environ)
-if Path('/Applications/Xcode.app/Contents/Developer').is_dir():
-    ENV['DEVELOPER_DIR'] = '/Applications/Xcode.app/Contents/Developer'
-ENV['CPM_SOURCE_CACHE'] = str(BUILD / 'dependencies')
-ENV['CCACHE_DIR'] = str(BUILD / 'ccache')
-ENV['CCACHE_MAXSIZE'] = '2G'
-ENV['CCACHE_SLOPPINESS'] = 'pch_defines,time_macros,include_file_mtime'
+#import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
+#import <UIKit/UIKit.h>
+#include <cmath>
+#include <mutex>
 
-
-def run(*args, cwd=ROOT):
-    print('+', ' '.join(map(str, args)), flush=True)
-    subprocess.run(list(map(str, args)), cwd=cwd, env=ENV, check=True)
-
-
-def detect_best_apple_cpu():
-    """Выбирает максимально свежий -mcpu под A19, который знает текущий Xcode."""
-    for cpu in ('apple-a19', 'apple-a18', 'apple-a17', 'apple-a16', 'apple-a15'):
-        res = subprocess.run(
-            ['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64-apple-ios18.0',
-             f'-mcpu={cpu}', '-x', 'c', '-c', '/dev/null', '-o', '/dev/null'],
-            env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-        if res.returncode == 0:
-            print(f'[A19 OPT] Selected CPU target: -mcpu={cpu}', flush=True)
-            return cpu
-    return 'apple-a15'
-
-
-def prepare_game_files():
-    GAME_DIR.mkdir(parents=True, exist_ok=True)
-    copied = []
-    for d in (ROOT, ROOT / 'game'):
-        if not d.is_dir():
-            continue
-        for p in d.iterdir():
-            if p.is_file() and p.suffix.lower() in ('.xex', '.dll', '.sdb'):
-                shutil.copy2(p, GAME_DIR / p.name)
-                copied.append(p.name)
-    if not (GAME_DIR / 'default.xex').is_file():
-        raise RuntimeError('Не найден default.xex в корне репозитория!')
-    print(f'[GAME] Prepared files: {sorted(set(copied))}', flush=True)
-
-
-def find_dynamic_moltenvk_ios():
-    """Находит именно ДИНАМИЧЕСКИЙ MoltenVK.framework под ios-arm64 (не static и не simulator)."""
-    for fw in MOLTENVK_DIR.rglob('MoltenVK.framework'):
-        posix = fw.as_posix().lower()
-        if 'ios-arm64' not in posix or 'simulator' in posix or 'static' in posix:
-            continue
-        binary = fw / 'MoltenVK'
-        if not binary.is_file():
-            continue
-        info = subprocess.check_output(['file', str(binary)], text=True)
-        if 'dynamically linked shared library' in info:
-            return fw
-    return None
-
-
-def resolve_moltenvk_download_url():
-    """Берёт URL через GitHub API с токеном, либо напрямую через latest/download без API."""
-    headers = {'User-Agent': 'naruto-ios-builder', 'Accept': 'application/vnd.github+json'}
-    token = os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN')
-    if token:
-        headers['Authorization'] = f'Bearer {token}'
-    try:
-        req = urllib.request.Request(
-            'https://api.github.com/repos/KhronosGroup/MoltenVK/releases/latest',
-            headers=headers
-        )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            release = json.loads(resp.read().decode())
-        assets = release.get('assets', [])
-        for preferred in ('MoltenVK-ios.tar', 'MoltenVK-all.tar'):
-            asset = next((a for a in assets if a['name'] == preferred), None)
-            if asset:
-                return asset['name'], asset['browser_download_url']
-    except Exception as exc:
-        print(f'[MoltenVK][WARN] GitHub API fallback ({exc}), using direct download URL', flush=True)
-
-    return 'MoltenVK-ios.tar', 'https://github.com/KhronosGroup/MoltenVK/releases/latest/download/MoltenVK-ios.tar'
-
-
-def fetch_moltenvk_ios():
-    existing = find_dynamic_moltenvk_ios()
-    if existing:
-        print(f'[MoltenVK] Cached dynamic framework: {existing}', flush=True)
-        return existing
-
-    name, url = resolve_moltenvk_download_url()
-    MOLTENVK_DIR.mkdir(parents=True, exist_ok=True)
-    tar_path = MOLTENVK_DIR / name
-    print(f'[MoltenVK] Downloading {url}', flush=True)
-    res = subprocess.run(['curl', '-fL', url, '-o', str(tar_path)], env=ENV)
-    if res.returncode != 0 and name != 'MoltenVK-all.tar':
-        fallback_url = 'https://github.com/KhronosGroup/MoltenVK/releases/latest/download/MoltenVK-all.tar'
-        tar_path = MOLTENVK_DIR / 'MoltenVK-all.tar'
-        print(f'[MoltenVK] Trying fallback {fallback_url}', flush=True)
-        run('curl', '-fL', fallback_url, '-o', tar_path)
-
-    with tarfile.open(tar_path) as tf:
-        tf.extractall(MOLTENVK_DIR)
-    tar_path.unlink(missing_ok=True)
-
-    fw = find_dynamic_moltenvk_ios()
-    if not fw:
-        raise RuntimeError('Динамический ios-arm64 MoltenVK.framework не найден после распаковки!')
-    print(f'[MoltenVK] Ready dynamic framework: {fw}', flush=True)
-    return fw
-
-
-def checkout(path, url, commit=None):
-    if not (path / '.git').exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        run('git', 'clone', '--depth', '1', url, path)
-    if commit:
-        current = subprocess.check_output(['git', '-C', str(path), 'rev-parse', 'HEAD'], text=True).strip()
-        if current != commit:
-            run('git', '-C', path, 'fetch', '--depth', '1', 'origin', commit)
-            run('git', '-C', path, 'checkout', '--detach', commit)
-
-
-def apply_patches(repo, patches):
-    record = BUILD / 'applied-patches' / repo.relative_to(BUILD).as_posix().replace('/', '_')
-    applied = sorted(record.glob('*.patch')) if record.is_dir() else []
-    wanted = [p.read_bytes() for p in patches]
-    if [p.read_bytes() for p in applied] == wanted:
-        return
-    for p in reversed(applied):
-        run('git', '-C', repo, 'apply', '--reverse', p)
-    if record.is_dir():
-        shutil.rmtree(record)
-    record.mkdir(parents=True)
-    for i, p in enumerate(patches):
-        run('git', '-C', repo, 'apply', p)
-        shutil.copy2(p, record / f'{i:02d}-{p.name}')
-
-
-def run_audit():
-    """Быстрая разведка macOS-зависимостей в SDK, Plume и App без компиляции."""
-    AUDIT_OUT.parent.mkdir(parents=True, exist_ok=True)
-    out = []
-
-    def dump_file(label, path: Path, max_lines=300):
-        out.append(f'\n===== FILE: {label} ({path}) =====')
-        if not path.is_file():
-            out.append('<MISSING>')
-            return
-        lines = path.read_text(errors='replace').splitlines()
-        out.extend(lines[:max_lines])
-        if len(lines) > max_lines:
-            out.append(f'... <truncated {len(lines) - max_lines} lines>')
-
-    dump_file('App home_button_mac.mm', PC / 'app/src/menu/home_button_mac.mm')
-    dump_file('App formats.h', PC / 'app/src/gpu/backend/vulkan/formats.h')
-    dump_file('SDK CMakeLists.txt', SDK / 'CMakeLists.txt')
-    dump_file('SDK thirdparty/CMakeLists.txt', SDK / 'thirdparty/CMakeLists.txt')
-    dump_file('Plume plume_apple.mm', PLUME / 'plume_apple.mm')
-    dump_file('App app_entry.cpp', PC / 'app/src/app_entry.cpp')
-
-    AUDIT_OUT.write_text('\n'.join(out) + '\n')
-    print(f'[AUDIT] Written {AUDIT_OUT} ({AUDIT_OUT.stat().st_size / 1024:.1f} KB)', flush=True)
-
-
-def build_host_shader_tools(gen, ccache_flags, jobs):
-    """Собирает shader_compress и smolv_encode как хостовые macOS-утилиты для шага шейдер-кэша."""
-    src_dir = BUILD / 'host-shader-tools-src'
-    build_dir = BUILD / 'host-shader-tools'
-    compress_bin = build_dir / 'shader_compress'
-    smolv_bin = build_dir / 'smolv_encode'
-    if compress_bin.is_file() and smolv_bin.is_file():
-        return compress_bin, smolv_bin
-
-    tools = (PC / 'tools/native-renderer').as_posix()
-    thirdparty = (PC / 'tools/xenosrecomp/thirdparty').as_posix()
-    src_dir.mkdir(parents=True, exist_ok=True)
-    (src_dir / 'CMakeLists.txt').write_text(
-        'cmake_minimum_required(VERSION 3.25)\n'
-        'project(HostShaderTools LANGUAGES C CXX)\n'
-        'set(CMAKE_CXX_STANDARD 23)\n'
-        'set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)\n'
-        'set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)\n'
-        'set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)\n'
-        'set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)\n'
-        'set(ZSTD_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)\n'
-        'set(ZSTD_BUILD_DICTBUILDER OFF CACHE BOOL "" FORCE)\n'
-        'set(ZSTD_MULTITHREAD_SUPPORT OFF CACHE BOOL "" FORCE)\n'
-        'set(ZSTD_LEGACY_SUPPORT OFF CACHE BOOL "" FORCE)\n'
-        f'add_subdirectory("{thirdparty}/zstd/build/cmake" zstd)\n'
-        f'add_executable(shader_compress "{tools}/shader-compress.cpp")\n'
-        'target_link_libraries(shader_compress PRIVATE libzstd_static)\n'
-        f'add_executable(smolv_encode "{tools}/smolv-encode.cpp" "{thirdparty}/smol-v/source/smolv.cpp")\n'
-        f'target_include_directories(smolv_encode PRIVATE "{thirdparty}/smol-v/source")\n'
-    )
-    run('cmake', *gen, '-S', src_dir, '-B', build_dir, '-DCMAKE_BUILD_TYPE=Release',
-        '-DCMAKE_OSX_ARCHITECTURES=arm64', *ccache_flags)
-    run('cmake', '--build', build_dir, '--parallel', jobs)
-    return compress_bin, smolv_bin
-
-
-def build_manifest():
-    app = PC / 'app'
-    quote = lambda p: json.dumps(str(p))
-    value = lambda line: json.loads(line.split('=', 1)[1])
-    sections = [[]]
-    for line in (app / 'narutorise_manifest.toml').read_text().splitlines():
-        if line.startswith('['):
-            sections.append([])
-        sections[-1].append(line)
-    lines = []
-    for section in sections:
-        files = [value(l) for l in section if l.split('=', 1)[0].strip() == 'file_path']
-        if section and section[0].strip() == '[[modules]]' and not (GAME_DIR / Path(files[0]).name).is_file():
-            continue
-        for line in section:
-            key = line.split('=', 1)[0].strip()
-            if key == 'game_root':
-                line = 'game_root = ' + quote(GAME_DIR)
-            elif key == 'file_path':
-                line = 'file_path = ' + quote(GAME_DIR / Path(value(line)).name)
-            lines.append(line)
-    target = app / 'narutorise_manifest.ios.toml'
-    target.write_text('\n'.join(lines) + '\n')
-    return target
-
-
-def strip_binary(path):
-    subprocess.run(['strip', '-x', str(path)], env=ENV, check=False)
-
-
-def build_ios_icons(app_dir: Path):
-    """Если в корне репо лежит icon.png или icon.jpg — нарезает iOS AppIcon через sips."""
-    src = next((ROOT / f'icon.{ext}' for ext in ('png', 'jpg', 'jpeg') if (ROOT / f'icon.{ext}').is_file()), None)
-    if not src:
-        return []
-    generated = []
-    for name, px in (('AppIcon60x60@2x.png', 120), ('AppIcon60x60@3x.png', 180), ('AppIcon76x76@2x.png', 152)):
-        out = app_dir / name
-        subprocess.run(['sips', '-s', 'format', 'png', '-z', str(px), str(px), str(src), '--out', str(out)],
-                       env=ENV, check=True, stdout=subprocess.DEVNULL)
-        generated.append(name)
-    print(f'[ICON] Generated iOS icons from {src.name}', flush=True)
-    return generated
-
-
-def package_ipa(moltenvk_fw):
-    binaries = BUILD / 'app-ios'
-    payload = BUILD / 'Payload'
-    app_dir = payload / 'NarutoRise.app'
-    frameworks = app_dir / 'Frameworks'
-    shutil.rmtree(payload, ignore_errors=True)
-    frameworks.mkdir(parents=True, exist_ok=True)
-
-    exe = next((p for p in [binaries / 'narutorise', binaries / 'Release-iphoneos/narutorise'] if p.is_file()), None)
-    if not exe:
-        raise RuntimeError('Бинарник narutorise не найден после сборки!')
-    target_exe = app_dir / 'narutorise'
-    shutil.copy2(exe, target_exe)
-    strip_binary(target_exe)
-    for rpath in ('@executable_path/Frameworks', '@executable_path/Frameworks/MoltenVK.framework'):
-        subprocess.run(['install_name_tool', '-add_rpath', rpath, str(target_exe)], env=ENV, check=False)
-
-    shutil.copytree(moltenvk_fw, frameworks / 'MoltenVK.framework', dirs_exist_ok=True)
-
-    for lib in binaries.rglob('*.dylib'):
-        if 'moltenvk' in lib.name.lower():
-            continue
-        dst = frameworks / lib.name
-        shutil.copy2(lib, dst)
-        strip_binary(dst)
-        subprocess.run(['install_name_tool', '-id', f'@rpath/{lib.name}', str(dst)], env=ENV, check=False)
-
-    if (binaries / 'defaults').is_dir():
-        shutil.copytree(binaries / 'defaults', app_dir / 'defaults', dirs_exist_ok=True)
-
-    defaults_toml = app_dir / 'defaults/narutorise.toml'
-    defaults_toml.parent.mkdir(parents=True, exist_ok=True)
-    base_cfg = (PC / 'app/narutorise.toml').read_text() if (PC / 'app/narutorise.toml').is_file() else ''
-    macos_cfg = (MACOS_PORT / 'macos/narutorise.toml').read_text() if (MACOS_PORT / 'macos/narutorise.toml').is_file() else ''
-    defaults_toml.write_text(
-        base_cfg + '\n' + macos_cfg + '\n# iOS A19 Tuning\nfps_limit = 60\nvsync = true\n'
-    )
-
-    icon_files = build_ios_icons(app_dir)
-
-    info = {
-        'CFBundleIdentifier': 'local.narutorise.ios',
-        'CFBundleName': 'Naruto Rise of a Ninja',
-        'CFBundleDisplayName': 'Naruto Rise',
-        'CFBundleExecutable': 'narutorise',
-        'CFBundlePackageType': 'APPL',
-        'CFBundleShortVersionString': '0.4.0',
-        'CFBundleVersion': '1',
-        'LSRequiresIPhoneOS': True,
-        'MinimumOSVersion': '18.0',
-        'UIRequiredDeviceCapabilities': ['arm64', 'metal'],
-        'UIFileSharingEnabled': True,
-        'LSSupportsOpeningDocumentsInPlace': True,
-        'LSSupportsGameMode': True,
-        'CADisableMinimumFrameDurationOnPhone': True,
-        'GCSupportsControllerUserInteraction': True,
-        'GCSupportedGameControllers': [{'ProfileName': 'ExtendedGamepad'}],
-        'UIRequiresFullScreen': True,
-        'UIStatusBarHidden': True,
-        'UIViewControllerBasedStatusBarAppearance': False,
-        'UISupportedInterfaceOrientations': [
-            'UIInterfaceOrientationLandscapeLeft',
-            'UIInterfaceOrientationLandscapeRight',
-        ],
+namespace plume {
+    RenderDeviceVendor getRenderDeviceVendor(uint64_t registryID) {
+        (void)registryID;
+        return RenderDeviceVendor(0x106B);
     }
-    if icon_files:
-        info['CFBundleIcons'] = {'CFBundlePrimaryIcon': {'CFBundleIconFiles': icon_files}}
 
-    with (app_dir / 'Info.plist').open('wb') as f:
-        plistlib.dump(info, f)
+    static void queryIOSWindowAttributes(void* windowHandle, CocoaWindowAttributes& out) {
+        CGRect bounds = [[UIScreen mainScreen] bounds];
+        CGFloat scale = [[UIScreen mainScreen] nativeScale];
+        if (windowHandle) {
+            id obj = (__bridge id)windowHandle;
+            if ([obj isKindOfClass:[UIWindow class]]) {
+                UIWindow* win = (UIWindow*)obj;
+                bounds = win.bounds;
+                if (win.screen) scale = win.screen.nativeScale;
+            } else if ([obj isKindOfClass:[UIView class]]) {
+                UIView* view = (UIView*)obj;
+                bounds = view.bounds;
+                if (view.contentScaleFactor > 0.0) scale = view.contentScaleFactor;
+            } else if ([obj isKindOfClass:[CALayer class]]) {
+                CALayer* layer = (CALayer*)obj;
+                bounds = layer.bounds;
+                if (layer.contentsScale > 0.0) scale = layer.contentsScale;
+            }
+        }
+        if (scale <= 0.0) scale = 1.0;
+        out.x = (int)std::lround(bounds.origin.x);
+        out.y = (int)std::lround(bounds.origin.y);
+        out.width = (int)std::lround(bounds.size.width * scale);
+        out.height = (int)std::lround(bounds.size.height * scale);
+    }
 
-    IPA.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(IPA, 'w', zipfile.ZIP_DEFLATED) as zf:
-        for file in payload.rglob('*'):
-            if file.is_file():
-                zf.write(file, file.relative_to(BUILD))
-    print(f'[SUCCESS] IPA ready: {IPA} ({IPA.stat().st_size / 1024 / 1024:.1f} MB)', flush=True)
+    static int queryIOSRefreshRate(void* windowHandle) {
+        UIScreen* screen = [UIScreen mainScreen];
+        if (windowHandle) {
+            id obj = (__bridge id)windowHandle;
+            if ([obj isKindOfClass:[UIWindow class]] && ((UIWindow*)obj).screen) {
+                screen = ((UIWindow*)obj).screen;
+            }
+        }
+        int rate = (int)[screen maximumFramesPerSecond];
+        return rate > 0 ? rate : 60;
+    }
+
+    CocoaWindow::CocoaWindow(void* window)
+        : windowHandle(window), cachedRefreshRate(60) {
+        cachedAttributes = {0, 0, 0, 0};
+        updateWindowAttributesInternal(true);
+        updateRefreshRateInternal(true);
+    }
+
+    CocoaWindow::~CocoaWindow() {}
+
+    void CocoaWindow::updateWindowAttributesInternal(bool forceSync) {
+        auto updateBlock = ^{
+            CocoaWindowAttributes attrs{0, 0, 0, 0};
+            queryIOSWindowAttributes(windowHandle, attrs);
+            std::lock_guard<std::mutex> lock(attributesMutex);
+            cachedAttributes = attrs;
+        };
+        if ([NSThread isMainThread]) {
+            updateBlock();
+        } else if (forceSync) {
+            dispatch_sync(dispatch_get_main_queue(), updateBlock);
+        } else {
+            dispatch_async(dispatch_get_main_queue(), updateBlock);
+        }
+    }
+
+    void CocoaWindow::updateRefreshRateInternal(bool forceSync) {
+        auto updateBlock = ^{
+            cachedRefreshRate.store(queryIOSRefreshRate(windowHandle));
+        };
+        if ([NSThread isMainThread]) {
+            updateBlock();
+        } else if (forceSync) {
+            dispatch_sync(dispatch_get_main_queue(), updateBlock);
+        } else {
+            dispatch_async(dispatch_get_main_queue(), updateBlock);
+        }
+    }
+
+    void CocoaWindow::getWindowAttributes(CocoaWindowAttributes* attributes) const {
+        if ([NSThread isMainThread]) {
+            CocoaWindowAttributes attrs{0, 0, 0, 0};
+            queryIOSWindowAttributes(windowHandle, attrs);
+            std::lock_guard<std::mutex> lock(attributesMutex);
+            const_cast<CocoaWindow*>(this)->cachedAttributes = attrs;
+            *attributes = attrs;
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(attributesMutex);
+                *attributes = cachedAttributes;
+            }
+            const_cast<CocoaWindow*>(this)->updateWindowAttributesInternal(false);
+        }
+    }
+
+    int CocoaWindow::getRefreshRate() const {
+        if ([NSThread isMainThread]) {
+            int rate = queryIOSRefreshRate(windowHandle);
+            const_cast<CocoaWindow*>(this)->cachedRefreshRate.store(rate);
+            return rate;
+        } else {
+            int rate = cachedRefreshRate.load();
+            const_cast<CocoaWindow*>(this)->updateRefreshRateInternal(false);
+            return rate;
+        }
+    }
+
+    void CocoaWindow::toggleFullscreen() {}
+}
+'''
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
-    parser.add_argument('--audit-only', action='store_true')
-    args = parser.parse_args()
-
-    checkout(MACOS_PORT, 'https://github.com/QRMods/naruto-rise-macos.git')
-    sources = json.loads((MACOS_PORT / 'sources.json').read_text())
-    checkout(PC, sources['pc']['url'], sources['pc']['commit'])
-    checkout(PS5, sources['ps5']['url'], sources['ps5']['commit'])
-    checkout(SDK, sources['sdk']['url'], sources['sdk']['commit'])
-    checkout(PLUME, sources['plume']['url'], sources['plume']['commit'])
-
-    apply_patches(PC, sorted((MACOS_PORT / 'macos/patches/pc').glob('*.patch')))
-    apply_patches(SDK, [*sorted((PC / 'patches/sdk').glob('*.patch')),
-                        *sorted((MACOS_PORT / 'macos/patches/sdk').glob('*.patch'))])
-
-    if args.audit_only:
-        run_audit()
+def patch_file(path: Path, transform, marker=MARKER):
+    if not path.is_file():
+        print(f'[PATCH][SKIP] Missing: {path}', flush=True)
         return
+    text = path.read_text()
+    if marker in text:
+        return
+    updated = transform(text)
+    if updated != text:
+        path.write_text(f'{marker}\n{updated}')
+        print(f'[PATCH][OK] {path.name}', flush=True)
 
-    prepare_game_files()
-    best_cpu = detect_best_apple_cpu()
-    moltenvk_fw = fetch_moltenvk_ios()
 
-    run('git', '-C', SDK, 'submodule', 'update', '--init', '--depth', '1', '--jobs', args.jobs)
-    run('git', '-C', PC, 'submodule', 'update', '--init', '--depth', '1', '--jobs', args.jobs,
-        *(f'tools/xenosrecomp/thirdparty/{n}' for n in ('dxc-bin', 'fmt', 'smol-v', 'xxHash', 'zstd')),
-        'third_party/rmlui', 'third_party/freetype')
-    run('git', '-C', PLUME, 'submodule', 'update', '--init', '--depth', '1', '--jobs', args.jobs,
-        'contrib/volk', 'contrib/Vulkan-Headers', 'contrib/VulkanMemoryAllocator')
+def patch_platform_posix(pc: Path):
+    target = pc / 'app/src/gpu/common/platform_posix.cpp'
 
-    apply_ios_patches(ROOT, PC, SDK, PLUME)
+    def transform(text: str) -> str:
+        text = text.replace(
+            '#include <mach/mach_vm.h>',
+            '#include <TargetConditionals.h>\n'
+            '#if !TARGET_OS_IPHONE\n'
+            '#include <mach/mach_vm.h>\n'
+            '#endif'
+        )
+        text = text.replace(
+            'pthread_set_qos_class_self_np(priority == ThreadPriority::kLowest ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT, 0);',
+            '#if TARGET_OS_IPHONE\n'
+            '  pthread_set_qos_class_self_np(\n'
+            '      priority == ThreadPriority::kLowest ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0);\n'
+            '#else\n'
+            '  pthread_set_qos_class_self_np(\n'
+            '      priority == ThreadPriority::kLowest ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT, 0);\n'
+            '#endif'
+        )
+        old_vm = (
+            '  mach_vm_size_t read = 0;\n'
+            '  const kern_return_t result = mach_vm_read_overwrite(mach_task_self(), page, 1, mach_vm_address_t(&byte), &read);'
+        )
+        new_vm = (
+            '#if TARGET_OS_IPHONE\n'
+            '  vm_size_t read = 0;\n'
+            '  const kern_return_t result = vm_read_overwrite(mach_task_self(), vm_address_t(page), 1, vm_address_t(&byte), &read);\n'
+            '#else\n'
+            '  mach_vm_size_t read = 0;\n'
+            '  const kern_return_t result = mach_vm_read_overwrite(mach_task_self(), page, 1, mach_vm_address_t(&byte), &read);\n'
+            '#endif'
+        )
+        text = text.replace(old_vm, new_vm)
 
-    has_ninja = bool(shutil.which('ninja'))
-    gen = ['-G', 'Ninja'] if has_ninja else []
-    ninja_keep = ['--', '-k', '0'] if has_ninja else []
+        old_loader = 'void PrepareVulkanLoader() {\n  static std::once_flag once;\n  std::call_once(once, [] {'
+        new_loader = (
+            'void PrepareVulkanLoader() {\n'
+            '  static std::once_flag once;\n'
+            '  std::call_once(once, [] {\n'
+            '#if TARGET_OS_IPHONE\n'
+            '    const char* ios_candidates[] = {\n'
+            '        "@executable_path/Frameworks/MoltenVK.framework/MoltenVK",\n'
+            '        "MoltenVK.framework/MoltenVK",\n'
+            '        "@executable_path/Frameworks/libMoltenVK.dylib",\n'
+            '        "libMoltenVK.dylib",\n'
+            '    };\n'
+            '    for (const char* path : ios_candidates) {\n'
+            '      if (dlopen(path, RTLD_NOW | RTLD_GLOBAL)) break;\n'
+            '    }\n'
+            '    return;\n'
+            '#endif'
+        )
+        text = text.replace(old_loader, new_loader)
+        return text
 
-    ccache_flags = []
-    if shutil.which('ccache'):
-        ccache_flags = [
-            '-DCMAKE_C_COMPILER_LAUNCHER=ccache',
-            '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache',
-            '-DCMAKE_OBJC_COMPILER_LAUNCHER=ccache',
-            '-DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache',
-        ]
-        print('[CACHE] ccache enabled', flush=True)
+    patch_file(target, transform)
 
-    # 1. HOST (macOS ARM64): rexglue codegen + spirv-val + shader tools
-    rexglue_bin = BUILD / 'sdk-host-install/bin/rexglue'
-    if not rexglue_bin.is_file():
-        run('cmake', *gen, '-S', SDK, '-B', BUILD / 'sdk-host', '-DCMAKE_BUILD_TYPE=Release',
-            '-DCMAKE_OSX_ARCHITECTURES=arm64', *ccache_flags,
-            f'-DCMAKE_INSTALL_PREFIX={BUILD / "sdk-host-install"}',
-            f'-DCPM_SOURCE_CACHE={BUILD / "dependencies"}', '-DREXGLUE_ENABLE_TRACY=OFF',
-            '-DREXGLUE_ENABLE_FIDELITYFX=OFF', '-DREXGLUE_ENABLE_PERF_COUNTERS=OFF')
-        run('cmake', '--build', BUILD / 'sdk-host', '--target', 'install', '--parallel', args.jobs)
-    else:
-        print(f'[CACHE] Reusing host rexglue: {rexglue_bin}', flush=True)
 
-    run(rexglue_bin, 'codegen', build_manifest(), cwd=PC / 'app')
-    (PC / 'app/generated/default/codegen.build.stamp').touch()
+def patch_app_entry(pc: Path):
+    """Подключает SDL_main.h (UIApplicationMain) и обходит fork-супервизор на iOS."""
+    target = pc / 'app/src/app_entry.cpp'
 
-    validator = BUILD / 'spirv-tools/tools/spirv-val'
-    if not validator.is_file():
-        spirv = SDK / 'thirdparty'
-        run('cmake', *gen, '-S', spirv / 'spirv-tools', '-B', BUILD / 'spirv-tools', '-DCMAKE_BUILD_TYPE=Release',
-            '-DCMAKE_OSX_ARCHITECTURES=arm64', *ccache_flags,
-            f'-DSPIRV-Headers_SOURCE_DIR={spirv / "spirv-headers"}',
-            '-DSPIRV_SKIP_TESTS=ON', '-DSPIRV_WERROR=OFF')
-        run('cmake', '--build', BUILD / 'spirv-tools', '--target', 'spirv-val', '--parallel', args.jobs)
-    else:
-        print(f'[CACHE] Reusing host spirv-val: {validator}', flush=True)
+    def transform(text: str) -> str:
+        text = text.replace(
+            '#include <mach-o/dyld.h>',
+            '#include <mach-o/dyld.h>\n'
+            '#include <TargetConditionals.h>\n'
+            '#if TARGET_OS_IPHONE\n'
+            '#include <SDL3/SDL_main.h>\n'
+            '#endif'
+        )
+        text = text.replace(
+            'int RunWindowedApp(int argc, char** argv) {\n',
+            'int RunWindowedApp(int argc, char** argv) {\n'
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '  return RunChildWindowedApp(argc, argv);\n'
+            '#endif\n'
+        )
+        return text
 
-    host_compress, host_smolv = build_host_shader_tools(gen, ccache_flags, args.jobs)
+    patch_file(target, transform)
 
-    # 2. TARGET (iOS ARM64 / A19)
-    opt_c = (
-        f'-O3 -flto=thin -mcpu={best_cpu} -fomit-frame-pointer '
-        '-fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections -DNDEBUG'
+
+def patch_home_button_mac(pc: Path):
+    """На iOS AppKit недоступен — отключаем код home_button_mac.mm под TARGET_OS_IPHONE."""
+    target = pc / 'app/src/menu/home_button_mac.mm'
+
+    def transform(text: str) -> str:
+        return (
+            '#include <TargetConditionals.h>\n'
+            '#if !TARGET_OS_IPHONE\n'
+            + text +
+            '\n#endif\n'
+        )
+
+    patch_file(target, transform)
+
+
+def patch_data_paths(pc: Path):
+    target = pc / 'app/src/data_paths.cpp'
+
+    def transform(text: str) -> str:
+        header_add = (
+            '#if defined(__APPLE__)\n'
+            '#include <TargetConditionals.h>\n'
+            '#include <cstdlib>\n'
+            '#endif\n'
+        )
+        text = header_add + text
+        old_apple = (
+            '#if defined(__APPLE__)\n'
+            '    // In a macOS app bundle the executable is in Contents/MacOS; the defaults\n'
+            '    // and the data descriptor beside it are in Contents/Resources.\n'
+            '    if (paths.install_dir.filename() == "MacOS" &&\n'
+            '        paths.install_dir.parent_path().filename() == "Contents")\n'
+            '      paths.distribution_dir = paths.resources_dir =\n'
+            '          paths.install_dir.parent_path() / "Resources";\n'
+            '#endif'
+        )
+        new_apple = (
+            '#if defined(__APPLE__)\n'
+            '#if TARGET_OS_IPHONE\n'
+            '    if (const char* home = std::getenv("HOME"); home && home[0]) {\n'
+            '      paths.distribution_dir = std::filesystem::path(home) / "Documents";\n'
+            '    }\n'
+            '#else\n'
+            '    if (paths.install_dir.filename() == "MacOS" &&\n'
+            '        paths.install_dir.parent_path().filename() == "Contents")\n'
+            '      paths.distribution_dir = paths.resources_dir =\n'
+            '          paths.install_dir.parent_path() / "Resources";\n'
+            '#endif\n'
+            '#endif'
+        )
+        return text.replace(old_apple, new_apple)
+
+    patch_file(target, transform)
+
+
+def patch_fork_calls(pc: Path):
+    """iOS SDK запрещает fork() на этапе компиляции (API_UNAVAILABLE(ios))."""
+    for rel in ('app/src/narutorise_app.h', 'app/src/diagnostics/supervisor.cpp'):
+        target = pc / rel
+
+        def transform(text: str) -> str:
+            if 'fork()' not in text:
+                return text
+            header = (
+                '#if defined(__APPLE__)\n'
+                '#include <TargetConditionals.h>\n'
+                '#endif\n'
+            )
+            text = header + text
+            return re.sub(
+                r'\bfork\s*\(\s*\)',
+                '([]() -> pid_t {\n'
+                '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+                '  return -1;\n'
+                '#else\n'
+                '  return ::fork();\n'
+                '#endif\n'
+                '}())',
+                text
+            )
+
+        patch_file(target, transform)
+
+
+def patch_plume(pc: Path, plume: Path):
+    cmake = pc / 'tools/native-renderer/plume-engine.cmake'
+
+    def transform_cmake(text: str) -> str:
+        old = (
+            '        target_link_libraries(native_renderer_plume_vulkan PUBLIC "-framework Cocoa" "-framework QuartzCore"\n'
+            '                              "-framework Metal")'
+        )
+        new = (
+            '        if(IOS)\n'
+            '            target_link_libraries(native_renderer_plume_vulkan PUBLIC "-framework UIKit" "-framework Foundation"\n'
+            '                                  "-framework QuartzCore" "-framework Metal" "-framework IOSurface")\n'
+            '        else()\n'
+            '            target_link_libraries(native_renderer_plume_vulkan PUBLIC "-framework Cocoa" "-framework QuartzCore"\n'
+            '                                  "-framework Metal")\n'
+            '        endif()'
+        )
+        return text.replace(old, new)
+
+    patch_file(cmake, transform_cmake, marker=CMAKE_MARKER)
+
+    plume_mm = plume / 'plume_apple.mm'
+
+    def transform_mm(text: str) -> str:
+        return (
+            '#include <TargetConditionals.h>\n'
+            '#if !TARGET_OS_IPHONE\n'
+            + text +
+            '\n#else\n'
+            + PLUME_IOS_UIKIT_IMPL +
+            '\n#endif\n'
+        )
+
+    patch_file(plume_mm, transform_mm)
+
+
+def patch_volk_ios(plume: Path):
+    """Направляет volk на прямой dlopen вшитого MoltenVK.framework на iOS."""
+    target = plume / 'contrib/volk/volk.c'
+
+    def transform(text: str) -> str:
+        needle = 'module = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);'
+        if needle not in text:
+            return text
+        header = (
+            '#if defined(__APPLE__)\n'
+            '#include <TargetConditionals.h>\n'
+            '#endif\n'
+        )
+        replacement = (
+            '#if TARGET_OS_IPHONE\n'
+            '\tmodule = dlopen("@executable_path/Frameworks/MoltenVK.framework/MoltenVK", RTLD_NOW | RTLD_LOCAL);\n'
+            '\tif (!module)\n'
+            '\t\tmodule = dlopen("MoltenVK.framework/MoltenVK", RTLD_NOW | RTLD_LOCAL);\n'
+            '\tif (!module)\n'
+            '#endif\n'
+            '\t' + needle
+        )
+        return header + text.replace(needle, replacement, 1)
+
+    patch_file(target, transform)
+
+
+def patch_shader_cache(pc: Path):
+    """При кросс-компиляции под iOS использует хостовые macOS shader_compress, smolv_encode и XenosRecomp."""
+    target = pc / 'tools/native-renderer/shader-cache.cmake'
+
+    def transform(text: str) -> str:
+        text = text.replace(
+            '  add_executable(${target}_shader_compress "${tools}/shader-compress.cpp")\n'
+            '  target_link_libraries(${target}_shader_compress PRIVATE libzstd_static)\n'
+            '  target_link_libraries(${target} PRIVATE libzstd_static)',
+            '  target_link_libraries(${target} PRIVATE libzstd_static)\n'
+            '  if(IOS AND NARUTORISE_HOST_SHADER_COMPRESS)\n'
+            '    set(_shader_compress_cmd "${NARUTORISE_HOST_SHADER_COMPRESS}")\n'
+            '    set(_shader_compress_dep "${NARUTORISE_HOST_SHADER_COMPRESS}")\n'
+            '  else()\n'
+            '    add_executable(${target}_shader_compress "${tools}/shader-compress.cpp")\n'
+            '    target_link_libraries(${target}_shader_compress PRIVATE libzstd_static)\n'
+            '    set(_shader_compress_cmd "$<TARGET_FILE:${target}_shader_compress>")\n'
+            '    set(_shader_compress_dep ${target}_shader_compress)\n'
+            '  endif()'
+        )
+        text = text.replace(
+            '    add_executable(${target}_smolv_encode "${tools}/smolv-encode.cpp")\n'
+            '    target_link_libraries(${target}_smolv_encode PRIVATE ${target}_smolv)\n'
+            '    target_link_libraries(${target} PRIVATE ${target}_smolv)\n'
+            '    target_compile_definitions(${target} PRIVATE NARUTORISE_SHADER_CACHE_SPIRV=1)\n'
+            '    set(spirv --spirv-val "${NARUTORISE_SPIRV_VAL}" --smolv-encode "$<TARGET_FILE:${target}_smolv_encode>"\n'
+            '              --passes "${passes}")\n'
+            '    set(spirv_outputs "${out}/shader_cache_spirv.bin" "${out}/shader_manifest.json")\n'
+            '    set(spirv_encoder ${target}_smolv_encode)  # Reruns the chain when the encoder changes.',
+            '    target_link_libraries(${target} PRIVATE ${target}_smolv)\n'
+            '    target_compile_definitions(${target} PRIVATE NARUTORISE_SHADER_CACHE_SPIRV=1)\n'
+            '    if(IOS AND NARUTORISE_HOST_SMOLV_ENCODE)\n'
+            '      set(_smolv_encode_cmd "${NARUTORISE_HOST_SMOLV_ENCODE}")\n'
+            '      set(spirv_encoder "${NARUTORISE_HOST_SMOLV_ENCODE}")\n'
+            '    else()\n'
+            '      add_executable(${target}_smolv_encode "${tools}/smolv-encode.cpp")\n'
+            '      target_link_libraries(${target}_smolv_encode PRIVATE ${target}_smolv)\n'
+            '      set(_smolv_encode_cmd "$<TARGET_FILE:${target}_smolv_encode>")\n'
+            '      set(spirv_encoder ${target}_smolv_encode)\n'
+            '    endif()\n'
+            '    set(spirv --spirv-val "${NARUTORISE_SPIRV_VAL}" --smolv-encode "${_smolv_encode_cmd}"\n'
+            '              --passes "${passes}")\n'
+            '    set(spirv_outputs "${out}/shader_cache_spirv.bin" "${out}/shader_manifest.json")'
+        )
+        text = text.replace(
+            '      CMAKE_ARGS -DCMAKE_BUILD_TYPE=RelWithDebInfo "-DCMAKE_C_COMPILER=${c_compiler}"\n'
+            '                 "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}" "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"',
+            '      CMAKE_ARGS -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_SYSTEM_NAME=Darwin\n'
+            '                 -DCMAKE_OSX_SYSROOT=macosx -DCMAKE_OSX_ARCHITECTURES=arm64\n'
+            '                 "-DCMAKE_C_COMPILER=/usr/bin/cc" "-DCMAKE_CXX_COMPILER=/usr/bin/c++"\n'
+            '                 "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"'
+        )
+        text = text.replace(
+            '--compressor "$<TARGET_FILE:${target}_shader_compress>"',
+            '--compressor "${_shader_compress_cmd}"'
+        )
+        text = text.replace(
+            '${scripts} ${spirv_encoder} ${pass_sources} ${target}_shader_compress',
+            '${scripts} ${spirv_encoder} ${pass_sources} ${_shader_compress_dep}'
+        )
+        return text
+
+    patch_file(target, transform, marker=CMAKE_MARKER)
+
+
+def patch_sdk_ios(sdk: Path):
+    """Отключает сборку десктопных vulkan-loader/moltenvk под iOS, разводит out/ios-arm64 и фиксит SDL/Vulkan."""
+    # 1. Изолируем output dir для iOS, чтобы не перезаписывать mac-arm64
+    patch_file(
+        sdk / 'CMakeLists.txt',
+        lambda t: t.replace(
+            'set(REX_PLATFORM "mac-arm64")',
+            'if(IOS)\n            set(REX_PLATFORM "ios-arm64")\n        else()\n            set(REX_PLATFORM "mac-arm64")\n        endif()'
+        ),
+        marker=CMAKE_MARKER
     )
-    opt_cxx = f'{opt_c} -fvisibility-inlines-hidden'
-    ios_flags = [
-        '-DCMAKE_SYSTEM_NAME=iOS',
-        '-DCMAKE_SYSTEM_PROCESSOR=arm64',
-        '-DCMAKE_OSX_SYSROOT=iphoneos',
-        '-DCMAKE_OSX_ARCHITECTURES=arm64',
-        '-DCMAKE_OSX_DEPLOYMENT_TARGET=18.0',
-        '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY',
-        '-DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO',
-        *ccache_flags,
-        f'-DCMAKE_C_FLAGS_RELEASE={opt_c}',
-        f'-DCMAKE_CXX_FLAGS_RELEASE={opt_cxx}',
-        '-DCMAKE_EXE_LINKER_FLAGS_RELEASE=-flto=thin -Wl,-dead_strip',
-        '-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=-flto=thin -Wl,-dead_strip',
-        f'-DCMAKE_FRAMEWORK_PATH={moltenvk_fw.parent}',
-    ]
 
-    # 3. Кросс-компиляция SDK под iOS (без хостовых CLI-утилит и десктопного MoltenVK)
-    run('cmake', *gen, '-S', SDK, '-B', BUILD / 'sdk-ios', '-DCMAKE_BUILD_TYPE=Release',
-        *ios_flags, f'-DCMAKE_INSTALL_PREFIX={BUILD / "sdk-ios-install"}',
-        f'-DCPM_SOURCE_CACHE={BUILD / "dependencies"}', '-DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON',
-        '-DREXGLUE_BUILD_TOOLS=OFF', '-DREXGLUE_ENABLE_TRACY=OFF',
-        '-DREXGLUE_ENABLE_FIDELITYFX=OFF', '-DREXGLUE_ENABLE_PERF_COUNTERS=OFF')
-    run('cmake', '--build', BUILD / 'sdk-ios', '--target', 'install', '--parallel', args.jobs, *ninja_keep)
+    # 2. Пропускаем vulkan-loader и moltenvk при кросс-компиляции под iOS
+    def transform_thirdparty(text: str) -> str:
+        text = text.replace(
+            '    if(APPLE)\n        list(APPEND REQUIRED_SUBMODULES vulkan-loader moltenvk)\n    endif()',
+            '    if(APPLE AND NOT IOS)\n        list(APPEND REQUIRED_SUBMODULES vulkan-loader moltenvk)\n    endif()'
+        )
+        text = text.replace(
+            '    if(APPLE)\n        # Build the loader and MoltenVK revisions shipped by the pinned SDK.',
+            '    if(APPLE AND NOT IOS)\n        # Build the loader and MoltenVK revisions shipped by the pinned SDK.'
+        )
+        return text
 
-    # 4. Кросс-компиляция игры и гостевых модулей под iOS
-    run('cmake', *gen, '-S', PC / 'app', '-B', BUILD / 'app-ios', '-DCMAKE_BUILD_TYPE=Release',
-        *ios_flags, f'-DCMAKE_PREFIX_PATH={BUILD / "sdk-ios-install"}',
-        '-DNARUTORISE_NATIVE_RENDERER_BOOTSTRAP=ON', f'-DNATIVE_RENDERER_PLUME_SOURCE={PLUME}',
-        f'-DNARUTORISE_GAME_DIR={GAME_DIR}', f'-DNARUTORISE_SHADER_STORE={BUILD / "shader-store"}',
-        f'-DNARUTORISE_SPIRV_VAL={validator}',
-        f'-DNARUTORISE_HOST_SHADER_COMPRESS={host_compress}',
-        f'-DNARUTORISE_HOST_SMOLV_ENCODE={host_smolv}',
-        '-DNARUTORISE_ENABLE_SENTRY=OFF')
+    patch_file(sdk / 'thirdparty/CMakeLists.txt', transform_thirdparty, marker=CMAKE_MARKER)
 
-    modules = sorted(f'narutorise_{f.name}' for f in (PC / 'app/generated').iterdir()
-                     if f.name != 'default' and (f / 'sources.cmake').is_file())
-    run('cmake', '--build', BUILD / 'app-ios', '--target', 'narutorise', *modules, '--parallel', args.jobs, *ninja_keep)
+    # 3. Не трогаем хостовые инструменты (rexcodegen, rexglue) и десктопный Vulkan при IOS
+    def transform_install(text: str) -> str:
+        text = re.sub(
+            r'set_target_properties\([^\)]*(?:rexcodegen|rexglue)[^\)]*\)',
+            lambda m: f'if(NOT IOS)\n{m.group(0)}\nendif()',
+            text,
+            flags=re.DOTALL
+        )
+        text = re.sub(
+            r'install\([^\)]*?(?:rexcodegen|rexglue|MoltenVK::MoltenVK|Vulkan::Loader|MoltenVK_icd\.json|libvulkan)[^\)]*\)',
+            lambda m: f'if(NOT IOS)\n{m.group(0)}\nendif()',
+            text,
+            flags=re.DOTALL
+        )
+        return text
 
-    package_ipa(moltenvk_fw)
+    patch_file(sdk / 'cmake/rexglue_install.cmake', transform_install, marker=CMAKE_MARKER)
+
+    # 4. SDL3 video driver на iOS — uikit, а не cocoa
+    def transform_sdl_ctx(text: str) -> str:
+        header = '#if defined(__APPLE__)\n#include <TargetConditionals.h>\n#endif\n'
+        return header + text.replace(
+            'requested_driver = "cocoa";',
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '  requested_driver = "uikit";\n'
+            '#else\n'
+            '  requested_driver = "cocoa";\n'
+            '#endif'
+        )
+
+    patch_file(sdk / 'src/ui/windowed_app_context_sdl.cpp', transform_sdl_ctx)
+
+    # 5. Прямой путь к MoltenVK.framework в vulkan_instance.cpp
+    def transform_vk_inst(text: str) -> str:
+        header = '#if defined(__APPLE__)\n#include <TargetConditionals.h>\n#endif\n'
+        return header + text.replace(
+            'loader_candidates.emplace_back("libMoltenVK.dylib");',
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '  loader_candidates.emplace_back("@executable_path/Frameworks/MoltenVK.framework/MoltenVK");\n'
+            '  loader_candidates.emplace_back("MoltenVK.framework/MoltenVK");\n'
+            '#endif\n'
+            '  loader_candidates.emplace_back("libMoltenVK.dylib");'
+        )
+
+    patch_file(sdk / 'src/ui/vulkan/vulkan_instance.cpp', transform_vk_inst)
+
+    # 6. Поиск гостевых .dylib (libnarutorise_ai2c.dylib) внутри Frameworks/
+    def transform_dynlib(text: str) -> str:
+        old = (
+            '    auto module_path = rex::filesystem::GetExecutableFolder() /\n'
+            '                       ("lib" + path.string() + ".dylib");\n'
+            '    handle_ = dlopen(module_path.c_str(), flags);\n'
+            '    if (handle_) return true;'
+        )
+        new = (
+            '    const auto lib_name = "lib" + path.string() + ".dylib";\n'
+            '    for (const auto& candidate : {\n'
+            '             rex::filesystem::GetExecutableFolder() / "Frameworks" / lib_name,\n'
+            '             rex::filesystem::GetExecutableFolder() / lib_name}) {\n'
+            '      handle_ = dlopen(candidate.c_str(), flags);\n'
+            '      if (handle_) return true;\n'
+            '    }'
+        )
+        return text.replace(old, new)
+
+    patch_file(sdk / 'src/core/dynlib_posix.cpp', transform_dynlib)
 
 
-if __name__ == '__main__':
-    main()
+def hook_ios_bootstrap(root: Path, pc: Path):
+    """Копирует ios_bootstrap.c в проект и привязывает его к таргету narutorise под iOS."""
+    src = root / 'ios_bootstrap.c'
+    if not src.is_file():
+        print('[PATCH][WARN] ios_bootstrap.c не найден, пропускаю', flush=True)
+        return
+    dst = pc / 'app/src/ios_bootstrap.c'
+    shutil.copy2(src, dst)
+
+    cmakelists = pc / 'app/CMakeLists.txt'
+
+    def transform(text: str) -> str:
+        return (
+            text + '\n'
+            'if(IOS)\n'
+            '    target_sources(narutorise PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ios_bootstrap.c")\n'
+            'endif()\n'
+        )
+
+    patch_file(cmakelists, transform, marker=CMAKE_MARKER)
+
+
+def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path):
+    print('[PATCH] Applying iOS + Apple A19 patches...', flush=True)
+    patch_platform_posix(pc)
+    patch_app_entry(pc)
+    patch_home_button_mac(pc)
+    patch_data_paths(pc)
+    patch_fork_calls(pc)
+    patch_plume(pc, plume)
+    patch_volk_ios(plume)
+    patch_shader_cache(pc)
+    patch_sdk_ios(sdk)
+    hook_ios_bootstrap(root, pc)
