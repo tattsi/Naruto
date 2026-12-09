@@ -196,6 +196,60 @@ def patch_plume(pc: Path, plume: Path):
     patch_file(plume_mm, transform_mm)
 
 
+def patch_volk_ios(plume: Path):
+    """Направляет volk на прямой dlopen вшитого MoltenVK.framework на iOS."""
+    target = plume / 'contrib/volk/volk.c'
+
+    def transform(text: str) -> str:
+        needle = 'module = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);'
+        if needle not in text:
+            return text
+        header = (
+            '#if defined(__APPLE__)\n'
+            '#include <TargetConditionals.h>\n'
+            '#endif\n'
+        )
+        replacement = (
+            '#if TARGET_OS_IPHONE\n'
+            '\tmodule = dlopen("@executable_path/Frameworks/MoltenVK.framework/MoltenVK", RTLD_NOW | RTLD_LOCAL);\n'
+            '\tif (!module)\n'
+            '\t\tmodule = dlopen("MoltenVK.framework/MoltenVK", RTLD_NOW | RTLD_LOCAL);\n'
+            '\tif (!module)\n'
+            '#endif\n'
+            '\t' + needle
+        )
+        return header + text.replace(needle, replacement, 1)
+
+    patch_file(target, transform)
+
+
+def patch_sdk_ios_vulkan(sdk: Path):
+    """Пропускает сборку десктопного macOS MoltenVK при таргете iOS (используем готовый MoltenVK.framework)."""
+    for rel in ('thirdparty/moltenvk/CMakeLists.txt', 'thirdparty/moltenvk/Common/CMakeLists.txt'):
+        target = sdk / rel
+
+        def transform(text: str) -> str:
+            return (
+                'if(IOS)\n'
+                '  message(STATUS "[iOS] Skipping bundled macOS MoltenVK build")\n'
+                '  return()\n'
+                'endif()\n'
+                + text
+            )
+
+        patch_file(target, transform, marker=CMAKE_MARKER)
+
+    # Логируем все упоминания MoltenVK / AppKit / Cocoa в CMake самого SDK для быстрой диагностики
+    patterns = re.compile(r'(moltenvk|appkit|cocoa|iokit)', re.IGNORECASE)
+    for cmake_file in [sdk / 'CMakeLists.txt', sdk / 'thirdparty/CMakeLists.txt',
+                       *sorted((sdk / 'cmake').glob('*.cmake'))]:
+        if not cmake_file.is_file():
+            continue
+        for lineno, line in enumerate(cmake_file.read_text().splitlines(), 1):
+            if patterns.search(line):
+                print(f'[SDK-SCAN] {cmake_file.relative_to(sdk)}:{lineno}: {line.strip()}', flush=True)
+
+
 def patch_sdk_dynlib(sdk: Path):
     """Разрешаем поиск гостевых .dylib модулей (libnarutorise_ai2c.dylib) внутри Frameworks/."""
     target = sdk / 'src/core/dynlib_posix.cpp'
@@ -249,5 +303,7 @@ def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path):
     patch_data_paths(pc)
     patch_fork_calls(pc)
     patch_plume(pc, plume)
+    patch_volk_ios(plume)
+    patch_sdk_ios_vulkan(sdk)
     patch_sdk_dynlib(sdk)
     hook_ios_bootstrap(root, pc)
