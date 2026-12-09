@@ -1136,7 +1136,34 @@ def audit_ios_hazards(pc: Path, sdk: Path, plume: Path):
         if hits:
             print(f'[PATCH][AUDIT] macOS frameworks in {label}: ' + ' | '.join(hits[:8]), flush=True)
 
+def patch_skip_desktop_vulkan_copy(pc: Path, sdk: Path):
+    """Убирает POST_BUILD копирование десктопных libvulkan.1.dylib / MoltenVK_icd.json на iOS."""
+    needles = ('libvulkan.1.dylib', 'MoltenVK_icd.json', 'vulkan/share/vulkan', 'vulkan/lib')
 
+    def handle_custom_cmd(block: str) -> str:
+        if any(n in block for n in needles):
+            end = '' if block.endswith('\n') else '\n'
+            return f'if(NOT IOS)\n{block}{end}endif()\n'
+        return block
+
+    cmake_files = [pc / 'app/CMakeLists.txt']
+    for folder in (pc / 'app/cmake', pc / 'tools/native-renderer', sdk / 'cmake'):
+        if folder.is_dir():
+            cmake_files.extend(folder.glob('*.cmake'))
+
+    for cf in cmake_files:
+        if not cf.is_file():
+            continue
+        raw = cf.read_text(errors='replace')
+        if any(n in raw for n in needles):
+            patch_file(
+                cf,
+                lambda t: _transform_cmake_blocks(t, ('add_custom_command',), handle_custom_cmd),
+                tag='IOS_SKIP_DESKTOP_VULKAN_COPY',
+                is_cmake=True,
+                quiet_miss=True,
+            )
+            
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path):
     print('[PATCH] Applying iOS + Apple A19 patches...', flush=True)
     patch_all_mach_vm(pc, sdk)
@@ -1151,5 +1178,6 @@ def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path):
     patch_shader_cache(pc)
     patch_sdk_ios(sdk)
     patch_app_cmake(pc)
+    patch_skip_desktop_vulkan_copy(pc, sdk)
     hook_ios_bootstrap(root, pc)
     audit_ios_hazards(pc, sdk, plume)
