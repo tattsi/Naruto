@@ -53,6 +53,14 @@ def detect_best_apple_cpu():
     return 'apple-a15'
 
 
+def get_ios_sysroot() -> str:
+    path = subprocess.check_output(
+        ['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], env=ENV, text=True
+    ).strip()
+    print(f'[IOS SDK] Using sysroot: {path}', flush=True)
+    return path
+
+
 def prepare_game_files():
     GAME_DIR.mkdir(parents=True, exist_ok=True)
     copied = []
@@ -178,9 +186,9 @@ def run_audit():
             out.append(f'... <truncated {len(lines) - max_lines} lines>')
 
     dump_file('App home_button_mac.mm', PC / 'app/src/menu/home_button_mac.mm')
-    dump_file('App formats.h', PC / 'app/src/gpu/backend/vulkan/formats.h')
+    dump_file('App CMakeLists.txt', PC / 'app/CMakeLists.txt')
     dump_file('SDK CMakeLists.txt', SDK / 'CMakeLists.txt')
-    dump_file('SDK thirdparty/CMakeLists.txt', SDK / 'thirdparty/CMakeLists.txt')
+    dump_file('SDK cmake/rexglue_install.cmake', SDK / 'cmake/rexglue_install.cmake')
     dump_file('Plume plume_apple.mm', PLUME / 'plume_apple.mm')
     dump_file('App app_entry.cpp', PC / 'app/src/app_entry.cpp')
 
@@ -388,6 +396,7 @@ def main():
 
     prepare_game_files()
     best_cpu = detect_best_apple_cpu()
+    ios_sysroot = get_ios_sysroot()
     moltenvk_fw = fetch_moltenvk_ios()
 
     run('git', '-C', SDK, 'submodule', 'update', '--init', '--depth', '1', '--jobs', args.jobs)
@@ -396,8 +405,6 @@ def main():
         'third_party/rmlui', 'third_party/freetype')
     run('git', '-C', PLUME, 'submodule', 'update', '--init', '--depth', '1', '--jobs', args.jobs,
         'contrib/volk', 'contrib/Vulkan-Headers', 'contrib/VulkanMemoryAllocator')
-
-    apply_ios_patches(ROOT, PC, SDK, PLUME)
 
     has_ninja = bool(shutil.which('ninja'))
     gen = ['-G', 'Ninja'] if has_ninja else []
@@ -413,7 +420,7 @@ def main():
         ]
         print('[CACHE] ccache enabled', flush=True)
 
-    # 1. HOST (macOS ARM64): rexglue codegen + spirv-val + shader tools
+    # 1. HOST (macOS ARM64 — ДО iOS-патчей, на чистом upstream SDK)
     rexglue_bin = BUILD / 'sdk-host-install/bin/rexglue'
     if not rexglue_bin.is_file():
         run('cmake', *gen, '-S', SDK, '-B', BUILD / 'sdk-host', '-DCMAKE_BUILD_TYPE=Release',
@@ -441,7 +448,10 @@ def main():
 
     host_compress, host_smolv = build_host_shader_tools(gen, ccache_flags, args.jobs)
 
-    # 2. TARGET (iOS ARM64 / A19)
+    # 2. Применяем iOS-патчи только после сборки хостовых инструментов
+    apply_ios_patches(ROOT, PC, SDK, PLUME)
+
+    # 3. TARGET (iOS ARM64 / A19)
     opt_c = (
         f'-O3 -flto=thin -mcpu={best_cpu} -fomit-frame-pointer '
         '-fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections -DNDEBUG'
@@ -451,7 +461,7 @@ def main():
     ios_flags = [
         '-DCMAKE_SYSTEM_NAME=iOS',
         '-DCMAKE_SYSTEM_PROCESSOR=arm64',
-        '-DCMAKE_OSX_SYSROOT=iphoneos',
+        f'-DCMAKE_OSX_SYSROOT={ios_sysroot}',
         '-DCMAKE_OSX_ARCHITECTURES=arm64',
         '-DCMAKE_OSX_DEPLOYMENT_TARGET=18.0',
         '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY',
@@ -459,12 +469,14 @@ def main():
         *ccache_flags,
         f'-DCMAKE_C_FLAGS_RELEASE={opt_c}',
         f'-DCMAKE_CXX_FLAGS_RELEASE={opt_cxx}',
+        f'-DCMAKE_OBJC_FLAGS_RELEASE={opt_c}',
+        f'-DCMAKE_OBJCXX_FLAGS_RELEASE={opt_cxx}',
         '-DCMAKE_EXE_LINKER_FLAGS_RELEASE=-flto=thin -Wl,-dead_strip',
         '-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=-flto=thin -Wl,-dead_strip',
         f'-DCMAKE_FRAMEWORK_PATH={moltenvk_fw.parent}',
     ]
 
-    # 3. Кросс-компиляция SDK под iOS
+    # 4. Кросс-компиляция SDK под iOS
     run('cmake', *gen, '-S', SDK, '-B', BUILD / 'sdk-ios', '-DCMAKE_BUILD_TYPE=Release',
         *ios_flags, f'-DCMAKE_INSTALL_PREFIX={sdk_ios_install}',
         f'-DCPM_SOURCE_CACHE={BUILD / "dependencies"}', '-DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON',
@@ -472,7 +484,7 @@ def main():
         '-DREXGLUE_ENABLE_FIDELITYFX=OFF', '-DREXGLUE_ENABLE_PERF_COUNTERS=OFF')
     run('cmake', '--build', BUILD / 'sdk-ios', '--target', 'install', '--parallel', args.jobs, *ninja_keep)
 
-    # 4. Кросс-компиляция игры и гостевых модулей под iOS
+    # 5. Кросс-компиляция игры и гостевых модулей под iOS
     run('cmake', *gen, '-S', PC / 'app', '-B', BUILD / 'app-ios', '-DCMAKE_BUILD_TYPE=Release',
         *ios_flags,
         f'-DCMAKE_PREFIX_PATH={sdk_ios_install}',
