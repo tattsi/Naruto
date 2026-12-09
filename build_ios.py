@@ -330,6 +330,7 @@ def main():
     opt_cxx = f'{opt_c} -fvisibility-inlines-hidden'
     ios_flags = [
         '-DCMAKE_SYSTEM_NAME=iOS',
+        '-DCMAKE_SYSTEM_PROCESSOR=arm64',
         '-DCMAKE_OSX_SYSROOT=iphoneos',
         '-DCMAKE_OSX_ARCHITECTURES=arm64',
         '-DCMAKE_OSX_DEPLOYMENT_TARGET=18.0',
