@@ -13,8 +13,9 @@ jobs:
       - name: Install Ninja
         run: brew install ninja
 
-      - name: Cache CPM, MoltenVK & Host Tools
-        uses: actions/cache@v4
+      - name: Restore Cache
+        id: cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             build-ios/dependencies
@@ -22,10 +23,20 @@ jobs:
             build-ios/sdk-host-install
             build-ios/spirv-tools/tools/spirv-val
           key: ${{ runner.os }}-naruto-ios-v2
-          save-always: true
 
       - name: Build optimized A19 IPA
         run: python3 build_ios.py
+
+      - name: Save Cache (always)
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build-ios/dependencies
+            build-ios/moltenvk
+            build-ios/sdk-host-install
+            build-ios/spirv-tools/tools/spirv-val
+          key: ${{ runner.os }}-naruto-ios-v2
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
