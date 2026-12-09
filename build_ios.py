@@ -270,6 +270,22 @@ def build_ios_icons(app_dir: Path):
     return generated
 
 
+def find_built_executable(binaries: Path) -> Path:
+    candidates = [
+        binaries / 'narutorise',
+        binaries / 'Release-iphoneos/narutorise',
+        binaries / 'narutorise.app/narutorise',
+        binaries / 'Release-iphoneos/narutorise.app/narutorise',
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    for p in binaries.rglob('narutorise'):
+        if p.is_file() and 'CMakeFiles' not in p.parts:
+            return p
+    raise RuntimeError('Бинарник narutorise не найден после сборки!')
+
+
 def package_ipa(moltenvk_fw):
     binaries = BUILD / 'app-ios'
     payload = BUILD / 'Payload'
@@ -278,9 +294,8 @@ def package_ipa(moltenvk_fw):
     shutil.rmtree(payload, ignore_errors=True)
     frameworks.mkdir(parents=True, exist_ok=True)
 
-    exe = next((p for p in [binaries / 'narutorise', binaries / 'Release-iphoneos/narutorise'] if p.is_file()), None)
-    if not exe:
-        raise RuntimeError('Бинарник narutorise не найден после сборки!')
+    exe = find_built_executable(binaries)
+    print(f'[IPA] Using executable: {exe}', flush=True)
     target_exe = app_dir / 'narutorise'
     shutil.copy2(exe, target_exe)
     strip_binary(target_exe)
@@ -290,7 +305,7 @@ def package_ipa(moltenvk_fw):
     shutil.copytree(moltenvk_fw, frameworks / 'MoltenVK.framework', dirs_exist_ok=True)
 
     for lib in binaries.rglob('*.dylib'):
-        if 'moltenvk' in lib.name.lower():
+        if 'moltenvk' in lib.name.lower() or 'CMakeFiles' in lib.parts:
             continue
         dst = frameworks / lib.name
         shutil.copy2(lib, dst)
@@ -302,11 +317,12 @@ def package_ipa(moltenvk_fw):
 
     defaults_toml = app_dir / 'defaults/narutorise.toml'
     defaults_toml.parent.mkdir(parents=True, exist_ok=True)
-    base_cfg = (PC / 'app/narutorise.toml').read_text() if (PC / 'app/narutorise.toml').is_file() else ''
-    macos_cfg = (MACOS_PORT / 'macos/narutorise.toml').read_text() if (MACOS_PORT / 'macos/narutorise.toml').is_file() else ''
-    defaults_toml.write_text(
-        base_cfg + '\n' + macos_cfg + '\n# iOS A19 Tuning\nfps_limit = 60\nvsync = true\n'
-    )
+    macos_cfg_path = MACOS_PORT / 'macos/narutorise.toml'
+    base_cfg_path = PC / 'app/narutorise.toml'
+    if macos_cfg_path.is_file():
+        shutil.copy2(macos_cfg_path, defaults_toml)
+    elif base_cfg_path.is_file():
+        shutil.copy2(base_cfg_path, defaults_toml)
 
     icon_files = build_ios_icons(app_dir)
 
@@ -431,6 +447,7 @@ def main():
         '-fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections -DNDEBUG'
     )
     opt_cxx = f'{opt_c} -fvisibility-inlines-hidden'
+    sdk_ios_install = BUILD / 'sdk-ios-install'
     ios_flags = [
         '-DCMAKE_SYSTEM_NAME=iOS',
         '-DCMAKE_SYSTEM_PROCESSOR=arm64',
@@ -447,9 +464,9 @@ def main():
         f'-DCMAKE_FRAMEWORK_PATH={moltenvk_fw.parent}',
     ]
 
-    # 3. Кросс-компиляция SDK под iOS (без хостовых CLI-утилит и десктопного MoltenVK)
+    # 3. Кросс-компиляция SDK под iOS
     run('cmake', *gen, '-S', SDK, '-B', BUILD / 'sdk-ios', '-DCMAKE_BUILD_TYPE=Release',
-        *ios_flags, f'-DCMAKE_INSTALL_PREFIX={BUILD / "sdk-ios-install"}',
+        *ios_flags, f'-DCMAKE_INSTALL_PREFIX={sdk_ios_install}',
         f'-DCPM_SOURCE_CACHE={BUILD / "dependencies"}', '-DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON',
         '-DREXGLUE_BUILD_TOOLS=OFF', '-DREXGLUE_ENABLE_TRACY=OFF',
         '-DREXGLUE_ENABLE_FIDELITYFX=OFF', '-DREXGLUE_ENABLE_PERF_COUNTERS=OFF')
@@ -457,7 +474,12 @@ def main():
 
     # 4. Кросс-компиляция игры и гостевых модулей под iOS
     run('cmake', *gen, '-S', PC / 'app', '-B', BUILD / 'app-ios', '-DCMAKE_BUILD_TYPE=Release',
-        *ios_flags, f'-DCMAKE_PREFIX_PATH={BUILD / "sdk-ios-install"}',
+        *ios_flags,
+        f'-DCMAKE_PREFIX_PATH={sdk_ios_install}',
+        f'-DCMAKE_FIND_ROOT_PATH={sdk_ios_install}',
+        '-DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH',
+        '-DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH',
+        '-DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH',
         '-DNARUTORISE_NATIVE_RENDERER_BOOTSTRAP=ON', f'-DNATIVE_RENDERER_PLUME_SOURCE={PLUME}',
         f'-DNARUTORISE_GAME_DIR={GAME_DIR}', f'-DNARUTORISE_SHADER_STORE={BUILD / "shader-store"}',
         f'-DNARUTORISE_SPIRV_VAL={validator}',
