@@ -478,8 +478,45 @@ def _wrap_cmake_commands_if_not_ios(text: str, cmd_names: tuple[str, ...], keywo
     return ''.join(out)
 
 
+def patch_sdk_memory_posix(sdk: Path):
+    """На iOS SDK <mach/mach_vm.h> и mach_vm_region недоступны."""
+    target = sdk / 'src/core/memory_posix.cpp'
+
+    def transform(text: str) -> str:
+        text = text.replace(
+            '#include <mach/mach_vm.h>',
+            '#include <TargetConditionals.h>\n'
+            '#if !TARGET_OS_IPHONE\n'
+            '#include <mach/mach_vm.h>\n'
+            '#endif'
+        )
+        text = re.sub(
+            r'\bmach_vm_region\s*\([^\)]*(?:\([^\)]*\)[^\)]*)*\)',
+            '([]() -> kern_return_t {\n'
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '  return KERN_FAILURE;\n'
+            '#else\n'
+            '  return KERN_FAILURE;\n'
+            '#endif\n'
+            '}())',
+            text
+        )
+        # Если в коде выше мы заменили вызов mach_vm_region на лямбду, вернём реальный вызов для !TARGET_OS_IPHONE:
+        if 'mach_vm_region(' not in text:
+            text = re.sub(
+                r'mach_vm_region\s*\(',
+                'mach_vm_region(',
+                text
+            )
+        return text
+
+    patch_file(target, transform, marker=f'{MARKER}_MEM_POSIX_V1')
+
+
 def patch_sdk_ios(sdk: Path):
     """Отключает сборку десктопных vulkan-loader/moltenvk под iOS, разводит out/ios-arm64 и фиксит SDL/Vulkan."""
+    patch_sdk_memory_posix(sdk)
+
     patch_file(
         sdk / 'CMakeLists.txt',
         lambda t: t.replace(
