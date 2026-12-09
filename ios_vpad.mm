@@ -195,7 +195,7 @@ static void saveLayoutLocked() {
 }
 
 // SDL3 Virtual Joystick bridge
-static SDL_VirtualJoystick* g_sdlVirtJoy = nullptr;
+static SDL_Joystick* g_sdlVirtJoy = nullptr;
 static SDL_JoystickID g_sdlJoyId = 0;
 static bool g_sdlVirtReady = false;
 
@@ -209,24 +209,21 @@ static void ensureSDLVirtualJoystick() {
     SDL_VirtualJoystickDesc desc;
     SDL_INIT_INTERFACE(&desc);
     desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
-    desc.naxes = 6;     // 0:LX, 1:LY, 2:RX, 3:RY, 4:LT(-32768..32767), 5:RT(-32768..32767)
-    desc.nbuttons = 13; // 0:A, 1:B, 2:X, 3:Y, 4:Back, 5:Guide, 6:Start, 7:L3, 8:R3, 9:LB, 10:RB, 11:DPadUp, 12:DPadDown + DPadLeft/Right via hat or extra buttons
+    desc.naxes = 6;      // 0:LX, 1:LY, 2:RX, 3:RY, 4:LT(-32768..32767), 5:RT(-32768..32767)
+    desc.nbuttons = 15; // 0:A, 1:B, 2:X, 3:Y, 4:Back, 5:Guide, 6:Start, 7:L3, 8:R3, 9:LB, 10:RB, 11:DPadUp, 12:DPadDown, 13:DPadLeft, 14:DPadRight
     desc.nhats = 1;
     desc.name = "NarutoRise iOS Touchpad";
     desc.vendor_id = 0x045E;
     desc.product_id = 0x028E;
-
-    // Expose extra buttons (13=DPadLeft, 14=DPadRight) so custom keybinds work either way
-    desc.nbuttons = 15;
 
     g_sdlJoyId = SDL_AttachVirtualJoystick(&desc);
     if (g_sdlJoyId != 0) {
         g_sdlVirtJoy = SDL_OpenJoystick(g_sdlJoyId);
         if (g_sdlVirtJoy) {
             g_sdlVirtReady = true;
-            SDL_SetVirtualJoystickAxis(g_sdlVirtJoy, 4, -32768);
-            SDL_SetVirtualJoystickAxis(g_sdlVirtJoy, 5, -32768);
-            SDL_SetVirtualJoystickHat(g_sdlVirtJoy, 0, SDL_HAT_CENTERED);
+            SDL_SetJoystickVirtualAxis(g_sdlVirtJoy, 4, -32768);
+            SDL_SetJoystickVirtualAxis(g_sdlVirtJoy, 5, -32768);
+            SDL_SetJoystickVirtualHat(g_sdlVirtJoy, 0, SDL_HAT_CENTERED);
             std::fprintf(stderr, "[ios_vpad] Attached SDL virtual gamepad id=%u\n", (unsigned)g_sdlJoyId);
         }
     }
@@ -237,7 +234,7 @@ static void vpadSetAxis(int axis, float normVal) {
     if (!g_sdlVirtJoy) return;
     float clamped = std::clamp(normVal, -1.0f, 1.0f);
     Sint16 v = (Sint16)std::lround(clamped * 32767.0f);
-    SDL_SetVirtualJoystickAxis(g_sdlVirtJoy, axis, v);
+    SDL_SetJoystickVirtualAxis(g_sdlVirtJoy, axis, v);
 }
 
 static void vpadSetTrigger(int axis, float norm01) {
@@ -245,19 +242,19 @@ static void vpadSetTrigger(int axis, float norm01) {
     if (!g_sdlVirtJoy) return;
     float clamped = std::clamp(norm01, 0.0f, 1.0f);
     Sint16 v = (Sint16)std::lround((clamped * 2.0f - 1.0f) * 32767.0f);
-    SDL_SetVirtualJoystickAxis(g_sdlVirtJoy, axis, v);
+    SDL_SetJoystickVirtualAxis(g_sdlVirtJoy, axis, v);
 }
 
 static void vpadSetButton(int btnIndex, bool pressed) {
     ensureSDLVirtualJoystick();
     if (!g_sdlVirtJoy) return;
-    SDL_SetVirtualJoystickButton(g_sdlVirtJoy, btnIndex, pressed ? true : false);
+    SDL_SetJoystickVirtualButton(g_sdlVirtJoy, btnIndex, pressed);
 }
 
 static void vpadSetHat(Uint8 hatMask) {
     ensureSDLVirtualJoystick();
     if (!g_sdlVirtJoy) return;
-    SDL_SetVirtualJoystickHat(g_sdlVirtJoy, 0, hatMask);
+    SDL_SetJoystickVirtualHat(g_sdlVirtJoy, 0, hatMask);
 }
 
 static bool hasPhysicalGameController() {
@@ -764,16 +761,16 @@ static bool hasPhysicalGameController() {
     self.controlsLayer.backgroundColor = [UIColor clearColor];
     [self.containerView addSubview:self.controlsLayer];
 
-    __weak typeof(self) weakSelf = self;
+    __block NarutoVPadOverlayController* weakSelf = self;
     void (^selectBlock)(int) = ^(int ctlId) {
-        __strong typeof(self) s = weakSelf;
+        NarutoVPadOverlayController* s = weakSelf;
         if (!s) return;
         s.selectedControlId = ctlId;
         [s syncSlidersFromSelected];
         [s highlightSelectedControl];
     };
     void (^moveBlock)(int, CGPoint) = ^(int ctlId, CGPoint newCenter) {
-        __strong typeof(self) s = weakSelf;
+        NarutoVPadOverlayController* s = weakSelf;
         if (!s || !s.controlsLayer) return;
         CGFloat w = std::max((CGFloat)1.0, s.controlsLayer.bounds.size.width);
         CGFloat h = std::max((CGFloat)1.0, s.controlsLayer.bounds.size.height);
