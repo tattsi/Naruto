@@ -269,7 +269,7 @@ def _transform_cmake_blocks(text: str, cmd_names: tuple[str, ...], handler) -> s
 
 def patch_all_mach_vm(pc: Path, sdk: Path):
     """Заменяет недоступный на iOS <mach/mach_vm.h> во всех исходниках SDK и App."""
-    inc_re = re.compile(r'#\s*include\s*[<"]mach/mach_vm\.h[>"]')
+    inc_re = re.compile(r'^[ \t]*#\s*include\s*[<"]mach/mach_vm\.h[>"]', re.MULTILINE)
     for base in (sdk / 'src', pc / 'app/src'):
         for p in iter_source_files(base):
             txt = p.read_text(errors='replace')
@@ -290,7 +290,7 @@ def patch_platform_posix(pc: Path):
         if old_qos in text:
             text = text.replace(
                 old_qos,
-                '#if TARGET_OS_IPHONE\n'
+                '\n#if TARGET_OS_IPHONE\n'
                 '  pthread_set_qos_class_self_np(\n'
                 '      priority == ThreadPriority::kLowest ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0);\n'
                 '#else\n'
@@ -439,7 +439,7 @@ def patch_data_paths(pc: Path):
 
 
 def patch_fork_calls(pc: Path):
-    """iOS SDK запрещает fork() на этапе компиляции (API_UNAVAILABLE(ios)). Комментарии не трогаем."""
+    """iOS SDK запрещает fork() на этапе компиляции (API_UNAVAILABLE(ios)). Комментарии и .c не трогаем."""
     fork_repl = (
         '([]() -> pid_t {\n'
         '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
@@ -452,6 +452,8 @@ def patch_fork_calls(pc: Path):
     fork_re = re.compile(r'(?<![\w.>:])(?:::)?\bfork\s*\(\s*\)')
 
     for target in iter_source_files(pc / 'app/src'):
+        if target.suffix.lower() == '.c':
+            continue
         raw = target.read_text(errors='replace')
         if not fork_re.search(raw):
             continue
@@ -537,30 +539,36 @@ def patch_plume(pc: Path, plume: Path):
 
 
 def patch_volk_ios(plume: Path):
-    """Направляет volk на прямой dlopen вшитого MoltenVK.framework на iOS."""
+    """Направляет volk на прямой dlopen вшитого MoltenVK.framework на iOS, не ломая объявление void* module."""
     target = plume / 'contrib/volk/volk.c'
 
     def transform(text: str) -> str:
-        needle = 'module = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);'
-        if needle not in text:
+        pat = re.compile(
+            r'^([ \t]*)(void\s*\*\s*)?module\s*=\s*dlopen\(\s*"libvulkan\.dylib"\s*,\s*RTLD_NOW\s*\|\s*RTLD_LOCAL\s*\)\s*;',
+            re.MULTILINE,
+        )
+        m = pat.search(text)
+        if not m:
             return text
-        header = (
+        indent, decl = m.group(1), m.group(2) or ''
+        replacement = (
+            f'{indent}{decl}module = 0;\n'
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            f'{indent}module = dlopen("@executable_path/Frameworks/MoltenVK.framework/MoltenVK", RTLD_NOW | RTLD_LOCAL);\n'
+            f'{indent}if (!module)\n'
+            f'{indent}\tmodule = dlopen("MoltenVK.framework/MoltenVK", RTLD_NOW | RTLD_LOCAL);\n'
+            '#endif\n'
+            f'{indent}if (!module)\n'
+            f'{indent}\tmodule = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);'
+        )
+        header = '' if 'TargetConditionals.h' in text else (
             '#if defined(__APPLE__)\n'
             '#include <TargetConditionals.h>\n'
             '#endif\n'
         )
-        replacement = (
-            '#if TARGET_OS_IPHONE\n'
-            '\tmodule = dlopen("@executable_path/Frameworks/MoltenVK.framework/MoltenVK", RTLD_NOW | RTLD_LOCAL);\n'
-            '\tif (!module)\n'
-            '\t\tmodule = dlopen("MoltenVK.framework/MoltenVK", RTLD_NOW | RTLD_LOCAL);\n'
-            '\tif (!module)\n'
-            '#endif\n'
-            '\t' + needle
-        )
-        return header + text.replace(needle, replacement, 1)
+        return header + text[:m.start()] + replacement + text[m.end():]
 
-    patch_file(target, transform, tag='VOLK_IOS')
+    patch_file(target, transform, tag='VOLK_IOS_V3')
 
 
 def patch_shader_cache(pc: Path):
