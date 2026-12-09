@@ -216,6 +216,57 @@ def iter_source_files(root: Path):
         yield p
 
 
+def _count_cmake_parens(line: str) -> int:
+    in_quote = False
+    escaped = False
+    delta = 0
+    for ch in line:
+        if escaped:
+            escaped = False
+            continue
+        if ch == '\\' and in_quote:
+            escaped = True
+            continue
+        if ch == '"':
+            in_quote = not in_quote
+            continue
+        if ch == '#' and not in_quote:
+            break
+        if not in_quote:
+            if ch == '(':
+                delta += 1
+            elif ch == ')':
+                delta -= 1
+    return delta
+
+
+def _transform_cmake_blocks(text: str, cmd_names: tuple[str, ...], handler) -> str:
+    cmd_re = re.compile(r'(?i)^\s*(?:' + '|'.join(re.escape(c) for c in cmd_names) + r')\s*\(')
+    lines = text.splitlines(keepends=True)
+    out = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if cmd_re.match(line):
+            depth = 0
+            buf = []
+            j = i
+            while j < len(lines):
+                cur = lines[j]
+                buf.append(cur)
+                depth += _count_cmake_parens(cur)
+                j += 1
+                if depth <= 0:
+                    break
+            block = ''.join(buf)
+            out.append(handler(block))
+            i = j
+            continue
+        out.append(line)
+        i += 1
+    return ''.join(out)
+
+
 def patch_all_mach_vm(pc: Path, sdk: Path):
     """Заменяет недоступный на iOS <mach/mach_vm.h> во всех исходниках SDK и App."""
     inc_re = re.compile(r'#\s*include\s*[<"]mach/mach_vm\.h[>"]')
@@ -279,7 +330,7 @@ def patch_platform_posix(pc: Path):
 
 
 def patch_app_entry(pc: Path):
-    """Обходит fork-супервизор на iOS и подключает SDL_main.h именно в файле с int main(...)."""
+    """Обходит fork-супервизор на iOS и подключает SDL_main.h именно в файле с main() / REX_DEFINE_APP."""
     app_entry = pc / 'app/src/app_entry.cpp'
 
     def transform_bypass(text: str) -> str:
@@ -297,8 +348,7 @@ def patch_app_entry(pc: Path):
 
     patch_file(app_entry, transform_bypass, tag='APP_ENTRY_BYPASS')
 
-    # Находим файл, в котором реально определён main(), чтобы SDL3 не создал дубликат _main
-    main_re = re.compile(r'^\s*int\s+main\s*\(', re.MULTILINE)
+    main_re = re.compile(r'(?:^\s*int\s+main\s*\(|\bREX_DEFINE_APP\b)', re.MULTILINE)
     main_file = None
     candidates = [app_entry] + [p for p in iter_source_files(pc / 'app/src') if p != app_entry and p.suffix in ('.cpp', '.mm', '.c')]
     for p in candidates:
@@ -307,7 +357,7 @@ def patch_app_entry(pc: Path):
             break
 
     if main_file:
-        print(f'[PATCH][INFO] Found main() in {main_file.relative_to(pc)}', flush=True)
+        print(f'[PATCH][INFO] Found entry point in {main_file.relative_to(pc)}', flush=True)
 
         def inject_sdl_main(text: str) -> str:
             if 'SDL_main.h' in text:
@@ -324,7 +374,7 @@ def patch_app_entry(pc: Path):
 
         patch_file(main_file, inject_sdl_main, tag='SDL_MAIN_IOS')
     else:
-        print('[PATCH][INFO] No explicit int main() found in app/src (likely macro-defined by SDK)', flush=True)
+        print('[PATCH][WARN] Entry point (main / REX_DEFINE_APP) not found in app/src', flush=True)
 
 
 def patch_home_button_mac(pc: Path):
@@ -399,7 +449,7 @@ def patch_fork_calls(pc: Path):
         '#endif\n'
         '}())'
     )
-    fork_re = re.compile(r'(?<![:\w.])fork\s*\(\s*\)')
+    fork_re = re.compile(r'(?<![\w.>:])(?:::)?\bfork\s*\(\s*\)')
 
     for target in iter_source_files(pc / 'app/src'):
         raw = target.read_text(errors='replace')
@@ -445,6 +495,12 @@ def patch_fork_calls(pc: Path):
 def patch_plume(pc: Path, plume: Path):
     cmake = pc / 'tools/native-renderer/plume-engine.cmake'
 
+    def handle_clean_msg(block: str) -> str:
+        if 'must be clean' in block.lower():
+            end = '' if block.endswith('\n') else '\n'
+            return f'if(NOT IOS)\n{block}{end}endif()\n'
+        return block
+
     def transform_cmake(text: str) -> str:
         cocoa_re = re.compile(
             r'target_link_libraries\(\s*native_renderer_plume_vulkan\s+PUBLIC\s+'
@@ -459,9 +515,11 @@ def patch_plume(pc: Path, plume: Path):
             '                                  "-framework Metal")\n'
             '        endif()'
         )
-        return cocoa_re.sub(lambda _: replacement, text)
+        text = cocoa_re.sub(lambda _: replacement, text)
+        text = _transform_cmake_blocks(text, ('message',), handle_clean_msg)
+        return text
 
-    patch_file(cmake, transform_cmake, tag='PLUME_CMAKE', is_cmake=True)
+    patch_file(cmake, transform_cmake, tag='PLUME_CMAKE_V2', is_cmake=True)
 
     plume_mm = plume / 'plume_apple.mm'
 
@@ -570,57 +628,6 @@ def patch_shader_cache(pc: Path):
     patch_file(target, transform, tag='SHADER_CACHE', is_cmake=True)
 
 
-def _count_cmake_parens(line: str) -> int:
-    in_quote = False
-    escaped = False
-    delta = 0
-    for ch in line:
-        if escaped:
-            escaped = False
-            continue
-        if ch == '\\' and in_quote:
-            escaped = True
-            continue
-        if ch == '"':
-            in_quote = not in_quote
-            continue
-        if ch == '#' and not in_quote:
-            break
-        if not in_quote:
-            if ch == '(':
-                delta += 1
-            elif ch == ')':
-                delta -= 1
-    return delta
-
-
-def _transform_cmake_blocks(text: str, cmd_names: tuple[str, ...], handler) -> str:
-    cmd_re = re.compile(r'(?i)^\s*(?:' + '|'.join(re.escape(c) for c in cmd_names) + r')\s*\(')
-    lines = text.splitlines(keepends=True)
-    out = []
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        if cmd_re.match(line):
-            depth = 0
-            buf = []
-            j = i
-            while j < len(lines):
-                cur = lines[j]
-                buf.append(cur)
-                depth += _count_cmake_parens(cur)
-                j += 1
-                if depth <= 0:
-                    break
-            block = ''.join(buf)
-            out.append(handler(block))
-            i = j
-            continue
-        out.append(line)
-        i += 1
-    return ''.join(out)
-
-
 def patch_sdk_ios(sdk: Path):
     """Отключает сборку десктопных vulkan-loader/moltenvk под iOS, разводит out/ios-arm64 и фиксит SDL/Vulkan."""
     patch_file(
@@ -646,7 +653,8 @@ def patch_sdk_ios(sdk: Path):
 
     patch_file(sdk / 'thirdparty/CMakeLists.txt', transform_thirdparty, tag='SDK_THIRDPARTY_IOS', is_cmake=True)
 
-    tool_target_re = re.compile(r'(?<![/\w.-])(?:rexcodegen|rexglue)(?![/\w.-])')
+    tool_targets = {'rexcodegen', 'rexglue'}
+    tool_target_re = re.compile(r'(?<![/\w.:-])(?:rexcodegen|rexglue)(?![/\w.:-])')
     desktop_vk_keywords = ('MoltenVK::MoltenVK', 'Vulkan::Loader', 'MoltenVK_icd.json', 'libvulkan')
     cmake_install_kws = {
         'EXPORT', 'RUNTIME', 'LIBRARY', 'ARCHIVE', 'OBJECTS', 'FRAMEWORK', 'BUNDLE',
@@ -655,7 +663,8 @@ def patch_sdk_ios(sdk: Path):
     }
 
     def handle_prop_block(block: str) -> str:
-        if tool_target_re.search(block):
+        head = re.split(r'(?i)\bPROPERTIES\b', block, maxsplit=1)[0]
+        if tool_target_re.search(head):
             end = '' if block.endswith('\n') else '\n'
             return f'if(NOT IOS)\n{block}{end}endif()\n'
         return block
@@ -665,21 +674,24 @@ def patch_sdk_ios(sdk: Path):
             end = '' if block.endswith('\n') else '\n'
             return f'if(NOT IOS)\n{block}{end}endif()\n'
         m = re.search(r'(?i)\bTARGETS\b', block)
-        if not m or not tool_target_re.search(block):
+        if not m:
             return block
-        # Выясняем, есть ли среди TARGETS ещё цели кроме rexcodegen/rexglue
-        after = block[m.end():]
-        tokens = re.findall(r'[^\s()]+', after)
-        targets = []
-        for tok in tokens:
-            if tok.upper() in cmake_install_kws:
+        target_spans = []
+        for tok in re.finditer(r'[^\s()]+|\)', block[m.end():]):
+            word = tok.group(0)
+            if word == ')' or word.upper() in cmake_install_kws:
                 break
-            targets.append(tok)
-        non_tool = [t for t in targets if t not in ('rexcodegen', 'rexglue')]
+            target_spans.append((m.end() + tok.start(), m.end() + tok.end(), word))
+        matched_tools = [s for s in target_spans if s[2] in tool_targets]
+        if not matched_tools:
+            return block
+        non_tool = [s for s in target_spans if s[2] not in tool_targets]
         end = '' if block.endswith('\n') else '\n'
         if not non_tool:
             return f'if(NOT IOS)\n{block}{end}endif()\n'
-        stripped = tool_target_re.sub('', block)
+        stripped = block
+        for start, stop, _ in reversed(matched_tools):
+            stripped = stripped[:start] + stripped[stop:]
         return f'if(NOT IOS)\n{block}{end}else()\n{stripped}{end}endif()\n'
 
     def transform_install(text: str) -> str:
@@ -767,10 +779,11 @@ def hook_ios_bootstrap(root: Path, pc: Path):
 
 
 def audit_ios_hazards(pc: Path, sdk: Path, plume: Path):
-    """Выводит в лог оставшиеся упоминания macOS-only фреймворков в CMake/исходниках, чтобы сразу видеть риски."""
+    """Выводит в лог оставшиеся упоминания macOS-only фреймворков в CMake, чтобы сразу видеть риски."""
     bad_fw = re.compile(r'\b(?:AppKit|Cocoa|IOKit|Carbon)\b')
     for label, path in (
         ('app/CMakeLists.txt', pc / 'app/CMakeLists.txt'),
+        ('plume-engine.cmake', pc / 'tools/native-renderer/plume-engine.cmake'),
         ('plume/CMakeLists.txt', plume / 'CMakeLists.txt'),
         ('sdk/CMakeLists.txt', sdk / 'CMakeLists.txt'),
     ):
