@@ -66,11 +66,11 @@ jobs:
           else
             python3 -u build_ios.py 2>&1 | tee build.log || {
               echo "================ FAILED TARGETS ================"
-              grep -nE "(FAILED:|CMake Error|Undefined symbols)" build.log | head -n 40 || true
+              grep -nE -A 6 "(FAILED:|CMake Error|Undefined symbols)" build.log | head -n 60 || true
               echo "================ FIRST ERRORS =================="
               grep -nE -C 2 "(error:|fatal error:)" build.log | head -n 60 || true
-              echo "================ LAST ERRORS / LD =============="
-              grep -nE -C 2 "(error:|ld:|Traceback)" build.log | tail -n 40 || true
+              echo "================ TAIL OF LOG ==================="
+              tail -n 25 build.log || true
               echo "================================================"
               exit 1
             }
@@ -80,7 +80,10 @@ jobs:
         id: check_host
         if: always() && !inputs.audit_only
         run: |
-          if [ -f build-ios/sdk-host-install/bin/rexglue ] && [ -f build-ios/spirv-tools/tools/spirv-val ]; then
+          if [ -f build-ios/sdk-host-install/bin/rexglue ] && \
+             [ -f build-ios/spirv-tools/tools/spirv-val ] && \
+             [ -f build-ios/host-shader-tools/shader_compress ] && \
+             [ -f build-ios/host-shader-tools/smolv_encode ]; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
           if [ -d build-ios/ccache ]; then
