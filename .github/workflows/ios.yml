@@ -1,0 +1,31 @@
+name: Build Naruto Rise iOS (A19)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Cache CPM & MoltenVK
+        uses: actions/cache@v4
+        with:
+          path: |
+            build-ios/dependencies
+            build-ios/moltenvk
+          key: ${{ runner.os }}-naruto-ios-v1
+
+      - name: Build optimized A19 IPA
+        run: python3 build_ios.py
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: NarutoRise-A19-iOS
+          path: dist/NarutoRise-A19.ipa
