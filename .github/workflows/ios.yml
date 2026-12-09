@@ -30,7 +30,9 @@ jobs:
             build-ios/sdk-host-install
             build-ios/spirv-tools/tools/spirv-val
             build-ios/host-shader-tools
-          key: ${{ runner.os }}-naruto-host-v4
+          key: ${{ runner.os }}-naruto-host-v5
+          restore-keys: |
+            ${{ runner.os }}-naruto-host-
 
       - name: Restore Shader Store Cache
         id: shader_cache
@@ -57,14 +59,19 @@ jobs:
           AUDIT_ONLY: ${{ inputs.audit_only }}
         run: |
           set -o pipefail
+          python3 -m py_compile build_ios.py ios_patcher.py
           flag=$(printf '%s' "$AUDIT_ONLY" | tr '[:upper:]' '[:lower:]')
           if [ "$flag" = "true" ]; then
             python3 -u build_ios.py --audit-only
           else
             python3 -u build_ios.py 2>&1 | tee build.log || {
-              echo "================ SUMMARY OF ERRORS ================"
-              grep -nE -C 2 "(FAILED:|error:|fatal error:|CMake Error|Undefined symbols|ld:)" build.log | tail -n 120
-              echo "==================================================="
+              echo "================ FAILED TARGETS ================"
+              grep -nE "(FAILED:|CMake Error|Undefined symbols)" build.log | head -n 40 || true
+              echo "================ FIRST ERRORS =================="
+              grep -nE -C 2 "(error:|fatal error:)" build.log | head -n 60 || true
+              echo "================ LAST ERRORS / LD =============="
+              grep -nE -C 2 "(error:|ld:|Traceback)" build.log | tail -n 40 || true
+              echo "================================================"
               exit 1
             }
           fi
@@ -93,7 +100,7 @@ jobs:
             build-ios/sdk-host-install
             build-ios/spirv-tools/tools/spirv-val
             build-ios/host-shader-tools
-          key: ${{ runner.os }}-naruto-host-v4
+          key: ${{ runner.os }}-naruto-host-v5
 
       - name: Save Shader Store Cache
         if: always() && steps.check_host.outputs.has_shaders == 'true'
