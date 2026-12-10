@@ -172,24 +172,11 @@ def apply_patches(repo, patches):
 
 
 def run_audit():
-    """Быстрая 30-секундная разведка рендерера, MSAA, фрейм-пейсера, Plume и аудио без компиляции."""
+    """Быстрая 30-секундная разведка ключевых файлов SDK, Plume и App без компиляции."""
     AUDIT_OUT.parent.mkdir(parents=True, exist_ok=True)
     out = []
 
-    def dump_tree(label, root: Path):
-        out.append(f'\n===== TREE: {label} ({root}) =====')
-        if not root.is_dir():
-            out.append('<MISSING>')
-            return
-        for p in sorted(root.rglob('*')):
-            if not p.is_file():
-                continue
-            if any(part in ('generated', 'thirdparty', 'third_party', '.git') for part in p.parts):
-                continue
-            if p.suffix.lower() in ('.c', '.cc', '.cpp', '.h', '.hpp', '.mm', '.m', '.cmake', '.toml'):
-                out.append(f'  {p.relative_to(root)} ({p.stat().st_size} B)')
-
-    def dump_file(label, path: Path, max_lines=400):
+    def dump_file(label, path: Path, max_lines=350):
         out.append(f'\n===== FILE: {label} ({path}) =====')
         if not path.is_file():
             out.append('<MISSING>')
@@ -200,13 +187,10 @@ def run_audit():
         if len(lines) > max_lines:
             out.append(f'... <truncated {len(lines) - max_lines} lines>')
 
-    def dump_matches(label, root: Path, needle: str, before=20, after=35, max_files=8, max_hits_per_file=2):
+    def dump_matches(label, root: Path, needle: str, before=30, after=45):
         if not root.is_dir():
             return
-        matched_files = 0
         for p in sorted(root.rglob('*')):
-            if matched_files >= max_files:
-                break
             if not p.is_file() or p.suffix.lower() not in ('.c', '.cc', '.cpp', '.h', '.hpp', '.mm'):
                 continue
             if any(part in ('generated', 'thirdparty', 'third_party', '.git') for part in p.parts):
@@ -214,61 +198,39 @@ def run_audit():
             txt = p.read_text(errors='replace')
             if needle not in txt:
                 continue
-            matched_files += 1
             lines = txt.splitlines()
-            hits = 0
-            last_hi = -1
             for idx, line in enumerate(lines):
-                if needle in line and idx >= last_hi:
+                if needle in line:
                     lo = max(0, idx - before)
                     hi = min(len(lines), idx + after)
                     out.append(f'\n===== MATCH [{label}] {p.relative_to(root)}:{idx + 1} ({needle}) =====')
                     for ln in range(lo, hi):
                         out.append(f'{ln + 1:4d}: {lines[ln]}')
-                    last_hi = hi
-                    hits += 1
-                    if hits >= max_hits_per_file:
-                        break
+                    break
 
-    # 1. File trees (GPU renderer + menu + Plume)
-    dump_tree('APP_GPU', PC / 'app/src/gpu')
-    dump_tree('APP_MENU', PC / 'app/src/menu')
-    dump_tree('PLUME_ROOT', PLUME)
-
-    # 2. Core frame pacing, swapchain & completion files
-    dump_file('App d3d present.cpp', PC / 'app/src/gpu/d3d/present.cpp', max_lines=450)
-    dump_file('App vulkan completion.cpp', PC / 'app/src/gpu/backend/vulkan/completion.cpp', max_lines=400)
-    dump_file('App host frame_completion.cpp', PC / 'app/src/gpu/host/frame_completion.cpp', max_lines=400)
-    dump_file('App platform_posix.cpp', PC / 'app/src/gpu/common/platform_posix.cpp', max_lines=320)
-    dump_file('Plume plume_apple.mm', PLUME / 'plume_apple.mm', max_lines=220)
-
-    # 3. Frame pacing / 53 FPS menu sawtooth / VSync / latency / triple buffering
-    dump_matches('FPS_LIMIT', PC / 'app/src', 'fps_limit', before=20, after=35, max_files=6)
-    dump_matches('MAX_FRAME_LATENCY', PC / 'app/src', 'max_frame_latency', before=20, after=35, max_files=6)
-    dump_matches('TRIPLE_BUF', PC / 'app/src', 'triple_buffering', before=20, after=35, max_files=6)
-    dump_matches('PRESENT_INTERVAL', PC / 'app/src', 'presentation interval', before=30, after=40, max_files=4)
-    dump_matches('MENU_LOOP', PC / 'app/src/menu', 'Present', before=25, after=35, max_files=5)
-
-    # 4. MSAA (why minimum is 2x & how MSAA render targets/resolves are built)
-    dump_matches('MSAA_CFG', PC / 'app/src', 'msaa_samples', before=25, after=40, max_files=8)
-    dump_matches('MSAA_UI', PC / 'app/src/menu', 'MSAA', before=20, after=35, max_files=4)
-    dump_matches('VK_SAMPLE_COUNT', PC / 'app/src/gpu', 'sampleCount', before=15, after=25, max_files=6)
-    dump_matches('PLUME_MSAA', PLUME, 'sampleCount', before=15, after=25, max_files=4)
-
-    # 5. Internal resolution, render passes, resolves, readbacks & vkQueueSubmit hotspots
-    dump_matches('RES_SCALE', PC / 'app/src', 'resolution_scale', before=20, after=30, max_files=6)
-    dump_matches('READBACK', PC / 'app/src/gpu', 'readback', before=15, after=25, max_files=6)
-    dump_matches('VK_SUBMIT_APP', PC / 'app/src/gpu', 'vkQueueSubmit', before=20, after=30, max_files=6)
-    dump_matches('PLUME_SUBMIT', PLUME, 'vkQueueSubmit', before=20, after=35, max_files=3)
-    dump_matches('PLUME_RENDERPASS', PLUME, 'vkCmdBeginRenderPass', before=25, after=35, max_files=3)
-    dump_matches('PLUME_SWAPCHAIN', PLUME, 'vkCreateSwapchainKHR', before=25, after=45, max_files=3)
-
-    # 6. Audio lifecycle (why sound drops after background/foreground)
-    dump_matches('AUDIO_SDK', SDK / 'src', 'SDL_OpenAudioDevice', before=20, after=35, max_files=4)
-    dump_matches('AUDIO_APP', PC / 'app/src', 'SDL_OpenAudioDevice', before=20, after=35, max_files=4)
+    dump_file('SDK dynlib_posix.cpp', SDK / 'src/core/dynlib_posix.cpp', max_lines=250)
+    dump_matches('MODULE_LOADER', SDK / 'src', 'Failed to load shared library for module', before=45, after=45)
+    dump_matches('MODULE_LOADER_APP', PC / 'app/src', 'Failed to load shared library for module', before=45, after=45)
+    dump_file('App platform_posix.cpp', PC / 'app/src/gpu/common/platform_posix.cpp', max_lines=300)
+    dump_matches('PLUME_SURFACE', PLUME, 'vkCreateMetalSurfaceEXT', before=40, after=60)
+    dump_matches('PLUME_SWAPCHAIN', PLUME, 'vkCreateSwapchainKHR', before=30, after=50)
+    dump_matches('SDK_PRESENTER', SDK / 'src/ui/vulkan', 'vkCreateMetalSurfaceEXT', before=30, after=50)
+    dump_matches('NATIVE_PRESENT', PC / 'app/src', 'present-attach-failed', before=50, after=40)
+    dump_matches('NATIVE_PACE', PC / 'app/src', 'presentation interval', before=40, after=40)
+    dump_matches('METAL_VIEW_APP', PC / 'app/src', 'SDL_Metal_CreateView', before=30, after=50)
+    dump_matches('SETUP_PRESENT', PC / 'app/src', 'Setup presentation ready', before=40, after=40)
+    dump_matches('DYNLIB_CALLERS_SDK', SDK / 'src', 'DynamicLibrary', before=20, after=30)
+    dump_matches('MODULE_PREFIX_APP', PC / 'app/src', 'narutorise_', before=20, after=30)
+    dump_matches('FENCE_UNPROVED', PC / 'app/src', 'unproved', before=35, after=45)
+    dump_file('App vulkan completion.cpp', PC / 'app/src/gpu/backend/vulkan/completion.cpp', max_lines=350)
+    dump_file('App host frame_completion.cpp', PC / 'app/src/gpu/host/frame_completion.cpp', max_lines=350)
+    dump_file('App ultrawide.cpp', PC / 'app/src/ultrawide.cpp', max_lines=300)
+    dump_file('App d3d present.cpp', PC / 'app/src/gpu/d3d/present.cpp', max_lines=300)
+    dump_file('Plume plume_apple.mm', PLUME / 'plume_apple.mm', max_lines=250)
 
     AUDIT_OUT.write_text('\n'.join(out) + '\n')
     print(f'[AUDIT] Written {AUDIT_OUT} ({AUDIT_OUT.stat().st_size / 1024:.1f} KB)', flush=True)
+
 
 def build_host_shader_tools(gen, ccache_flags, jobs):
     """Собирает shader_compress и smolv_encode как хостовые macOS-утилиты для шага шейдер-кэша."""

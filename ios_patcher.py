@@ -112,7 +112,7 @@ PLUME_IOS_UIKIT_IMPL = r'''
 
 static std::atomic<uint32_t> g_cachedTargetW{0};
 static std::atomic<uint32_t> g_cachedTargetH{0};
-static std::atomic<float> g_cachedEffScale{1.5f};
+static std::atomic<float> g_cachedEffScale{2.0f};
 static std::atomic<float> g_cachedNativeScale{3.0f};
 
 static CGFloat narutoEffectiveMetalScale(CGFloat baseScale) {
@@ -125,9 +125,9 @@ static CGFloat narutoEffectiveMetalScale(CGFloat baseScale) {
             return (CGFloat)v;
         }
     }
-    // Default cap at 1.5x (1311x603 on iPhone 17): 1.78x fewer pixels than 2.0x ->
-    // keeps A19 GPU at ~6-7ms and prevents Thermal: Serious throttling; 100% synced with SDL_GetWindowSizeInPixels.
-    return (baseScale > 1.5) ? 1.5 : baseScale;
+    // Default 2.0x (1748x804 on iPhone 17): razor-sharp UI & 2.25x lighter swapchain blit than 3.0x.
+    // Internal 3D render resolution & MSAA are controlled directly in the game's DISPLAY / QUALITY menus.
+    return (baseScale > 2.0) ? 2.0 : baseScale;
 }
 
 static void narutoUpdateScaleCacheOnMain(CGRect bounds, CGFloat nativeScale) {
@@ -513,40 +513,50 @@ void (*g_iosGpuWaitIdleFn)(void*) = nullptr;
 void* g_iosGpuWaitIdleCtx = nullptr;
 thread_local int g_iosGpuEnterDepth = 0;
 
+static void narutoIOSResumeAudioSequenced(void) {
+    Class avCls = NSClassFromString(@"AVAudioSession");
+    SEL sharedSel = NSSelectorFromString(@"sharedInstance");
+    if (avCls && [avCls respondsToSelector:sharedSel]) {
+        id session = ((id (*)(id, SEL))objc_msgSend)(avCls, sharedSel);
+        if (session) {
+            NSError* err = nil;
+            SEL setCatSel = NSSelectorFromString(@"setCategory:error:");
+            if ([session respondsToSelector:setCatSel]) {
+                ((BOOL (*)(id, SEL, NSString*, NSError**))objc_msgSend)(
+                    session, setCatSel, @"AVAudioSessionCategoryPlayback", &err);
+            }
+            err = nil;
+            SEL setActiveSel = NSSelectorFromString(@"setActive:error:");
+            if ([session respondsToSelector:setActiveSel]) {
+                ((BOOL (*)(id, SEL, BOOL, NSError**))objc_msgSend)(session, setActiveSel, YES, &err);
+            }
+        }
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        using SdlAudioPauseFn = void (*)(bool);
+        static SdlAudioPauseFn sdlPauseFn = nullptr;
+        if (!sdlPauseFn) {
+            sdlPauseFn = reinterpret_cast<SdlAudioPauseFn>(dlsym(RTLD_DEFAULT, "naruto_ios_pause_sdl_audio"));
+        }
+        if (sdlPauseFn) {
+            sdlPauseFn(false);
+        }
+    });
+}
+
 static void narutoIOSControlAudioForBackground(bool pause) {
+    if (!pause) {
+        narutoIOSResumeAudioSequenced();
+        return;
+    }
     using SdlAudioPauseFn = void (*)(bool);
     static SdlAudioPauseFn sdlPauseFn = nullptr;
     if (!sdlPauseFn) {
         sdlPauseFn = reinterpret_cast<SdlAudioPauseFn>(dlsym(RTLD_DEFAULT, "naruto_ios_pause_sdl_audio"));
     }
     if (sdlPauseFn) {
-        sdlPauseFn(pause);
-    }
-
-    Class avCls = NSClassFromString(@"AVAudioSession");
-    if (!avCls) return;
-    SEL sharedSel = NSSelectorFromString(@"sharedInstance");
-    if (![avCls respondsToSelector:sharedSel]) return;
-    id session = ((id (*)(id, SEL))objc_msgSend)(avCls, sharedSel);
-    if (!session) return;
-
-    NSError* err = nil;
-    if (pause) {
-        SEL setActiveOptsSel = NSSelectorFromString(@"setActive:withOptions:error:");
-        if ([session respondsToSelector:setActiveOptsSel]) {
-            ((BOOL (*)(id, SEL, BOOL, NSUInteger, NSError**))objc_msgSend)(
-                session, setActiveOptsSel, NO, (NSUInteger)1, &err);
-        } else {
-            SEL setActiveSel = NSSelectorFromString(@"setActive:error:");
-            if ([session respondsToSelector:setActiveSel]) {
-                ((BOOL (*)(id, SEL, BOOL, NSError**))objc_msgSend)(session, setActiveSel, NO, &err);
-            }
-        }
-    } else {
-        SEL setActiveSel = NSSelectorFromString(@"setActive:error:");
-        if ([session respondsToSelector:setActiveSel]) {
-            ((BOOL (*)(id, SEL, BOOL, NSError**))objc_msgSend)(session, setActiveSel, YES, &err);
-        }
+        sdlPauseFn(true);
     }
 }
 
@@ -619,7 +629,7 @@ static void narutoIOSEnsureLifecycleObservers(void) {
                      queue:nil
                 usingBlock:^(NSNotification* note) {
         (void)note;
-        narutoIOSPauseGpu("WillResignActive", true);
+        narutoIOSPauseGpu("WillResignActive", false);
     }];
     [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
                     object:nil
@@ -668,7 +678,16 @@ static void narutoIOSEnsureLifecycleObservers(void) {
         g_iosThermalState.store(st, std::memory_order_relaxed);
         fprintf(stderr, "[ios_thermal] thermalState -> %d\n", st);
     }];
-    fprintf(stderr, "[ios_lifecycle] Installed SYNCHRONOUS (queue:nil) UIKit GPU & Thermal observers\n");
+    [nc addObserverForName:NSClassFromString(@"AVAudioSessionInterruptionNotification")
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification* note) {
+        NSNumber* typeNum = note.userInfo[@"AVAudioSessionInterruptionTypeKey"];
+        if (typeNum && [typeNum integerValue] == 0) {
+            narutoIOSResumeAudioSequenced();
+        }
+    }];
+    fprintf(stderr, "[ios_lifecycle] Installed SYNCHRONOUS (queue:nil) UIKit GPU, Audio & Thermal observers\n");
 }
 }  // namespace
 
@@ -682,12 +701,16 @@ extern "C" void naruto_ios_gpu_register_idle_fn(void (*fn)(void*), void* ctx) {
 
 extern "C" void naruto_ios_gpu_enter(void) {
     if (g_iosGpuEnterDepth++ > 0) return;
-    if (!g_iosLifecycleInstalled.load(std::memory_order_acquire)) {
+    if (__builtin_expect(!g_iosLifecycleInstalled.load(std::memory_order_relaxed), 0)) {
         narutoIOSEnsureLifecycleObservers();
+    }
+    if (__builtin_expect(!g_iosGpuPaused.load(std::memory_order_relaxed), 1)) {
+        g_iosGpuActiveOps.fetch_add(1, std::memory_order_relaxed);
+        return;
     }
 
     g_iosGpuActiveOps.fetch_add(1, std::memory_order_acq_rel);
-    if (__builtin_expect(!g_iosGpuPaused.load(std::memory_order_acquire), 1)) {
+    if (!g_iosGpuPaused.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -715,8 +738,12 @@ extern "C" void naruto_ios_gpu_leave(void) {
         g_iosGpuEnterDepth = 0;
         return;
     }
+    if (__builtin_expect(!g_iosGpuWaiterActive.load(std::memory_order_relaxed), 1)) {
+        g_iosGpuActiveOps.fetch_sub(1, std::memory_order_relaxed);
+        return;
+    }
     const int prev = g_iosGpuActiveOps.fetch_sub(1, std::memory_order_acq_rel);
-    if (__builtin_expect(prev <= 1 && g_iosGpuWaiterActive.load(std::memory_order_acquire), 0)) {
+    if (prev <= 1 && g_iosGpuWaiterActive.load(std::memory_order_acquire)) {
         pthread_mutex_lock(&g_iosGpuMtx);
         pthread_cond_broadcast(&g_iosGpuIdleCond);
         pthread_mutex_unlock(&g_iosGpuMtx);
@@ -831,7 +858,7 @@ extern "C" __attribute__((visibility("default"), used)) void naruto_ios_clamp_sd
     int* ioW, int* ioH) {
     if (!ioW || !ioH || *ioW <= 0 || *ioH <= 0) return;
     uint32_t tw = 0, th = 0;
-    float eff = 1.5f, native = 3.0f;
+    float eff = 2.0f, native = 3.0f;
     naruto_ios_get_target_swapchain_info(&tw, &th, &eff, &native);
     if (tw < 320u || th < 240u || eff >= native - 0.05f) return;
     const bool isLandscape = (*ioW >= *ioH);
@@ -1516,7 +1543,7 @@ def patch_plume(pc: Path, plume: Path):
             '\n#endif\n'
         )
 
-    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V19')
+    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V20')
 
 
 def patch_volk_ios(plume: Path):
@@ -2068,47 +2095,6 @@ def hook_ios_bootstrap(root: Path, pc: Path):
     patch_file(cmakelists, transform, tag='IOS_BOOTSTRAP', is_cmake=True)
 
 
-def audit_ios_hazards(pc: Path, sdk: Path, plume: Path):
-    bad_fw = re.compile(r'\b(?:AppKit|Cocoa|IOKit|Carbon)\b')
-    for label, path in (
-        ('app/CMakeLists.txt', pc / 'app/CMakeLists.txt'),
-        ('plume-engine.cmake', pc / 'tools/native-renderer/plume-engine.cmake'),
-        ('plume/CMakeLists.txt', plume / 'CMakeLists.txt'),
-        ('sdk/CMakeLists.txt', sdk / 'CMakeLists.txt'),
-    ):
-        if not path.is_file():
-            continue
-        hits = [f'L{i}: {l.strip()}' for i, l in enumerate(path.read_text(errors='replace').splitlines(), 1)
-                if bad_fw.search(l) and not l.lstrip().startswith('#')]
-        if hits:
-            print(f'[PATCH][AUDIT] macOS frameworks in {label}: ' + ' | '.join(hits[:8]), flush=True)
-
-    mem_posix = sdk / 'src/core/memory_posix.cpp'
-    if mem_posix.is_file():
-        mem_txt = mem_posix.read_text(errors='replace')
-        mem_hits = [
-            f'L{i}: {l.strip()[:120]}'
-            for i, l in enumerate(mem_txt.splitlines(), 1)
-            if any(k in l for k in ('mmap', 'vm_allocate', 'mach_vm_allocate', '0x100000000', '4ULL', '1024'))
-        ]
-        if mem_hits:
-            print('[PATCH][MEM_AUDIT] memory_posix.cpp: ' + ' | '.join(mem_hits[:6]), flush=True)
-
-    diag_re = re.compile(r'(?:start-failed|Setup screen:|SDL_Vulkan_CreateSurface|SDL_Metal_CreateView|vkCreateMetalSurfaceEXT)')
-    for label, base in (('app/src', pc / 'app/src'), ('plume', plume), ('sdk/src', sdk / 'src')):
-        for p in iter_source_files(base):
-            txt = p.read_text(errors='replace')
-            if not diag_re.search(txt):
-                continue
-            hits = [
-                f'L{i}: {l.strip()[:120]}'
-                for i, l in enumerate(txt.splitlines(), 1)
-                if diag_re.search(l)
-            ]
-            if hits:
-                print(f'[PATCH][DIAG] {label}/{p.relative_to(base)}: ' + ' | '.join(hits[:5]), flush=True)
-
-
 def patch_skip_desktop_vulkan_copy(pc: Path, sdk: Path):
     needles = ('libvulkan.1.dylib', 'MoltenVK_icd.json', 'vulkan/share/vulkan', 'vulkan/lib')
 
@@ -2186,8 +2172,7 @@ def patch_plume_fps_hook(plume: Path):
             'extern "C" void naruto_ios_gpu_wait_if_paused(void);\n'
             'extern "C" bool naruto_ios_gpu_is_paused(void);\n'
             'extern "C" uint64_t naruto_ios_gpu_pause_epoch(void);\n'
-            'extern "C" void naruto_ios_note_frame_present_ns(uint64_t nowNs);\n'
-            'extern "C" int naruto_ios_get_thermal_state(void);\n'
+            'extern "C" void naruto_ios_note_frame_present(void);\n'
             'extern "C" void naruto_ios_get_target_swapchain_info(uint32_t* outW, uint32_t* outH, float* outEffectiveScale, float* outNativeScale);\n'
             'namespace {\n'
             'struct NarutoIOSVkDeviceEntry {\n'
@@ -2211,118 +2196,18 @@ def patch_plume_fps_hook(plume: Path):
             'std::atomic<PFN_vkQueueSubmit> g_real_vkQueueSubmit{nullptr};\n'
             'std::atomic<PFN_vkWaitForFences> g_real_vkWaitForFences{nullptr};\n'
             'std::atomic<PFN_vkGetFenceStatus> g_real_vkGetFenceStatus{nullptr};\n'
-            'std::atomic<PFN_vkCreateSampler> g_real_vkCreateSampler{nullptr};\n'
-            'std::atomic<uint32_t> g_anisoClampLogs{0};\n'
+
             'std::atomic<uint32_t> g_lastSwapchainW{0};\n'
             'std::atomic<uint32_t> g_lastSwapchainH{0};\n'
             'std::atomic<uint32_t> g_swapchainCreateCount{0};\n'
             'std::atomic<uint32_t> g_suboptimalMaskLogs{0};\n'
             'std::atomic<uint32_t> g_outOfDateLogs{0};\n'
-            'std::atomic<int> g_iosFpsCap{-1};\n'
-            'std::atomic<int> g_iosThermalGuard{-1};\n'
-            'std::atomic<uint64_t> g_pacerNextNs{0};\n'
             'inline void naruto_ios_boost_render_thread_once() {\n'
             '  thread_local bool boosted = false;\n'
             '  if (__builtin_expect(!boosted, 0)) {\n'
             '    boosted = true;\n'
             '    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);\n'
             '  }\n'
-            '}\n'
-            'int naruto_ios_effective_fps_cap() {\n'
-            '  int c = g_iosFpsCap.load(std::memory_order_relaxed);\n'
-            '  if (__builtin_expect(c < 0, 0)) {\n'
-            '    int defCap = 60;\n'
-            '    if (const char* env = std::getenv("NARUTO_IOS_FPS_CAP"); env && env[0]) {\n'
-            '      int v = std::atoi(env);\n'
-            '      defCap = (v <= 0) ? 0 : std::clamp(v, 20, 120);\n'
-            '    }\n'
-            '    g_iosFpsCap.compare_exchange_strong(c, defCap, std::memory_order_relaxed);\n'
-            '    c = g_iosFpsCap.load(std::memory_order_relaxed);\n'
-            '  }\n'
-            '  return c;\n'
-            '}\n'
-            'bool naruto_ios_thermal_guard_enabled() {\n'
-            '  int g = g_iosThermalGuard.load(std::memory_order_relaxed);\n'
-            '  if (__builtin_expect(g < 0, 0)) {\n'
-            '    int defG = 1;\n'
-            '    if (const char* env = std::getenv("NARUTO_IOS_THERMAL_GUARD"); env && env[0]) {\n'
-            '      defG = (env[0] == \'0\') ? 0 : 1;\n'
-            '    }\n'
-            '    g_iosThermalGuard.compare_exchange_strong(g, defG, std::memory_order_relaxed);\n'
-            '    g = g_iosThermalGuard.load(std::memory_order_relaxed);\n'
-            '  }\n'
-            '  return g != 0;\n'
-            '}\n'
-            'float naruto_ios_max_aniso() {\n'
-            '  static float cached = -1.0f;\n'
-            '  if (__builtin_expect(cached < 0.0f, 0)) {\n'
-            '    float defA = 2.0f;\n'
-            '    if (const char* env = std::getenv("NARUTO_IOS_MAX_ANISO"); env && env[0]) {\n'
-            '      float v = std::strtof(env, nullptr);\n'
-            '      if (v >= 0.0f && v <= 16.0f) defA = v;\n'
-            '    }\n'
-            '    cached = defA;\n'
-            '  }\n'
-            '  return cached;\n'
-            '}\n'
-            'void naruto_ios_pace_frame_after_present(uint64_t nowNs) {\n'
-            '  int cap = naruto_ios_effective_fps_cap();\n'
-            '  if (naruto_ios_thermal_guard_enabled() && (cap == 0 || cap > 40)) {\n'
-            '    const int therm = naruto_ios_get_thermal_state();\n'
-            '    if (therm >= 3) {\n'
-            '      cap = 30;\n'
-            '    } else if (therm == 2) {\n'
-            '      cap = 40;\n'
-            '    }\n'
-            '  }\n'
-            '  if (cap <= 0 || cap >= 120) {\n'
-            '    g_pacerNextNs.store(0, std::memory_order_relaxed);\n'
-            '    return;\n'
-            '  }\n'
-            '  const uint64_t intervalNs = 1000000000ULL / static_cast<uint64_t>(cap);\n'
-            '  const uint64_t nextNs = g_pacerNextNs.load(std::memory_order_relaxed);\n'
-            '  if (nextNs == 0 || nowNs >= nextNs + intervalNs) {\n'
-            '    g_pacerNextNs.store(nowNs + intervalNs, std::memory_order_relaxed);\n'
-            '    return;\n'
-            '  }\n'
-            '  if (nowNs < nextNs) {\n'
-            '    const uint64_t remNs = nextNs - nowNs;\n'
-            '    if (remNs > 350000ULL) {\n'
-            '      const uint64_t sleepNs = remNs - 350000ULL;\n'
-            '      struct timespec ts;\n'
-            '      ts.tv_sec = static_cast<time_t>(sleepNs / 1000000000ULL);\n'
-            '      ts.tv_nsec = static_cast<long>(sleepNs % 1000000000ULL);\n'
-            '      nanosleep(&ts, nullptr);\n'
-            '    }\n'
-            '  }\n'
-            '  const uint64_t afterNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);\n'
-            '  const uint64_t advNs = nextNs + intervalNs;\n'
-            '  g_pacerNextNs.store((afterNs > advNs) ? (afterNs + intervalNs) : advNs, std::memory_order_relaxed);\n'
-            '}\n'
-            'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkCreateSampler(\n'
-            '    VkDevice device, const VkSamplerCreateInfo* pCreateInfo,\n'
-            '    const VkAllocationCallbacks* pAllocator, VkSampler* pSampler) {\n'
-            '  auto fn = g_real_vkCreateSampler.load(std::memory_order_acquire);\n'
-            '  if (!fn) return VK_ERROR_DEVICE_LOST;\n'
-            '  if (pCreateInfo && pCreateInfo->anisotropyEnable) {\n'
-            '    const float maxA = naruto_ios_max_aniso();\n'
-            '    if (maxA <= 1.0f || pCreateInfo->maxAnisotropy > maxA) {\n'
-            '      VkSamplerCreateInfo mod = *pCreateInfo;\n'
-            '      if (maxA <= 1.0f) {\n'
-            '        mod.anisotropyEnable = VK_FALSE;\n'
-            '        mod.maxAnisotropy = 1.0f;\n'
-            '      } else {\n'
-            '        mod.maxAnisotropy = maxA;\n'
-            '      }\n'
-            '      const uint32_t n = g_anisoClampLogs.fetch_add(1, std::memory_order_relaxed) + 1;\n'
-            '      if (n <= 4u) {\n'
-            '        std::fprintf(stderr, "[ios_gpu_opt] Clamped sampler anisotropy %.1fx -> %.1fx (#%u)\\n",\n'
-            '                     pCreateInfo->maxAnisotropy, mod.maxAnisotropy, n);\n'
-            '      }\n'
-            '      return fn(device, &mod, pAllocator, pSampler);\n'
-            '    }\n'
-            '  }\n'
-            '  return fn(device, pCreateInfo, pAllocator, pSampler);\n'
             '}\n'
             '#if defined(VK_KHR_swapchain)\n'
             'std::atomic<PFN_vkQueuePresentKHR> g_real_vkQueuePresentKHR{nullptr};\n'
@@ -2352,7 +2237,7 @@ def patch_plume_fps_hook(plume: Path):
             '  const uint32_t sh = g_lastSwapchainH.load(std::memory_order_acquire);\n'
             '  if (sw == 0 || sh == 0) return false;\n'
             '  uint32_t tw = 0, th = 0;\n'
-            '  float eff = 1.5f, nat = 3.0f;\n'
+            '  float eff = 2.0f, nat = 3.0f;\n'
             '  naruto_ios_get_target_swapchain_info(&tw, &th, &eff, &nat);\n'
             '  if (tw == 0 || th == 0) return true;\n'
             '  const bool swLand = (sw >= sh);\n'
@@ -2441,6 +2326,7 @@ def patch_plume_fps_hook(plume: Path):
             '#if defined(VK_VERSION_1_3)\n'
             'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkQueueSubmit2(\n'
             '    VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence) {\n'
+            '  naruto_ios_boost_render_thread_once();\n'
             '  naruto_ios_gpu_enter();\n'
             '  auto fn = g_real_vkQueueSubmit2.load(std::memory_order_acquire);\n'
             '  VkResult r = fn ? fn(queue, submitCount, pSubmits, fence) : VK_ERROR_DEVICE_LOST;\n'
@@ -2451,6 +2337,7 @@ def patch_plume_fps_hook(plume: Path):
             '#if defined(VK_KHR_synchronization2)\n'
             'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkQueueSubmit2KHR(\n'
             '    VkQueue queue, uint32_t submitCount, const VkSubmitInfo2KHR* pSubmits, VkFence fence) {\n'
+            '  naruto_ios_boost_render_thread_once();\n'
             '  naruto_ios_gpu_enter();\n'
             '  auto fn = g_real_vkQueueSubmit2KHR.load(std::memory_order_acquire);\n'
             '  VkResult r = fn ? fn(queue, submitCount, pSubmits, fence) : VK_ERROR_DEVICE_LOST;\n'
@@ -2479,9 +2366,7 @@ def patch_plume_fps_hook(plume: Path):
             '    }\n'
             '  }\n'
             '  if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {\n'
-            '    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);\n'
-            '    naruto_ios_note_frame_present_ns(nowNs);\n'
-            '    naruto_ios_pace_frame_after_present(nowNs);\n'
+            '    naruto_ios_note_frame_present();\n'
             '  }\n'
             '  return r;\n'
             '}\n'
@@ -2515,7 +2400,7 @@ def patch_plume_fps_hook(plume: Path):
             '  const VkSwapchainCreateInfoKHR* useCi = pCreateInfo;\n'
             '  bool modifiedModeOrImgs = false;\n'
             '  uint32_t targetW = 0, targetH = 0;\n'
-            '  float effScale = 1.5f, nativeScale = 3.0f;\n'
+            '  float effScale = 2.0f, nativeScale = 3.0f;\n'
             '  if (pCreateInfo) {\n'
             '    modCi = *pCreateInfo;\n'
             '    naruto_ios_get_target_swapchain_info(&targetW, &targetH, &effScale, &nativeScale);\n'
@@ -2670,10 +2555,6 @@ def patch_plume_fps_hook(plume: Path):
             '    g_real_vkGetFenceStatus.store(reinterpret_cast<PFN_vkGetFenceStatus>(realFn), std::memory_order_release);\n'
             '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkGetFenceStatus);\n'
             '  }\n'
-            '  if (std::strcmp(pName, "vkCreateSampler") == 0) {\n'
-            '    g_real_vkCreateSampler.store(reinterpret_cast<PFN_vkCreateSampler>(realFn), std::memory_order_release);\n'
-            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCreateSampler);\n'
-            '  }\n'
             '#if defined(VK_KHR_swapchain)\n'
             '  if (std::strcmp(pName, "vkQueuePresentKHR") == 0) {\n'
             '    g_real_vkQueuePresentKHR.store(reinterpret_cast<PFN_vkQueuePresentKHR>(realFn), std::memory_order_release);\n'
@@ -2741,28 +2622,11 @@ def patch_plume_fps_hook(plume: Path):
             '  }\n'
             '  return proxyPtr;\n'
             '}\n'
-            'extern "C" __attribute__((visibility("default"), used)) void naruto_ios_set_fps_cap(int fps) {\n'
-            '  const int clean = (fps <= 0) ? 0 : std::clamp(fps, 20, 120);\n'
-            '  g_iosFpsCap.store(clean, std::memory_order_relaxed);\n'
-            '  g_pacerNextNs.store(0, std::memory_order_relaxed);\n'
-            '  std::fprintf(stderr, "[ios_pacer] FPS cap set to %d\\n", clean);\n'
-            '}\n'
-            'extern "C" __attribute__((visibility("default"), used)) int naruto_ios_get_fps_cap(void) {\n'
-            '  return naruto_ios_effective_fps_cap();\n'
-            '}\n'
-            'extern "C" __attribute__((visibility("default"), used)) void naruto_ios_set_thermal_guard(bool enabled) {\n'
-            '  g_iosThermalGuard.store(enabled ? 1 : 0, std::memory_order_relaxed);\n'
-            '  g_pacerNextNs.store(0, std::memory_order_relaxed);\n'
-            '  std::fprintf(stderr, "[ios_thermal] Thermal guard set to %d\\n", enabled ? 1 : 0);\n'
-            '}\n'
-            'extern "C" __attribute__((visibility("default"), used)) bool naruto_ios_get_thermal_guard(void) {\n'
-            '  return naruto_ios_thermal_guard_enabled();\n'
-            '}\n'
             '#endif\n\n'
         )
         return text[:m.start()] + bridge + text[m.start():]
 
-    patch_file(target, transform, tag='PLUME_LIFECYCLE_AND_FPS_V11', quiet_miss=True)
+    patch_file(target, transform, tag='PLUME_LIFECYCLE_AND_FPS_V12', quiet_miss=True)
 
 
 def patch_app_vulkan_proxy(pc: Path):
@@ -3156,8 +3020,57 @@ def patch_sdk_perf_counters_stub(pc: Path, sdk: Path) -> bool:
     return False
 
 
+
+
+def patch_ios_msaa_off_and_pacing(pc: Path, sdk: Path):
+    def allow_msaa_1(text: str) -> str:
+        text = text.replace(
+            'if (mode.msaa_samples && mode.msaa_samples != 2 && mode.msaa_samples != 4 && mode.msaa_samples != 8)',
+            'if (mode.msaa_samples && mode.msaa_samples != 1 && mode.msaa_samples != 2 && mode.msaa_samples != 4 && mode.msaa_samples != 8)'
+        )
+        text = text.replace(
+            '(render.msaa_samples == 0 || render.msaa_samples == 2 || render.msaa_samples == 4 || render.msaa_samples == 8)',
+            '(render.msaa_samples == 0 || render.msaa_samples == 1 || render.msaa_samples == 2 || render.msaa_samples == 4 || render.msaa_samples == 8)'
+        )
+        return text
+
+    patch_file(pc / 'app/src/gpu/backend/lifecycle.h', allow_msaa_1, tag='IOS_MSAA_1_LIFECYCLE', quiet_miss=True)
+    patch_file(pc / 'app/src/gpu/backend/reconfigure.h', allow_msaa_1, tag='IOS_MSAA_1_RECONFIG', quiet_miss=True)
+
+    frame_cpp = pc / 'app/src/gpu/d3d/frame.cpp'
+    def trim_swap_spin(text: str) -> str:
+        old_spin = (
+            'while (platform::Ticks() < target) {\n'
+            '      platform::Pause();\n'
+            '    }'
+        )
+        if old_spin in text:
+            text = text.replace(
+                old_spin,
+                '#if !(defined(__APPLE__) && TARGET_OS_IPHONE)\n'
+                '    ' + old_spin + '\n'
+                '#endif'
+            )
+        return text
+    patch_file(frame_cpp, trim_swap_spin, tag='IOS_NO_SWAP_SPIN_V1', quiet_miss=True)
+
+    comp_cpp = pc / 'app/src/gpu/backend/vulkan/completion.cpp'
+    def boost_completion_qos(text: str) -> str:
+        needle = 'rex::thread::set_current_thread_name("Native Vulkan Completion");'
+        if needle not in text:
+            return text
+        hdr = '#if defined(__APPLE__)\n#include <TargetConditionals.h>\n#if TARGET_OS_IPHONE\n#include <pthread.h>\n#endif\n#endif\n'
+        hook = (
+            needle + '\n'
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);\n'
+            '#endif'
+        )
+        return hdr + text.replace(needle, hook, 1)
+    patch_file(comp_cpp, boost_completion_qos, tag='IOS_COMPLETION_QOS_V1', quiet_miss=True)
+
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v12.5 MAXCOOL (THERMAL_GUARD + ANISO_CLAMP + RENDER_QOS + PACER + COREHAPTICS))...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v12.7 MAXOPT (MSAA1_UNLOCK + AUDIO_FIX + CLEAN_VPAD + HOTPATH_OPT))...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)
@@ -3175,6 +3088,7 @@ def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
     patch_shader_cache(pc)
     patch_sdk_ios(sdk)
     patch_sdk_thread_qos(pc, sdk)
+    patch_ios_msaa_off_and_pacing(pc, sdk)
     patch_ios_sdl_audio_hook(pc, sdk)
     perf_stubbed = patch_sdk_perf_counters_stub(pc, sdk)
     patch_app_cmake(pc)
