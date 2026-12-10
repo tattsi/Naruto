@@ -1391,7 +1391,11 @@ def patch_volk_ios(plume: Path):
             '#include <stdint.h>\n'
             '#include <stdio.h>\n'
             '#include <string.h>\n'
+            '#ifdef __cplusplus\n'
+            'extern "C" void* naruto_ios_install_vk_proxy_raw(void* real_gipa);\n'
+            '#else\n'
             'extern void* naruto_ios_install_vk_proxy_raw(void* real_gipa);\n'
+            '#endif\n'
             '#else\n'
             '#define naruto_ios_install_vk_proxy_raw(x) (x)\n'
             '#endif\n'
@@ -1401,7 +1405,7 @@ def patch_volk_ios(plume: Path):
         )
         return header + text
 
-    patch_file(target, transform, tag='VOLK_IOS_V6')
+    patch_file(target, transform, tag='VOLK_IOS_V7')
 
 
 def patch_shader_cache(pc: Path):
