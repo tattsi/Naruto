@@ -572,17 +572,15 @@ static bool g_sdlVirtReady = false;
 static std::atomic<uint32_t> g_lastRumblePacked{0};
 static std::atomic<uint64_t> g_lastRumbleUpdateNs{0};
 
+} // namespace
+
 // ============================================================================
 // In-Game Xbox 360 Rumble -> iPhone Taptic Engine (CoreHaptics) Bridge
+// (Must live at global scope: Objective-C @interface/@implementation cannot be inside C++ namespace)
 // ============================================================================
 
-@interface NarutoGameRumbleBridge : NSObject
-+ (instancetype)shared;
-- (void)setLowFreq:(uint16_t)low highFreq:(uint16_t)high;
-- (void)stopImmediate;
-@end
-
-@implementation NarutoGameRumbleBridge {
+@interface NarutoGameRumbleBridge : NSObject {
+@private
     CHHapticEngine* _engine;
     id<CHHapticAdvancedPatternPlayer> _player;
     BOOL _engineReady;
@@ -591,6 +589,13 @@ static std::atomic<uint64_t> g_lastRumbleUpdateNs{0};
     UIImpactFeedbackGenerator* _impactHeavy;
     UIImpactFeedbackGenerator* _impactLight;
 }
++ (instancetype)shared;
+- (void)setLowFreq:(uint16_t)low highFreq:(uint16_t)high;
+- (void)stopImmediate;
+- (void)markEngineReset;
+@end
+
+@implementation NarutoGameRumbleBridge
 
 + (instancetype)shared {
     static NarutoGameRumbleBridge* inst = nil;
@@ -611,6 +616,11 @@ static std::atomic<uint64_t> g_lastRumbleUpdateNs{0};
     return self;
 }
 
+- (void)markEngineReset {
+    _engineReady = NO;
+    _isPlaying = NO;
+}
+
 - (void)ensureEngineOnMain {
     if (_engineReady && _engine && _player) return;
     if (@available(iOS 13.0, *)) {
@@ -628,17 +638,11 @@ static std::atomic<uint64_t> g_lastRumbleUpdateNs{0};
             _engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
                 (void)reason;
                 __strong typeof(weakSelf) s = weakSelf;
-                if (s) {
-                    s->_engineReady = NO;
-                    s->_isPlaying = NO;
-                }
+                if (s) [s markEngineReset];
             };
             _engine.resetHandler = ^{
                 __strong typeof(weakSelf) s = weakSelf;
-                if (s) {
-                    s->_engineReady = NO;
-                    s->_isPlaying = NO;
-                }
+                if (s) [s markEngineReset];
             };
         }
 
@@ -766,6 +770,8 @@ static std::atomic<uint64_t> g_lastRumbleUpdateNs{0};
 }
 
 @end
+
+namespace {
 
 static void narutoVpadHandleGameRumble(Uint16 lowFreq, Uint16 highFreq) {
     const uint32_t packed = (static_cast<uint32_t>(lowFreq) << 16) | static_cast<uint32_t>(highFreq);
