@@ -135,7 +135,8 @@ static CGFloat narutoEffectiveMetalScale(CGFloat baseScale) {
     CAMetalLayer* layer = (CAMetalLayer*)self.layer;
     layer.opaque = YES;
     layer.contentsScale = scale;
-    layer.frame = self.bounds;
+    layer.bounds = CGRectMake(0.0, 0.0, self.bounds.size.width, self.bounds.size.height);
+    layer.position = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
     CGSize px = CGSizeMake(std::lround(self.bounds.size.width * scale),
                            std::lround(self.bounds.size.height * scale));
     if (px.width > 0 && px.height > 0) {
@@ -176,7 +177,8 @@ namespace plume {
         }
         layer.opaque = YES;
         layer.contentsScale = scale;
-        layer.frame = bounds;
+        layer.bounds = CGRectMake(0.0, 0.0, bounds.size.width, bounds.size.height);
+        layer.position = CGPointMake(bounds.size.width * 0.5, bounds.size.height * 0.5);
         layer.maximumDrawableCount = 3;
         layer.presentsWithTransaction = NO;
         layer.allowsNextDrawableTimeout = NO;
@@ -200,7 +202,8 @@ namespace plume {
 
         for (UIView* sub in [hostView.subviews reverseObjectEnumerator]) {
             if ([sub.layer isKindOfClass:[CAMetalLayer class]]) {
-                sub.frame = hostView.bounds;
+                sub.bounds = CGRectMake(0.0, 0.0, hostView.bounds.size.width, hostView.bounds.size.height);
+                sub.center = CGPointMake(hostView.bounds.size.width * 0.5, hostView.bounds.size.height * 0.5);
                 sub.contentScaleFactor = scale;
                 CAMetalLayer* layer = (CAMetalLayer*)sub.layer;
                 syncMetalLayerGeometry(layer, sub.bounds, scale);
@@ -395,8 +398,11 @@ namespace plume {
         }
     }
 
+    static std::atomic<uint64_t> g_lastAttrsRefreshNs{0};
+    static std::atomic<uint64_t> g_lastRateRefreshNs{0};
+
     void CocoaWindow::getWindowAttributes(CocoaWindowAttributes* attributes) const {
-        if ([NSThread isMainThread]) {
+        if (pthread_main_np() != 0) {
             CocoaWindowAttributes attrs{0, 0, 0, 0};
             queryIOSWindowAttributes(windowHandle, attrs);
             std::lock_guard<std::mutex> lock(attributesMutex);
@@ -407,18 +413,29 @@ namespace plume {
                 std::lock_guard<std::mutex> lock(attributesMutex);
                 *attributes = cachedAttributes;
             }
-            const_cast<CocoaWindow*>(this)->updateWindowAttributesInternal(false);
+            // Throttle UIKit main-queue dispatches to max 2 Hz instead of 60-120 Hz per frame
+            const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            uint64_t prevNs = g_lastAttrsRefreshNs.load(std::memory_order_relaxed);
+            if (nowNs - prevNs >= 500000000ULL &&
+                g_lastAttrsRefreshNs.compare_exchange_weak(prevNs, nowNs, std::memory_order_relaxed)) {
+                const_cast<CocoaWindow*>(this)->updateWindowAttributesInternal(false);
+            }
         }
     }
 
     int CocoaWindow::getRefreshRate() const {
-        if ([NSThread isMainThread]) {
+        if (pthread_main_np() != 0) {
             int rate = queryIOSRefreshRate(windowHandle);
-            const_cast<CocoaWindow*>(this)->cachedRefreshRate.store(rate);
+            const_cast<CocoaWindow*>(this)->cachedRefreshRate.store(rate, std::memory_order_relaxed);
             return rate;
         } else {
-            int rate = cachedRefreshRate.load();
-            const_cast<CocoaWindow*>(this)->updateRefreshRateInternal(false);
+            int rate = cachedRefreshRate.load(std::memory_order_relaxed);
+            const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            uint64_t prevNs = g_lastRateRefreshNs.load(std::memory_order_relaxed);
+            if (nowNs - prevNs >= 1000000000ULL &&
+                g_lastRateRefreshNs.compare_exchange_weak(prevNs, nowNs, std::memory_order_relaxed)) {
+                const_cast<CocoaWindow*>(this)->updateRefreshRateInternal(false);
+            }
             return rate;
         }
     }
@@ -654,12 +671,23 @@ extern "C" uint64_t naruto_ios_gpu_pause_epoch(void) {
 }
 
 namespace {
+std::atomic<bool> g_iosFpsHudEnabled{true};
 std::atomic<uint32_t> g_iosVkPresentFrames{0};
 std::atomic<uint64_t> g_iosVkLastPresentNs{0};
 std::atomic<uint32_t> g_iosVkMaxFrameUs{0};
 }  // namespace
 
+extern "C" __attribute__((visibility("default"), used)) void naruto_ios_set_fps_hud_enabled(bool enabled) {
+    g_iosFpsHudEnabled.store(enabled, std::memory_order_relaxed);
+    if (!enabled) {
+        g_iosVkLastPresentNs.store(0, std::memory_order_relaxed);
+    }
+}
+
 extern "C" __attribute__((visibility("default"), used)) void naruto_ios_note_frame_present(void) {
+    if (__builtin_expect(!g_iosFpsHudEnabled.load(std::memory_order_relaxed), 0)) {
+        return;
+    }
     g_iosVkPresentFrames.fetch_add(1, std::memory_order_relaxed);
     const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     const uint64_t prevNs = g_iosVkLastPresentNs.exchange(nowNs, std::memory_order_relaxed);
@@ -1307,7 +1335,7 @@ def patch_plume(pc: Path, plume: Path):
             '\n#endif\n'
         )
 
-    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V12')
+    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V14')
 
 
 def patch_volk_ios(plume: Path):

@@ -569,11 +569,18 @@ static void ensureSDLVirtualJoystick(bool allowInitSubsys = true) {
     }
 }
 
+static Sint16 g_lastAxisVal[6] = {0, 0, 0, 0, -32768, -32768};
+static bool g_lastBtnVal[15] = {false};
+
 static void vpadSetAxis(int axis, float normVal) {
     ensureSDLVirtualJoystick();
     if (!g_sdlVirtJoy) return;
     float clamped = std::clamp(normVal, -1.0f, 1.0f);
     Sint16 v = (Sint16)std::lround(clamped * 32767.0f);
+    if (axis >= 0 && axis < 6) {
+        if (g_lastAxisVal[axis] == v) return;
+        g_lastAxisVal[axis] = v;
+    }
     SDL_SetJoystickVirtualAxis(g_sdlVirtJoy, axis, v);
 }
 
@@ -582,12 +589,20 @@ static void vpadSetTrigger(int axis, float norm01) {
     if (!g_sdlVirtJoy) return;
     float clamped = std::clamp(norm01, 0.0f, 1.0f);
     Sint16 v = (Sint16)std::lround((clamped * 2.0f - 1.0f) * 32767.0f);
+    if (axis >= 0 && axis < 6) {
+        if (g_lastAxisVal[axis] == v) return;
+        g_lastAxisVal[axis] = v;
+    }
     SDL_SetJoystickVirtualAxis(g_sdlVirtJoy, axis, v);
 }
 
 static void vpadSetButton(int btnIndex, bool pressed) {
     ensureSDLVirtualJoystick();
     if (!g_sdlVirtJoy) return;
+    if (btnIndex >= 0 && btnIndex < 15) {
+        if (g_lastBtnVal[btnIndex] == pressed) return;
+        g_lastBtnVal[btnIndex] = pressed;
+    }
     SDL_SetJoystickVirtualButton(g_sdlVirtJoy, btnIndex, pressed);
 }
 
@@ -792,7 +807,9 @@ static bool hasPhysicalGameController() {
     self.alpha = cfg.hidden ? 0.25 : cfg.itemAlpha;
 
     CGFloat minDim = std::min(self.bounds.size.width, self.bounds.size.height);
-    self.layer.cornerRadius = (cfg.shape == 0) ? (minDim * 0.5) : 10.0;
+    CGFloat radius = (cfg.shape == 0) ? (minDim * 0.5) : 10.0;
+    self.layer.cornerRadius = radius;
+    self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:radius].CGPath;
 
     [self setTitle:[self displayTitleFor:cfg] forState:UIControlStateNormal];
 
@@ -1099,6 +1116,7 @@ static bool hasPhysicalGameController() {
     _innerDot.center = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
     _knobView.bounds = CGRectMake(0, 0, ks, ks);
     _knobView.layer.cornerRadius = ks * 0.5;
+    _knobView.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:_knobView.bounds].CGPath;
     if (!_activeTouch) {
         _knobView.center = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
     }

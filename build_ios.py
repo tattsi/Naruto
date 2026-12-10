@@ -224,6 +224,8 @@ def run_audit():
     dump_matches('FENCE_UNPROVED', PC / 'app/src', 'unproved', before=35, after=45)
     dump_file('App vulkan completion.cpp', PC / 'app/src/gpu/backend/vulkan/completion.cpp', max_lines=350)
     dump_file('App host frame_completion.cpp', PC / 'app/src/gpu/host/frame_completion.cpp', max_lines=350)
+    dump_file('App ultrawide.cpp', PC / 'app/src/ultrawide.cpp', max_lines=300)
+    dump_file('App d3d present.cpp', PC / 'app/src/gpu/d3d/present.cpp', max_lines=300)
     dump_file('Plume plume_apple.mm', PLUME / 'plume_apple.mm', max_lines=250)
 
     AUDIT_OUT.write_text('\n'.join(out) + '\n')
@@ -633,20 +635,20 @@ def main():
         )
         link_flags = '-Wl,-dead_strip'
     elif use_full_lto:
-        print(f'[BUILD MODE] --full-lto enabled: -O3 -flto=full -mcpu={best_cpu}', flush=True)
+        print(f'[BUILD MODE] --full-lto enabled: -O3 -flto=full -mcpu={best_cpu} -fno-stack-protector', flush=True)
         opt_c = (
             f'-O3 -flto=full -mcpu={best_cpu} -fomit-frame-pointer '
-            '-fno-math-errno -fno-trapping-math '
+            '-fno-stack-protector -fno-math-errno -fno-trapping-math '
             '-ffunction-sections -fdata-sections -DNDEBUG'
         )
-        link_flags = '-flto=full -Wl,-dead_strip'
+        link_flags = f'-flto=full -O3 -mcpu={best_cpu} -Wl,-dead_strip'
     else:
         opt_c = (
             f'-O3 -flto=thin -mcpu={best_cpu} -fomit-frame-pointer '
-            '-fno-math-errno -fno-trapping-math '
+            '-fno-stack-protector -fno-math-errno -fno-trapping-math '
             '-ffunction-sections -fdata-sections -DNDEBUG'
         )
-        link_flags = '-flto=thin -Wl,-dead_strip'
+        link_flags = f'-flto=thin -O3 -mcpu={best_cpu} -Wl,-dead_strip'
     opt_cxx = f'{opt_c} -fvisibility-inlines-hidden'
     sdk_ios_install = BUILD / 'sdk-ios-install'
     ios_flags = [
@@ -672,7 +674,7 @@ def main():
     h_sdk = hashlib.sha256()
     h_sdk.update((ROOT / 'ios_patcher.py').read_bytes())
     h_sdk.update(best_cpu.encode())
-    h_sdk.update(b'perf_v8_a19_final')
+    h_sdk.update(b'perf_v9_a19_max100')
     h_sdk.update(b'fast_dev' if args.fast_dev else (b'full_lto' if use_full_lto else b'thin_lto'))
     h_sdk.update(ENV.get('DEVELOPER_DIR', '').encode())
     h_sdk.update(sources['sdk']['commit'].encode())

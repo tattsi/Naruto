@@ -40,6 +40,12 @@ static void apply_toggles_file(const char *toggles_path) {
             } else {
                 unsetenv("MTL_HUD_ENABLED");
             }
+        } else if (strcmp(key, "SCALE") == 0 && val[0]) {
+            double sc = strtod(val, NULL);
+            if (sc >= 1.0 && sc <= 4.0) {
+                setenv("NARUTO_IOS_METAL_SCALE", val, 1);
+                fprintf(stderr, "[ios_bootstrap] ios_toggles.cfg: NARUTO_IOS_METAL_SCALE=%s\n", val);
+            }
         }
     }
     fclose(f);
@@ -59,6 +65,7 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
                 "# SDL_AUDIO_CATEGORY=playback    # uncomment only if you want audio with iPhone Silent switch ON\n"
                 "# MVK_CONFIG_LOG_LEVEL=1\n"
                 "# MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=0\n"
+                "# MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=1   # test lower submit latency (default 0)\n"
                 "# CLEAR_PIPELINE_CACHE=1\n"
                 "# RESET_TOML=1\n",
                 tmpl
@@ -140,6 +147,7 @@ static void naruto_ios_a19_bootstrap(void) {
      *    - CONCURRENT_COMPILATION = 1: компиляция MSL на всех ядрах A19 */
     setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1", 1);
     setenv("MVK_CONFIG_USE_MTLHEAP", "2", 1);
+    setenv("MVK_CONFIG_USE_COMMAND_POOLING", "1", 1);
     setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0", 1);
     setenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS", "0", 1);
     setenv("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1", 1);
@@ -210,7 +218,7 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         setvbuf(stdout, NULL, _IOLBF, 0);
         setvbuf(stderr, NULL, _IOLBF, 0);
-        fprintf(stderr, "[ios_bootstrap] v10-final mvk_argbuf=1 mtlheap=2 fast_math=1 log_level=0 metal_scale_cap=2.0\n");
+        fprintf(stderr, "[ios_bootstrap] v11-max100 mvk_argbuf=1 mtlheap=2 cmd_pool=1 fast_math=1 log_level=0 metal_scale_cap=2.0\n");
     }
 
     /* 5. Одноразовый сброс старого кеша пайплайнов от сборки с argbuf=0 */

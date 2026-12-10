@@ -1,5 +1,5 @@
-// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v10 Final).
-// Self-contained, ARC-enabled, zero-overhead when collapsed/disabled.
+// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v11.1 MAX100).
+// Self-contained, ARC-enabled, true zero-overhead when FPS is OFF.
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -13,9 +13,11 @@
 #include <cstdlib>
 #include <time.h>
 
+extern "C" void naruto_ios_set_fps_hud_enabled(bool enabled);
 extern "C" void naruto_ios_consume_vk_frame_stats(uint32_t* outFrames, uint32_t* outMaxUs);
 
 namespace {
+std::atomic<bool> g_hudFpsActive{true};
 std::atomic<uint32_t> g_drawableFrames{0};
 std::atomic<uint64_t> g_lastDrawableNs{0};
 std::atomic<uint32_t> g_maxDrawableUs{0};
@@ -23,6 +25,9 @@ std::atomic<bool> g_swizzleInstalled{false};
 IMP g_origNextDrawableImp = nullptr;
 
 static void narutoNoteDrawablePresented(void) {
+    if (__builtin_expect(!g_hudFpsActive.load(std::memory_order_relaxed), 0)) {
+        return;
+    }
     g_drawableFrames.fetch_add(1, std::memory_order_relaxed);
     const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     const uint64_t prevNs = g_lastDrawableNs.exchange(nowNs, std::memory_order_relaxed);
@@ -40,7 +45,7 @@ static void narutoNoteDrawablePresented(void) {
 static id narutoSwizzledNextDrawable(id self, SEL _cmd) {
     using NextDrawableFn = id (*)(id, SEL);
     id drawable = g_origNextDrawableImp ? reinterpret_cast<NextDrawableFn>(g_origNextDrawableImp)(self, _cmd) : nil;
-    if (drawable != nil) {
+    if (drawable != nil && g_hudFpsActive.load(std::memory_order_relaxed)) {
         narutoNoteDrawablePresented();
     }
     return drawable;
@@ -133,7 +138,16 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
 @property (nonatomic, copy) void (^onSafeAreaChanged)(void);
 @end
 
-@implementation NarutoPerfPassthroughView
+@implementation NarutoPerfPassthroughView {
+    CGSize _lastBoundsSize;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (!CGSizeEqualToSize(_lastBoundsSize, self.bounds.size)) {
+        _lastBoundsSize = self.bounds.size;
+        if (self.onSafeAreaChanged) self.onSafeAreaChanged();
+    }
+}
 - (void)safeAreaInsetsDidChange {
     [super safeAreaInsetsDidChange];
     if (self.onSafeAreaChanged) self.onSafeAreaChanged();
@@ -157,6 +171,7 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
 @property (nonatomic, strong) UIView* panelView;
 @property (nonatomic, strong) UIButton* wideButton;
 @property (nonatomic, strong) UIButton* fpsButton;
+@property (nonatomic, strong) UIButton* scaleButton;
 @property (nonatomic, strong) UIButton* mtlButton;
 @property (nonatomic, strong) UILabel* toastLabel;
 @property (nonatomic, strong) NSTimer* tickTimer;
@@ -164,6 +179,7 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
 @property (nonatomic, assign) BOOL fpsEnabled;
 @property (nonatomic, assign) BOOL mtlHudEnabled;
 @property (nonatomic, assign) BOOL mtlHudArmedAtBoot;
+@property (nonatomic, assign) CGFloat savedScale;
 @property (nonatomic, assign) BOOL panelExpanded;
 @property (nonatomic, assign) BOOL metalViewsSynced;
 @property (nonatomic, assign) CFTimeInterval lastTickTime;
@@ -188,16 +204,27 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
         const char* envHud = getenv("MTL_HUD_ENABLED");
         _mtlHudArmedAtBoot = (envHud && envHud[0] == '1');
         _wideEnabled = YES;   // Убираем полосы по бокам по умолчанию (можно вернуть в 1 тап)
-        _fpsEnabled = YES;    // Компактная FPS-метрика включена по умолчанию (выкл в 1 тап)
+        _fpsEnabled = YES;    // Компактная FPS-метрика (при OFF = 0% нагрузки на рендер-потоке)
         _mtlHudEnabled = _mtlHudArmedAtBoot;
+        _savedScale = narutoTargetMetalScale();
         _panelExpanded = NO;
         _metalViewsSynced = NO;
         _pillCenterXRatio = 0.50;
         _pillCenterYRatio = 0.93;
         [self loadState];
         [self saveState];
+        [self syncFpsCaptureFlag];
     }
     return self;
+}
+
+- (void)syncFpsCaptureFlag {
+    const bool on = (self.fpsEnabled != NO);
+    g_hudFpsActive.store(on, std::memory_order_relaxed);
+    naruto_ios_set_fps_hud_enabled(on);
+    if (!on) {
+        g_lastDrawableNs.store(0, std::memory_order_relaxed);
+    }
 }
 
 - (void)loadState {
@@ -222,6 +249,10 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
         if ([key isEqualToString:@"WIDE"]) _wideEnabled = [val isEqualToString:@"1"];
         else if ([key isEqualToString:@"FPS"]) _fpsEnabled = [val isEqualToString:@"1"];
         else if ([key isEqualToString:@"MTL_HUD"]) _mtlHudEnabled = [val isEqualToString:@"1"];
+        else if ([key isEqualToString:@"SCALE"]) {
+            double sc = [val doubleValue];
+            if (sc >= 1.0 && sc <= 4.0) _savedScale = (CGFloat)sc;
+        }
     }
 }
 
@@ -232,10 +263,12 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
         @"# Managed by NarutoRise iOS Quick HUD\n"
         @"WIDE=%d\n"
         @"FPS=%d\n"
-        @"MTL_HUD=%d\n",
+        @"MTL_HUD=%d\n"
+        @"SCALE=%.1f\n",
         self.wideEnabled ? 1 : 0,
         self.fpsEnabled ? 1 : 0,
-        self.mtlHudEnabled ? 1 : 0];
+        self.mtlHudEnabled ? 1 : 0,
+        self.savedScale];
     [body writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
@@ -243,6 +276,7 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.tickTimer) return;
         narutoInstallDrawableFpsHook();
+        [self syncFpsCaptureFlag];
         self.lastTickTime = CACurrentMediaTime();
         NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
         [nc addObserver:self
@@ -286,7 +320,9 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
 
 - (UIButton*)makeToggleButton:(SEL)action {
     UIButton* btn = [UIButton buttonWithType:UIButtonTypeCustom];
-    btn.titleLabel.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightSemibold];
+    btn.titleLabel.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightSemibold];
+    btn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    btn.titleLabel.minimumScaleFactor = 0.75;
     btn.layer.cornerRadius = 8.0;
     btn.layer.borderWidth = 1.0;
     [btn addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
@@ -313,8 +349,11 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
     [self styleButton:self.fpsButton
                 title:self.fpsEnabled ? @"FPS: ON" : @"FPS: OFF"
                active:self.fpsEnabled];
+    [self styleButton:self.scaleButton
+                title:[NSString stringWithFormat:@"RES: %.1fx", self.savedScale]
+               active:(self.savedScale <= 2.05)];
     [self styleButton:self.mtlButton
-                title:self.mtlHudEnabled ? @"MTL HUD: ON" : @"MTL HUD: OFF"
+                title:self.mtlHudEnabled ? @"MTL: ON" : @"MTL: OFF"
                active:self.mtlHudEnabled];
 }
 
@@ -331,7 +370,11 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
         __weak typeof(self) weakHudSelf = self;
         ov.onSafeAreaChanged = ^{
             __strong typeof(self) s = weakHudSelf;
-            if (s) [s layoutOverlay];
+            if (s) {
+                [s layoutOverlay];
+                s.metalViewsSynced = NO;
+                [s syncMetalViewsIfNeeded:YES];
+            }
         };
 
         // Compact draggable pill
@@ -356,27 +399,30 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
         UIPanGestureRecognizer* pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPillPan:)];
         [pill addGestureRecognizer:pan];
 
-        // Expandable toggle bar
-        UIView* panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 294, 38)];
+        // Expandable 4-button toggle bar (WIDE / FPS / RES / MTL)
+        UIView* panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 354, 38)];
         panel.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.86];
         panel.layer.cornerRadius = 12.0;
         panel.layer.borderWidth = 1.0;
         panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
         panel.hidden = !self.panelExpanded;
 
-        self.wideButton = [self makeToggleButton:@selector(onToggleWide:)];
-        self.fpsButton = [self makeToggleButton:@selector(onToggleFps:)];
-        self.mtlButton = [self makeToggleButton:@selector(onToggleMtlHud:)];
+        self.wideButton  = [self makeToggleButton:@selector(onToggleWide:)];
+        self.fpsButton   = [self makeToggleButton:@selector(onToggleFps:)];
+        self.scaleButton = [self makeToggleButton:@selector(onCycleScale:)];
+        self.mtlButton   = [self makeToggleButton:@selector(onToggleMtlHud:)];
 
-        self.wideButton.frame = CGRectMake(6, 5, 88, 28);
-        self.fpsButton.frame = CGRectMake(100, 5, 84, 28);
-        self.mtlButton.frame = CGRectMake(190, 5, 98, 28);
+        self.wideButton.frame  = CGRectMake(6, 5, 82, 28);
+        self.fpsButton.frame   = CGRectMake(94, 5, 76, 28);
+        self.scaleButton.frame = CGRectMake(176, 5, 86, 28);
+        self.mtlButton.frame   = CGRectMake(268, 5, 80, 28);
         [panel addSubview:self.wideButton];
         [panel addSubview:self.fpsButton];
+        [panel addSubview:self.scaleButton];
         [panel addSubview:self.mtlButton];
 
         // Short non-blocking toast for notices
-        UILabel* toast = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 270, 24)];
+        UILabel* toast = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 290, 24)];
         toast.backgroundColor = [UIColor colorWithRed:0.10 green:0.10 blue:0.14 alpha:0.92];
         toast.textColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.42 alpha:1.0];
         toast.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
@@ -471,7 +517,7 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
     self.pillView.center = CGPointMake(cx, cy);
     self.pillLabel.frame = self.pillView.bounds;
 
-    CGFloat panelW = 294.0;
+    CGFloat panelW = 354.0;
     CGFloat panelH = 38.0;
     CGFloat minPx = leftPad + panelW * 0.5;
     CGFloat maxPx = b.size.width - rightPad - panelW * 0.5;
@@ -507,30 +553,53 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
     CGSize sz = win.bounds.size;
     if (sz.width <= 0.0 || sz.height <= 0.0) return;
 
-    CGFloat longSide = fmax(sz.width, sz.height);
-    CGFloat shortSide = fmin(sz.width, sz.height);
-    CGFloat screenAspect = longSide / shortSide;
+    // Only stretch horizontally when actually in landscape; never distort during portrait launch transition
     constexpr CGFloat kBaseAspect = 16.0 / 9.0;
     CGFloat scaleX = 1.0;
-    if (self.wideEnabled && screenAspect > kBaseAspect + 0.02) {
-        scaleX = fmin(screenAspect / kBaseAspect, 1.45);
+    if (self.wideEnabled && sz.width > sz.height) {
+        CGFloat screenAspect = sz.width / sz.height;
+        if (screenAspect > kBaseAspect + 0.02) {
+            scaleX = fmin(screenAspect / kBaseAspect, 1.45);
+        }
     }
 
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     for (UIView* mv in metalViews) {
-        if (resetFirst) {
-            mv.transform = CGAffineTransformIdentity;
-            if (mv.superview) {
-                mv.frame = mv.superview.bounds;
+        UIView* sup = mv.superview;
+        // Prefer superview.layer.sublayerTransform so mv.transform stays Identity!
+        // This prevents UIKit autoresizingMask / SDL setFrame from corrupting mv.bounds & drawableSize.
+        if (sup && ![sup isKindOfClass:[UIWindow class]]) {
+            if (!CGAffineTransformIsIdentity(mv.transform)) {
+                mv.transform = CGAffineTransformIdentity;
+            }
+            if (resetFirst || !CGRectEqualToRect(mv.bounds, sup.bounds)) {
+                mv.bounds = sup.bounds;
+                mv.center = CGPointMake(sup.bounds.size.width * 0.5, sup.bounds.size.height * 0.5);
+            }
+            CATransform3D target3D = (scaleX > 1.005)
+                ? CATransform3DMakeScale(scaleX, 1.0, 1.0)
+                : CATransform3DIdentity;
+            if (!CATransform3DEqualToTransform(sup.layer.sublayerTransform, target3D)) {
+                sup.layer.sublayerTransform = target3D;
+                sup.clipsToBounds = YES;
+            }
+        } else {
+            // Fallback if metal view sits directly in UIWindow: pin bounds & center (never touch .frame while transformed)
+            CGRect targetBounds = sup ? sup.bounds : win.bounds;
+            mv.autoresizingMask = UIViewAutoresizingNone;
+            mv.bounds = CGRectMake(0.0, 0.0, targetBounds.size.width, targetBounds.size.height);
+            mv.center = CGPointMake(targetBounds.size.width * 0.5, targetBounds.size.height * 0.5);
+            CGAffineTransform target = (scaleX > 1.005)
+                ? CGAffineTransformMakeScale(scaleX, 1.0)
+                : CGAffineTransformIdentity;
+            if (!CGAffineTransformEqualToTransform(mv.transform, target)) {
+                mv.transform = target;
+                if (sup) sup.clipsToBounds = YES;
             }
         }
-        CGAffineTransform target = (scaleX > 1.005)
-            ? CGAffineTransformMakeScale(scaleX, 1.0)
-            : CGAffineTransformIdentity;
-        if (!CGAffineTransformEqualToTransform(mv.transform, target)) {
-            mv.transform = target;
-            if (mv.superview) mv.superview.clipsToBounds = YES;
-        }
     }
+    [CATransaction commit];
 }
 
 - (void)applyLiveMetalHudPropertyToViews:(NSArray<UIView*>*)metalViews {
@@ -583,13 +652,34 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
 - (void)onToggleFps:(UIButton*)sender {
     (void)sender;
     self.fpsEnabled = !self.fpsEnabled;
+    [self syncFpsCaptureFlag];
     [self saveState];
     [self refreshButtons];
     if (!self.fpsEnabled) {
         self.pillLabel.text = @"⚡ HUD";
         self.pillLabel.textColor = [UIColor colorWithWhite:0.88 alpha:1.0];
+    } else {
+        uint32_t dummyF = 0, dummyM = 0;
+        naruto_ios_consume_vk_frame_stats(&dummyF, &dummyM);
+        g_drawableFrames.exchange(0, std::memory_order_relaxed);
+        g_maxDrawableUs.exchange(0, std::memory_order_relaxed);
+        self.lastTickTime = CACurrentMediaTime();
     }
     [self layoutOverlay];
+}
+
+- (void)onCycleScale:(UIButton*)sender {
+    (void)sender;
+    if (self.savedScale < 1.75) {
+        self.savedScale = 2.0;
+    } else if (self.savedScale < 2.5) {
+        self.savedScale = 3.0;
+    } else {
+        self.savedScale = 1.5;
+    }
+    [self saveState];
+    [self refreshButtons];
+    [self showToast:[NSString stringWithFormat:@"Scale %.1fx (перезапусти игру)", self.savedScale]];
 }
 
 - (void)onToggleMtlHud:(UIButton*)sender {
@@ -613,7 +703,11 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
 
 - (void)onTick:(NSTimer*)timer {
     (void)timer;
-    [self ensureAttached];
+    if (!self.attachedWindow || !self.overlayView || self.overlayView.superview != self.attachedWindow || !self.metalViewsSynced) {
+        [self ensureAttached];
+    }
+
+    if (!self.fpsEnabled || !self.pillLabel) return;
 
     const CFTimeInterval now = CACurrentMediaTime();
     const CFTimeInterval dt = now - self.lastTickTime;
@@ -625,8 +719,6 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
 
     const uint32_t drawFrames = g_drawableFrames.exchange(0, std::memory_order_relaxed);
     const uint32_t drawMaxUs = g_maxDrawableUs.exchange(0, std::memory_order_relaxed);
-
-    if (!self.fpsEnabled || !self.pillLabel) return;
 
     const uint32_t frames = (vkFrames > 0) ? vkFrames : drawFrames;
     const uint32_t maxUs = (vkFrames > 0) ? vkMaxUs : drawMaxUs;
