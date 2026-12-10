@@ -12,9 +12,9 @@ on:
         type: boolean
         default: true
       full_lto:
-        description: 'Максимум на 100%: полный -flto=full (дольше линковка, чуть выше пиковый CPU)'
+        description: 'Максимум на 100%: полный -flto=full (по умолчанию ВКЛ; для быстрой правки UI используй fast_dev)'
         type: boolean
-        default: false
+        default: true
       fast_dev:
         description: 'Быстрая отладочная линковка без LTO (для теста правок UI/пада)'
         type: boolean
@@ -84,9 +84,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-ios/sdk-ios-install
-          key: ${{ runner.os }}-naruto-sdk-ios-v4-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-${{ hashFiles('ios_patcher.py', 'build_ios.py') }}
+          key: ${{ runner.os }}-naruto-sdk-ios-v5-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-${{ hashFiles('ios_patcher.py', 'build_ios.py') }}
           restore-keys: |
-            ${{ runner.os }}-naruto-sdk-ios-v4-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-
+            ${{ runner.os }}-naruto-sdk-ios-v5-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-
 
       - name: Restore Shader Store Cache
         id: shader_cache
@@ -200,7 +200,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: build-ios/sdk-ios-install
-          key: ${{ runner.os }}-naruto-sdk-ios-v4-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-${{ hashFiles('ios_patcher.py', 'build_ios.py') }}
+          key: ${{ runner.os }}-naruto-sdk-ios-v5-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-${{ hashFiles('ios_patcher.py', 'build_ios.py') }}
 
       - name: Save Shader Store Cache
         if: always() && steps.shader_cache.outputs.cache-hit != 'true' && steps.check_host.outputs.has_shaders == 'true'
