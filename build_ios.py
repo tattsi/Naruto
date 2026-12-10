@@ -172,145 +172,51 @@ def apply_patches(repo, patches):
 
 
 def run_audit():
-    """Быстрая 30-секундная разведка GPU-рендера, шейдер-пайплайна и готовности к plume_metal (без компиляции)."""
+    """Быстрая 30-секундная выгрузка горячего пути Vulkan-бэкенда (draw.inc, resolve.inc, present.inc, backend.cpp и т.д.) без компиляции."""
     AUDIT_OUT.parent.mkdir(parents=True, exist_ok=True)
     out = []
 
-    def dump_tree(label, root: Path, exts=None, max_entries=300):
-        out.append(f'\n===== TREE: {label} ({root}) =====')
-        if not root.is_dir():
-            out.append('<MISSING>')
-            return
-        items = []
-        for p in sorted(root.rglob('*')):
-            if not p.is_file():
-                continue
-            if any(part in ('generated', 'thirdparty', 'third_party', '.git', 'contrib') for part in p.parts):
-                continue
-            if exts and p.suffix.lower() not in exts:
-                continue
-            rel = p.relative_to(root).as_posix()
-            sz = p.stat().st_size
-            items.append(f'  {rel} ({sz} B)')
-        for row in items[:max_entries]:
-            out.append(row)
-        if len(items) > max_entries:
-            out.append(f'  ... <truncated {len(items) - max_entries} files>')
-
-    def dump_file(label, path: Path, max_lines=260):
+    def dump_file(label, path: Path, max_lines=None):
         out.append(f'\n===== FILE: {label} ({path}) =====')
         if not path.is_file():
             out.append('<MISSING>')
             return
         lines = path.read_text(errors='replace').splitlines()
-        for idx, line in enumerate(lines[:max_lines], 1):
-            out.append(f'{idx:4d}: {line}')
-        if len(lines) > max_lines:
+        limit = len(lines) if max_lines is None else min(len(lines), max_lines)
+        for idx in range(limit):
+            out.append(f'{idx + 1:4d}: {lines[idx]}')
+        if max_lines is not None and len(lines) > max_lines:
             out.append(f'... <truncated {len(lines) - max_lines} lines>')
 
-    def dump_matches(label, root: Path, needle: str, before=12, after=22, max_hits=12):
-        if not root.is_dir():
-            return
-        hits = 0
-        for p in sorted(root.rglob('*')):
-            if hits >= max_hits:
-                break
-            if not p.is_file() or p.suffix.lower() not in ('.c', '.cc', '.cpp', '.h', '.hpp', '.mm', '.cmake', '.py', '.txt'):
-                continue
-            if any(part in ('generated', 'thirdparty', 'third_party', '.git', 'contrib') for part in p.parts):
-                continue
-            txt = p.read_text(errors='replace')
-            if needle not in txt:
-                continue
-            lines = txt.splitlines()
-            for idx, line in enumerate(lines):
-                if needle in line:
-                    lo = max(0, idx - before)
-                    hi = min(len(lines), idx + after)
-                    out.append(f'\n===== MATCH [{label}] {p.relative_to(root)}:{idx + 1} ({needle}) =====')
-                    for ln in range(lo, hi):
-                        out.append(f'{ln + 1:4d}: {lines[ln]}')
-                    hits += 1
-                    break
-
-    # 0. Exact commits & directory maps
-    dump_file('macos sources.json', MACOS_PORT / 'sources.json', max_lines=60)
-    dump_tree('PC app/src/gpu', PC / 'app/src/gpu')
-    dump_tree('PC tools/native-renderer', PC / 'tools/native-renderer')
-    dump_tree('PLUME root', PLUME)
-    dump_tree('MACOS_PORT macos/', MACOS_PORT / 'macos')
-
-    # 1. Plume & Shader Pipeline CMake / scripts (key for native Metal feasibility)
-    dump_file('plume-engine.cmake', PC / 'tools/native-renderer/plume-engine.cmake', max_lines=220)
-    dump_file('shader-cache.cmake', PC / 'tools/native-renderer/shader-cache.cmake', max_lines=220)
-    dump_file('plume CMakeLists.txt', PLUME / 'CMakeLists.txt', max_lines=240)
-    dump_file('plume plume.h', PLUME / 'plume.h', max_lines=220)
-    dump_file('plume plume_metal.h', PLUME / 'plume_metal.h', max_lines=220)
-    dump_file('plume plume_metal.cpp (head)', PLUME / 'plume_metal.cpp', max_lines=160)
-    for py_tool in sorted((PC / 'tools/native-renderer').glob('*.py')):
-        dump_file(f'shader tool {py_tool.name}', py_tool, max_lines=220)
-
-    # 2. Native renderer backend selection & Vulkan/Plume usage
-    dump_matches('PLUME_IFACE', PC / 'app/src/gpu', 'plume::', before=8, after=18, max_hits=18)
-    dump_matches('BACKEND_SELECT', PC / 'app/src', 'native_backend', before=15, after=25, max_hits=8)
-    dump_matches('SHADER_FORMAT', PC / 'app/src/gpu', 'ShaderFormat', before=12, after=22, max_hits=10)
-    dump_matches('SHADER_CACHE_LOAD', PC / 'app/src/gpu', 'shader_cache', before=12, after=24, max_hits=10)
-
-    # 3. Core GPU bottleneck files (render passes, load/store, barriers, draws, resolves, readbacks, pacing)
-    for rel in (
-        'app/src/gpu/backend/lifecycle.h',
-        'app/src/gpu/backend/reconfigure.h',
-        'app/src/gpu/d3d/frame.cpp',
-        'app/src/gpu/d3d/present.cpp',
-        'app/src/gpu/backend/vulkan/completion.cpp',
+    # 1. Полный дамп горячего пути Vulkan-бэкенда (без обрезки!)
+    vk_dir = PC / 'app/src/gpu/backend/vulkan'
+    for name in (
+        'draw.inc',
+        'resolve.inc',
+        'present.inc',
+        'output.inc',
+        'ui.inc',
+        'graphics.h',
+        'draw_cache.h',
+        'backend.cpp',
     ):
-        dump_file(f'PC {rel}', PC / rel, max_lines=260)
+        dump_file(f'VULKAN {name}', vk_dir / name, max_lines=None)
 
-    # Dump all headers/sources in app/src/gpu/backend/ (truncated per file) to see exact Vulkan vs Plume coupling
-    backend_dir = PC / 'app/src/gpu/backend'
-    if backend_dir.is_dir():
-        for p in sorted(backend_dir.rglob('*')):
-            if p.is_file() and p.suffix.lower() in ('.h', '.hpp', '.cpp'):
-                rel = p.relative_to(PC).as_posix()
-                if rel in ('app/src/gpu/backend/lifecycle.h', 'app/src/gpu/backend/reconfigure.h', 'app/src/gpu/backend/vulkan/completion.cpp'):
-                    continue
-                dump_file(f'BACKEND {rel}', p, max_lines=140)
-
-    # 4. Specific TBDR / Draw / Readback / Resolve hotspots in app/src/gpu
-    dump_matches('RENDER_PASS_OPS', PC / 'app/src/gpu', 'LoadOp', before=12, after=20, max_hits=12)
-    dump_matches('STORE_OPS', PC / 'app/src/gpu', 'StoreOp', before=12, after=20, max_hits=12)
-    dump_matches('VK_BEGIN_RP', PC / 'app/src/gpu', 'beginRenderPass', before=12, after=22, max_hits=12)
-    dump_matches('SET_RENDER_TARGETS', PC / 'app/src/gpu', 'setRenderTargets', before=10, after=20, max_hits=10)
-    dump_matches('DRAW_SUBMIT', PC / 'app/src/gpu', 'drawIndexedInstanced', before=12, after=18, max_hits=10)
-    dump_matches('RESOLVE_EDRAM', PC / 'app/src/gpu', 'Resolve', before=12, after=22, max_hits=12)
-    dump_matches('READBACK', PC / 'app/src/gpu', 'readback', before=12, after=20, max_hits=10)
-    dump_matches('SHADOW_OR_MSAA', PC / 'app/src/gpu', 'msaa_samples', before=10, after=16, max_hits=10)
-    dump_matches('DIRECT_VK_CALLS', PC / 'app/src/gpu', 'vkCmd', before=6, after=10, max_hits=10)
-
-    # 5. Summary counts of direct Vulkan calls vs Plume calls in app/src/gpu
-    out.append('\n===== SUMMARY: Direct Vulkan vs Plume coupling in app/src/gpu =====')
-    gpu_dir = PC / 'app/src/gpu'
-    if gpu_dir.is_dir():
-        vk_files, plume_files, d3d12_files, mtl_files = [], [], [], []
-        for p in sorted(gpu_dir.rglob('*')):
-            if not p.is_file() or p.suffix.lower() not in ('.h', '.hpp', '.cpp', '.mm'):
+    # 2. Скрипт расширения Plume Vulkan и ключевые macOS-патчи под MoltenVK
+    dump_file('PC app/cmake/extend-plume-vulkan.py', PC / 'app/cmake/extend-plume-vulkan.py', max_lines=None)
+    mac_patches = MACOS_PORT / 'macos/patches/pc'
+    if mac_patches.is_dir():
+        for patch_file in sorted(mac_patches.glob('*.patch')):
+            # Пропускаем патч достижений (120 KB), оставляем всё, что касается рендера/FPS/MoltenVK
+            if 'achievement' in patch_file.name.lower():
                 continue
-            t = p.read_text(errors='replace')
-            rel = p.relative_to(gpu_dir).as_posix()
-            if 'vkCmd' in t or 'VkDevice' in t or 'VkQueue' in t:
-                vk_files.append(rel)
-            if 'plume::' in t:
-                plume_files.append(rel)
-            if 'ID3D12' in t or 'd3d12' in rel.lower():
-                d3d12_files.append(rel)
-            if 'MTL' in t or 'Metal' in t or 'metal' in rel.lower():
-                mtl_files.append(rel)
-        out.append(f'Direct Vulkan files ({len(vk_files)}): {vk_files}')
-        out.append(f'Plume RHI files     ({len(plume_files)}): {plume_files}')
-        out.append(f'D3D12 files         ({len(d3d12_files)}): {d3d12_files}')
-        out.append(f'Metal mentions      ({len(mtl_files)}): {mtl_files}')
+            dump_file(f'MACOS_PATCH {patch_file.name}', patch_file, max_lines=None)
 
-    AUDIT_OUT.write_text('\n'.join(out) + '\n')
+    # 3. Также проверяем, как d3d/pass.cpp и d3d/frame.cpp зовут Clear / Resolve / CloseFrame
+    dump_file('PC app/src/gpu/d3d/pass.cpp', PC / 'app/src/gpu/d3d/pass.cpp', max_lines=None)
+    dump_file('PC app/src/gpu/d3d/frame.cpp (tail)', PC / 'app/src/gpu/d3d/frame.cpp', max_lines=800)
+
+    AUDIT_OUT.write_text('\n'.join(out) + '\n', encoding='utf-8')
     print(f'[AUDIT] Written {AUDIT_OUT} ({AUDIT_OUT.stat().st_size / 1024:.1f} KB)', flush=True)
 
 
