@@ -859,7 +859,7 @@ static bool hasPhysicalGameController() {
     VPadItemConfig cfg = [self currentCfgCopy];
     if (cfg.toggleMode) return;
     if (_physicallyHeld) return;
-    if ([self hapticsEnabled] && _haptics) [_haptics impactOccurred];
+    if ([self hapticsEnabled] && _haptics) { [_haptics impactOccurred]; [_haptics prepare]; }
     _physicallyHeld = YES;
     vpadApplyAction(cfg.action, true);
     [self applyVisualConfig:cfg selected:NO editing:NO];
@@ -879,6 +879,7 @@ static bool hasPhysicalGameController() {
     VPadItemConfig cfg = [self currentCfgCopy];
     if ([self hapticsEnabled] && _haptics) {
         [_haptics impactOccurred];
+        [_haptics prepare];
     }
     _physicallyHeld = YES;
     if (cfg.toggleMode) {
@@ -1216,7 +1217,7 @@ static bool hasPhysicalGameController() {
     NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
     if (now - _lastTapTime < 0.26 && _clickButton >= 0) {
         vpadSetButton(_clickButton, true);
-        if ([self hapticsEnabled] && _haptics) [_haptics impactOccurred];
+        if ([self hapticsEnabled] && _haptics) { [_haptics impactOccurred]; [_haptics prepare]; }
     }
     _lastTapTime = now;
 
@@ -1452,6 +1453,7 @@ static bool hasPhysicalGameController() {
         _currentHat = hat;
         if (hat != SDL_HAT_CENTERED && [self hapticsEnabled] && _haptics) {
             [_haptics impactOccurred];
+            [_haptics prepare];
         }
         vpadSetHat(hat);
         vpadSetButton(11, (hat & SDL_HAT_UP) != 0);
@@ -1589,8 +1591,32 @@ static bool hasPhysicalGameController() {
             loadAllLocked();
         }
         [self buildUI];
+        NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:self selector:@selector(onPhysicalControllerChanged:)
+                   name:GCControllerDidConnectNotification object:nil];
+        [nc addObserver:self selector:@selector(onPhysicalControllerChanged:)
+                   name:GCControllerDidDisconnectNotification object:nil];
+        [nc addObserver:self selector:@selector(onAppResignOrBackground:)
+                   name:UIApplicationWillResignActiveNotification object:nil];
+        [nc addObserver:self selector:@selector(onAppResignOrBackground:)
+                   name:UIApplicationDidEnterBackgroundNotification object:nil];
     }
     return self;
+}
+
+- (void)onPhysicalControllerChanged:(NSNotification*)note {
+    (void)note;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self releaseAllControls];
+        [self refreshAll];
+    });
+}
+
+- (void)onAppResignOrBackground:(NSNotification*)note {
+    (void)note;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self releaseAllControls];
+    });
 }
 
 - (UIButton*)makePill:(NSString*)title frame:(CGRect)r color:(UIColor*)col action:(SEL)sel compact:(BOOL)compact {

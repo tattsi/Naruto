@@ -1,10 +1,11 @@
-// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja.
+// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v10 Final).
 // Self-contained, ARC-enabled, zero-overhead when collapsed/disabled.
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <mach/mach.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
 
 #include <atomic>
 #include <cmath>
@@ -12,26 +13,61 @@
 #include <cstdlib>
 #include <time.h>
 
-namespace {
-std::atomic<uint32_t> g_presentFrames{0};
-std::atomic<uint64_t> g_lastPresentNs{0};
-std::atomic<uint32_t> g_maxFrameUs{0};
-}  // namespace
+extern "C" void naruto_ios_consume_vk_frame_stats(uint32_t* outFrames, uint32_t* outMaxUs);
 
-extern "C" __attribute__((visibility("default"), used)) void naruto_ios_note_frame_present(void) {
-    g_presentFrames.fetch_add(1, std::memory_order_relaxed);
+namespace {
+std::atomic<uint32_t> g_drawableFrames{0};
+std::atomic<uint64_t> g_lastDrawableNs{0};
+std::atomic<uint32_t> g_maxDrawableUs{0};
+std::atomic<bool> g_swizzleInstalled{false};
+IMP g_origNextDrawableImp = nullptr;
+
+static void narutoNoteDrawablePresented(void) {
+    g_drawableFrames.fetch_add(1, std::memory_order_relaxed);
     const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    const uint64_t prevNs = g_lastPresentNs.exchange(nowNs, std::memory_order_relaxed);
+    const uint64_t prevNs = g_lastDrawableNs.exchange(nowNs, std::memory_order_relaxed);
     if (prevNs != 0 && nowNs > prevNs) {
         const uint64_t deltaUs = (nowNs - prevNs) / 1000ULL;
         if (deltaUs < 500000ULL) {
-            uint32_t cur = g_maxFrameUs.load(std::memory_order_relaxed);
+            uint32_t cur = g_maxDrawableUs.load(std::memory_order_relaxed);
             const uint32_t d = static_cast<uint32_t>(deltaUs);
-            while (d > cur && !g_maxFrameUs.compare_exchange_weak(cur, d, std::memory_order_relaxed)) {
+            while (d > cur && !g_maxDrawableUs.compare_exchange_weak(cur, d, std::memory_order_relaxed)) {
             }
         }
     }
 }
+
+static id narutoSwizzledNextDrawable(id self, SEL _cmd) {
+    using NextDrawableFn = id (*)(id, SEL);
+    id drawable = g_origNextDrawableImp ? reinterpret_cast<NextDrawableFn>(g_origNextDrawableImp)(self, _cmd) : nil;
+    if (drawable != nil) {
+        narutoNoteDrawablePresented();
+    }
+    return drawable;
+}
+
+static void narutoInstallDrawableFpsHook(void) {
+    bool expected = false;
+    if (!g_swizzleInstalled.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+    Method m = class_getInstanceMethod([CAMetalLayer class], @selector(nextDrawable));
+    if (m) {
+        g_origNextDrawableImp = method_setImplementation(m, reinterpret_cast<IMP>(&narutoSwizzledNextDrawable));
+    }
+}
+
+static CGFloat narutoTargetMetalScale(void) {
+    CGFloat native = [[UIScreen mainScreen] nativeScale];
+    if (native <= 0.0) native = 1.0;
+    const char* envScale = getenv("NARUTO_IOS_METAL_SCALE");
+    if (envScale && envScale[0]) {
+        double v = strtod(envScale, nullptr);
+        if (v >= 1.0 && v <= 4.0) return static_cast<CGFloat>(v);
+    }
+    return (native > 2.0) ? 2.0 : native;
+}
+}  // namespace
 
 static NSString* narutoTogglesFilePath(void) {
     const char* home = getenv("HOME");
@@ -129,6 +165,7 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
 @property (nonatomic, assign) BOOL mtlHudEnabled;
 @property (nonatomic, assign) BOOL mtlHudArmedAtBoot;
 @property (nonatomic, assign) BOOL panelExpanded;
+@property (nonatomic, assign) BOOL metalViewsSynced;
 @property (nonatomic, assign) CFTimeInterval lastTickTime;
 @property (nonatomic, assign) CGFloat pillCenterXRatio;
 @property (nonatomic, assign) CGFloat pillCenterYRatio;
@@ -154,6 +191,7 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
         _fpsEnabled = YES;    // Компактная FPS-метрика включена по умолчанию (выкл в 1 тап)
         _mtlHudEnabled = _mtlHudArmedAtBoot;
         _panelExpanded = NO;
+        _metalViewsSynced = NO;
         _pillCenterXRatio = 0.50;
         _pillCenterYRatio = 0.93;
         [self loadState];
@@ -204,11 +242,17 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
 - (void)start {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.tickTimer) return;
+        narutoInstallDrawableFpsHook();
         self.lastTickTime = CACurrentMediaTime();
-        [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(onOrientationChanged:)
-                                                     name:UIDeviceOrientationDidChangeNotification
-                                                   object:nil];
+        NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:self
+               selector:@selector(onOrientationChanged:)
+                   name:UIDeviceOrientationDidChangeNotification
+                 object:nil];
+        [nc addObserver:self
+               selector:@selector(onDidBecomeActive:)
+                   name:UIApplicationDidBecomeActiveNotification
+                 object:nil];
         self.tickTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
                                                           target:self
                                                         selector:@selector(onTick:)
@@ -219,11 +263,24 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
     });
 }
 
+- (void)onDidBecomeActive:(NSNotification*)note {
+    (void)note;
+    uint32_t dummyF = 0, dummyM = 0;
+    naruto_ios_consume_vk_frame_stats(&dummyF, &dummyM);
+    g_drawableFrames.exchange(0, std::memory_order_relaxed);
+    g_maxDrawableUs.exchange(0, std::memory_order_relaxed);
+    g_lastDrawableNs.store(0, std::memory_order_relaxed);
+    self.lastTickTime = CACurrentMediaTime();
+    self.metalViewsSynced = NO;
+    [self syncMetalViewsIfNeeded:NO];
+}
+
 - (void)onOrientationChanged:(NSNotification*)note {
     (void)note;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self layoutOverlay];
-        [self applyWideTransformResettingFirst:YES];
+        self.metalViewsSynced = NO;
+        [self syncMetalViewsIfNeeded:YES];
     });
 }
 
@@ -318,7 +375,7 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
         [panel addSubview:self.fpsButton];
         [panel addSubview:self.mtlButton];
 
-        // Short non-blocking toast for Metal HUD relaunch notice
+        // Short non-blocking toast for notices
         UILabel* toast = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 270, 24)];
         toast.backgroundColor = [UIColor colorWithRed:0.10 green:0.10 blue:0.14 alpha:0.92];
         toast.textColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.42 alpha:1.0];
@@ -340,6 +397,7 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
         self.pillLabel = lbl;
         self.panelView = panel;
         self.toastLabel = toast;
+        self.metalViewsSynced = NO;
 
         [self refreshButtons];
         [self layoutOverlay];
@@ -347,8 +405,42 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
         [win bringSubviewToFront:self.overlayView];
     }
 
-    [self applyWideTransformResettingFirst:NO];
-    [self applyLiveMetalHudProperty];
+    if (!self.metalViewsSynced) {
+        [self syncMetalViewsIfNeeded:NO];
+    }
+}
+
+- (void)syncMetalViewsIfNeeded:(BOOL)resetFirst {
+    UIWindow* win = self.attachedWindow;
+    if (!win) return;
+    NSMutableArray<UIView*>* metalViews = [NSMutableArray array];
+    narutoCollectMetalViews(win, metalViews);
+    if (metalViews.count == 0) {
+        self.metalViewsSynced = NO;
+        return;
+    }
+
+    const CGFloat targetScale = narutoTargetMetalScale();
+    for (UIView* mv in metalViews) {
+        CAMetalLayer* layer = (CAMetalLayer*)mv.layer;
+        mv.opaque = YES;
+        layer.opaque = YES;
+        if (std::fabs(mv.contentScaleFactor - targetScale) > 0.01) {
+            mv.contentScaleFactor = targetScale;
+        }
+        if (std::fabs(layer.contentsScale - targetScale) > 0.01) {
+            layer.contentsScale = targetScale;
+            CGSize px = CGSizeMake(std::lround(mv.bounds.size.width * targetScale),
+                                   std::lround(mv.bounds.size.height * targetScale));
+            if (px.width > 0 && px.height > 0) {
+                layer.drawableSize = px;
+            }
+        }
+    }
+
+    [self applyWideTransformToViews:metalViews resettingFirst:resetFirst];
+    [self applyLiveMetalHudPropertyToViews:metalViews];
+    self.metalViewsSynced = YES;
 }
 
 - (void)layoutOverlay {
@@ -360,13 +452,12 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
     if (@available(iOS 11.0, *)) {
         safe = self.overlayView.safeAreaInsets;
     }
-    // Keep pill & panel cleanly inside iPhone 17 rounded corners, Dynamic Island, and Home bar
-    CGFloat leftPad   = fmax(safe.left, 22.0) + 6.0;
-    CGFloat rightPad  = fmax(safe.right, 22.0) + 6.0;
-    CGFloat topPad    = fmax(safe.top, 8.0) + 4.0;
-    CGFloat bottomPad = fmax(safe.bottom, 10.0) + 4.0;
+    CGFloat leftPad   = fmax(safe.left, 26.0) + 8.0;
+    CGFloat rightPad  = fmax(safe.right, 26.0) + 8.0;
+    CGFloat topPad    = fmax(safe.top, 10.0) + 6.0;
+    CGFloat bottomPad = fmax(safe.bottom, 12.0) + 6.0;
 
-    CGFloat pillW = self.fpsEnabled ? 198.0 : 64.0;
+    CGFloat pillW = self.fpsEnabled ? 214.0 : 66.0;
     CGFloat pillH = 24.0;
     CGFloat minCx = leftPad + pillW * 0.5;
     CGFloat maxCx = b.size.width - rightPad - pillW * 0.5;
@@ -410,7 +501,7 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
     }];
 }
 
-- (void)applyWideTransformResettingFirst:(BOOL)resetFirst {
+- (void)applyWideTransformToViews:(NSArray<UIView*>*)metalViews resettingFirst:(BOOL)resetFirst {
     UIWindow* win = self.attachedWindow;
     if (!win) return;
     CGSize sz = win.bounds.size;
@@ -425,8 +516,6 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
         scaleX = fmin(screenAspect / kBaseAspect, 1.45);
     }
 
-    NSMutableArray<UIView*>* metalViews = [NSMutableArray array];
-    narutoCollectMetalViews(win, metalViews);
     for (UIView* mv in metalViews) {
         if (resetFirst) {
             mv.transform = CGAffineTransformIdentity;
@@ -444,13 +533,9 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
     }
 }
 
-- (void)applyLiveMetalHudProperty {
-    UIWindow* win = self.attachedWindow;
-    if (!win) return;
+- (void)applyLiveMetalHudPropertyToViews:(NSArray<UIView*>*)metalViews {
     SEL setHudSel = NSSelectorFromString(@"setDeveloperHUDProperties:");
     NSDictionary* props = @{@"mode": self.mtlHudEnabled ? @"default" : @"disabled"};
-    NSMutableArray<UIView*>* metalViews = [NSMutableArray array];
-    narutoCollectMetalViews(win, metalViews);
     for (UIView* mv in metalViews) {
         CAMetalLayer* layer = (CAMetalLayer*)mv.layer;
         if (layer && [layer respondsToSelector:setHudSel]) {
@@ -490,7 +575,8 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
     self.wideEnabled = !self.wideEnabled;
     [self saveState];
     [self refreshButtons];
-    [self applyWideTransformResettingFirst:YES];
+    self.metalViewsSynced = NO;
+    [self syncMetalViewsIfNeeded:YES];
     [self showToast:self.wideEnabled ? @"Полосы убраны (Full Screen)" : @"Полосы возвращены (16:9)"];
 }
 
@@ -516,7 +602,8 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
     }
     [self saveState];
     [self refreshButtons];
-    [self applyLiveMetalHudProperty];
+    self.metalViewsSynced = NO;
+    [self syncMetalViewsIfNeeded:NO];
     if (self.mtlHudEnabled && !self.mtlHudArmedAtBoot) {
         [self showToast:@"Metal HUD: ON (перезапусти игру)"];
     } else {
@@ -532,19 +619,26 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
     const CFTimeInterval dt = now - self.lastTickTime;
     self.lastTickTime = now;
 
-    const uint32_t frames = g_presentFrames.exchange(0, std::memory_order_relaxed);
-    const uint32_t maxUs = g_maxFrameUs.exchange(0, std::memory_order_relaxed);
+    uint32_t vkFrames = 0;
+    uint32_t vkMaxUs = 0;
+    naruto_ios_consume_vk_frame_stats(&vkFrames, &vkMaxUs);
+
+    const uint32_t drawFrames = g_drawableFrames.exchange(0, std::memory_order_relaxed);
+    const uint32_t drawMaxUs = g_maxDrawableUs.exchange(0, std::memory_order_relaxed);
 
     if (!self.fpsEnabled || !self.pillLabel) return;
+
+    const uint32_t frames = (vkFrames > 0) ? vkFrames : drawFrames;
+    const uint32_t maxUs = (vkFrames > 0) ? vkMaxUs : drawMaxUs;
 
     if (dt > 0.05 && frames > 0) {
         const double fps = static_cast<double>(frames) / dt;
         const double avgMs = (dt * 1000.0) / static_cast<double>(frames);
         const uint32_t ramMB = narutoCurrentMemoryMB();
         NSString* therm = narutoThermalShort();
-        (void)maxUs;
-        self.pillLabel.text = [NSString stringWithFormat:@"%2.0f FPS | %.1fms | %uM %@",
-                               fps, avgMs, ramMB, therm];
+        const double worstMs = (maxUs > 0) ? (static_cast<double>(maxUs) / 1000.0) : avgMs;
+        self.pillLabel.text = [NSString stringWithFormat:@"%2.0f FPS %.1f(%.0f)ms %uM %@",
+                               fps, avgMs, worstMs, ramMB, therm];
         if (fps >= 55.0) {
             self.pillLabel.textColor = [UIColor colorWithRed:0.42 green:0.96 blue:0.55 alpha:1.0];
         } else if (fps >= 35.0) {

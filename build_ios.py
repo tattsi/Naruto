@@ -221,6 +221,9 @@ def run_audit():
     dump_matches('SETUP_PRESENT', PC / 'app/src', 'Setup presentation ready', before=40, after=40)
     dump_matches('DYNLIB_CALLERS_SDK', SDK / 'src', 'DynamicLibrary', before=20, after=30)
     dump_matches('MODULE_PREFIX_APP', PC / 'app/src', 'narutorise_', before=20, after=30)
+    dump_matches('FENCE_UNPROVED', PC / 'app/src', 'unproved', before=35, after=45)
+    dump_file('App vulkan completion.cpp', PC / 'app/src/gpu/backend/vulkan/completion.cpp', max_lines=350)
+    dump_file('App host frame_completion.cpp', PC / 'app/src/gpu/host/frame_completion.cpp', max_lines=350)
     dump_file('Plume plume_apple.mm', PLUME / 'plume_apple.mm', max_lines=250)
 
     AUDIT_OUT.write_text('\n'.join(out) + '\n')
@@ -669,7 +672,7 @@ def main():
     h_sdk = hashlib.sha256()
     h_sdk.update((ROOT / 'ios_patcher.py').read_bytes())
     h_sdk.update(best_cpu.encode())
-    h_sdk.update(b'perf_v7_counters_on')
+    h_sdk.update(b'perf_v8_a19_final')
     h_sdk.update(b'fast_dev' if args.fast_dev else (b'full_lto' if use_full_lto else b'thin_lto'))
     h_sdk.update(ENV.get('DEVELOPER_DIR', '').encode())
     h_sdk.update(sources['sdk']['commit'].encode())
@@ -681,6 +684,8 @@ def main():
     ):
         print(f'[CACHE] Reusing prebuilt sdk-ios-install (stamp {sdk_sig[:12]})', flush=True)
     else:
+        shutil.rmtree(BUILD / 'sdk-ios', ignore_errors=True)
+        shutil.rmtree(sdk_ios_install, ignore_errors=True)
         run('cmake', *gen, '-S', SDK, '-B', BUILD / 'sdk-ios', '-DCMAKE_BUILD_TYPE=Release',
             *ios_flags, f'-DCMAKE_INSTALL_PREFIX={sdk_ios_install}',
             f'-DCPM_SOURCE_CACHE={BUILD / "dependencies"}', '-DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON',

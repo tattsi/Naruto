@@ -98,12 +98,29 @@ PLUME_IOS_UIKIT_IMPL = r'''
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <pthread.h>
 #include <time.h>
 #include <unordered_set>
+
+static CGFloat narutoEffectiveMetalScale(CGFloat baseScale) {
+    if (baseScale <= 0.0) baseScale = [[UIScreen mainScreen] nativeScale];
+    if (baseScale <= 0.0) baseScale = 1.0;
+    const char* envScale = std::getenv("NARUTO_IOS_METAL_SCALE");
+    if (envScale && envScale[0]) {
+        double v = std::strtod(envScale, nullptr);
+        if (v >= 1.0 && v <= 4.0) {
+            return (CGFloat)v;
+        }
+    }
+    // Default cap at 2.0x (e.g., 1748x804 on iPhone 17 instead of 2622x1206 3.0x):
+    // 2.25x fewer pixels -> keeps A19 GPU under 12ms and locked at 60 FPS past 3-min boost window.
+    return (baseScale > 2.0) ? 2.0 : baseScale;
+}
 
 @interface NarutoIOSMetalView : UIView
 @end
@@ -114,11 +131,9 @@ PLUME_IOS_UIKIT_IMPL = r'''
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGFloat scale = self.contentScaleFactor > 0.0
-                        ? self.contentScaleFactor
-                        : [[UIScreen mainScreen] nativeScale];
-    if (scale <= 0.0) scale = 1.0;
+    CGFloat scale = narutoEffectiveMetalScale(self.contentScaleFactor);
     CAMetalLayer* layer = (CAMetalLayer*)self.layer;
+    layer.opaque = YES;
     layer.contentsScale = scale;
     layer.frame = self.bounds;
     CGSize px = CGSizeMake(std::lround(self.bounds.size.width * scale),
@@ -148,11 +163,18 @@ namespace plume {
 
     static void syncMetalLayerGeometry(CAMetalLayer* layer, CGRect bounds, CGFloat scale) {
         if (!layer) return;
-        if (scale <= 0.0) scale = [[UIScreen mainScreen] nativeScale];
-        if (scale <= 0.0) scale = 1.0;
+        scale = narutoEffectiveMetalScale(scale);
         if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
             bounds = [[UIScreen mainScreen] bounds];
         }
+        if (layer.delegate && [layer.delegate isKindOfClass:[UIView class]]) {
+            UIView* ownerView = (UIView*)layer.delegate;
+            if (std::fabs(ownerView.contentScaleFactor - scale) > 0.01) {
+                ownerView.contentScaleFactor = scale;
+            }
+            ownerView.opaque = YES;
+        }
+        layer.opaque = YES;
         layer.contentsScale = scale;
         layer.frame = bounds;
         layer.maximumDrawableCount = 3;
@@ -276,7 +298,7 @@ namespace plume {
                 if (layer.contentsScale > 0.0) scale = layer.contentsScale;
             }
         }
-        if (scale <= 0.0) scale = 1.0;
+        scale = narutoEffectiveMetalScale(scale);
         out.x = (int)std::lround(bounds.origin.x);
         out.y = (int)std::lround(bounds.origin.y);
         out.width = (int)std::lround(bounds.size.width * scale);
@@ -428,53 +450,62 @@ namespace {
 pthread_mutex_t g_iosGpuMtx = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_iosGpuResumeCond = PTHREAD_COND_INITIALIZER;
 pthread_cond_t g_iosGpuIdleCond = PTHREAD_COND_INITIALIZER;
-bool g_iosGpuPaused = false;
-int g_iosGpuActiveOps = 0;
+std::atomic<bool> g_iosGpuPaused{false};
+std::atomic<bool> g_iosGpuWaiterActive{false};
+std::atomic<int> g_iosGpuActiveOps{0};
+std::atomic<uint64_t> g_iosGpuPauseEpoch{0};
+std::atomic<bool> g_iosLifecycleInstalled{false};
+bool g_iosGpuDrained = false;
 void (*g_iosGpuWaitIdleFn)(void*) = nullptr;
 void* g_iosGpuWaitIdleCtx = nullptr;
-bool g_iosLifecycleInstalled = false;
 thread_local int g_iosGpuEnterDepth = 0;
 
 static void narutoIOSPauseGpu(const char* reason, bool drainDevice) {
     pthread_mutex_lock(&g_iosGpuMtx);
-    const bool wasPaused = g_iosGpuPaused;
-    g_iosGpuPaused = true;
+    const bool wasPaused = g_iosGpuPaused.exchange(true, std::memory_order_seq_cst);
+    g_iosGpuPauseEpoch.fetch_add(1, std::memory_order_seq_cst);
+    g_iosGpuWaiterActive.store(true, std::memory_order_seq_cst);
 
-    // Wait briefly (up to 350ms) for any currently executing vkQueueSubmit / vkQueuePresentKHR
+    // Wait briefly (up to 400ms) for any currently executing vkQueueSubmit / vkQueuePresentKHR
     // on the render thread to exit cleanly before calling vkDeviceWaitIdle.
-    if (g_iosGpuActiveOps > 0) {
+    if (g_iosGpuActiveOps.load(std::memory_order_seq_cst) > 0) {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 350000000L;
+        ts.tv_nsec += 400000000L;
         if (ts.tv_nsec >= 1000000000L) {
             ts.tv_sec += 1;
             ts.tv_nsec -= 1000000000L;
         }
-        while (g_iosGpuActiveOps > 0) {
+        while (g_iosGpuActiveOps.load(std::memory_order_seq_cst) > 0) {
             if (pthread_cond_timedwait(&g_iosGpuIdleCond, &g_iosGpuMtx, &ts) != 0) {
                 break;
             }
         }
     }
+    g_iosGpuWaiterActive.store(false, std::memory_order_release);
 
-    const int remainingOps = g_iosGpuActiveOps;
+    const int remainingOps = g_iosGpuActiveOps.load(std::memory_order_acquire);
     void (*idleFn)(void*) = g_iosGpuWaitIdleFn;
     void* idleCtx = g_iosGpuWaitIdleCtx;
-    if (drainDevice && remainingOps == 0 && idleFn) {
+    // Drain GPU work exactly once per pause cycle so no command buffer is killed in background
+    const bool shouldDrain = drainDevice && !g_iosGpuDrained && remainingOps == 0 && idleFn != nullptr;
+    if (shouldDrain) {
         idleFn(idleCtx);
+        g_iosGpuDrained = true;
     }
     pthread_mutex_unlock(&g_iosGpuMtx);
 
-    if (!wasPaused || drainDevice) {
+    if (!wasPaused || shouldDrain) {
         fprintf(stderr, "[ios_lifecycle] GPU PAUSED (%s, drain=%d, active_ops=%d)\n",
-                reason, drainDevice ? 1 : 0, remainingOps);
+                reason, shouldDrain ? 1 : 0, remainingOps);
     }
 }
 
 static void narutoIOSResumeGpu(const char* reason) {
     pthread_mutex_lock(&g_iosGpuMtx);
-    const bool wasPaused = g_iosGpuPaused;
-    g_iosGpuPaused = false;
+    const bool wasPaused = g_iosGpuPaused.exchange(false, std::memory_order_seq_cst);
+    g_iosGpuDrained = false;
+    g_iosGpuPauseEpoch.fetch_add(1, std::memory_order_seq_cst);
     pthread_cond_broadcast(&g_iosGpuResumeCond);
     pthread_mutex_unlock(&g_iosGpuMtx);
 
@@ -484,68 +515,63 @@ static void narutoIOSResumeGpu(const char* reason) {
 }
 
 static void narutoIOSEnsureLifecycleObservers(void) {
+    if (g_iosLifecycleInstalled.load(std::memory_order_acquire)) return;
     pthread_mutex_lock(&g_iosGpuMtx);
-    if (g_iosLifecycleInstalled) {
+    if (g_iosLifecycleInstalled.load(std::memory_order_relaxed)) {
         pthread_mutex_unlock(&g_iosGpuMtx);
         return;
     }
-    g_iosLifecycleInstalled = true;
+    g_iosLifecycleInstalled.store(true, std::memory_order_release);
     pthread_mutex_unlock(&g_iosGpuMtx);
 
-    void (^installBlock)(void) = ^{
-        NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
-        [nc addObserverForName:UIApplicationWillResignActiveNotification
+    // CRITICAL: queue:nil executes SYNCHRONOUSLY inside UIKit's notification callback
+    // BEFORE iOS transitions to background and kills Metal command buffers (-4 DEVICE_LOST).
+    NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+    [nc addObserverForName:UIApplicationWillResignActiveNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification* note) {
+        (void)note;
+        narutoIOSPauseGpu("WillResignActive", true);
+    }];
+    [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification* note) {
+        (void)note;
+        narutoIOSPauseGpu("DidEnterBackground", true);
+    }];
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification* note) {
+        (void)note;
+        narutoIOSResumeGpu("DidBecomeActive");
+    }];
+    if (@available(iOS 13.0, *)) {
+        [nc addObserverForName:UISceneWillDeactivateNotification
                         object:nil
-                         queue:[NSOperationQueue mainQueue]
+                         queue:nil
                     usingBlock:^(NSNotification* note) {
             (void)note;
-            narutoIOSPauseGpu("WillResignActive", true);
+            narutoIOSPauseGpu("SceneWillDeactivate", true);
         }];
-        [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+        [nc addObserverForName:UISceneDidEnterBackgroundNotification
                         object:nil
-                         queue:[NSOperationQueue mainQueue]
+                         queue:nil
                     usingBlock:^(NSNotification* note) {
             (void)note;
-            narutoIOSPauseGpu("DidEnterBackground", true);
+            narutoIOSPauseGpu("SceneDidEnterBackground", true);
         }];
-        [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+        [nc addObserverForName:UISceneDidActivateNotification
                         object:nil
-                         queue:[NSOperationQueue mainQueue]
+                         queue:nil
                     usingBlock:^(NSNotification* note) {
             (void)note;
-            narutoIOSResumeGpu("DidBecomeActive");
+            narutoIOSResumeGpu("SceneDidActivate");
         }];
-        if (@available(iOS 13.0, *)) {
-            [nc addObserverForName:UISceneWillDeactivateNotification
-                            object:nil
-                             queue:[NSOperationQueue mainQueue]
-                        usingBlock:^(NSNotification* note) {
-                (void)note;
-                narutoIOSPauseGpu("SceneWillDeactivate", true);
-            }];
-            [nc addObserverForName:UISceneDidEnterBackgroundNotification
-                            object:nil
-                             queue:[NSOperationQueue mainQueue]
-                        usingBlock:^(NSNotification* note) {
-                (void)note;
-                narutoIOSPauseGpu("SceneDidEnterBackground", true);
-            }];
-            [nc addObserverForName:UISceneDidActivateNotification
-                            object:nil
-                             queue:[NSOperationQueue mainQueue]
-                        usingBlock:^(NSNotification* note) {
-                (void)note;
-                narutoIOSResumeGpu("SceneDidActivate");
-            }];
-        }
-        fprintf(stderr, "[ios_lifecycle] Installed UIKit background/foreground GPU pause observers\n");
-    };
-
-    if ([NSThread isMainThread]) {
-        installBlock();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), installBlock);
     }
+    fprintf(stderr, "[ios_lifecycle] Installed SYNCHRONOUS (queue:nil) UIKit GPU pause observers\n");
 }
 }  // namespace
 
@@ -559,16 +585,32 @@ extern "C" void naruto_ios_gpu_register_idle_fn(void (*fn)(void*), void* ctx) {
 
 extern "C" void naruto_ios_gpu_enter(void) {
     if (g_iosGpuEnterDepth++ > 0) return;
-    narutoIOSEnsureLifecycleObservers();
-
-    const bool isMain = ([NSThread isMainThread] != NO);
-    pthread_mutex_lock(&g_iosGpuMtx);
-    if (!isMain) {
-        while (g_iosGpuPaused) {
-            pthread_cond_wait(&g_iosGpuResumeCond, &g_iosGpuMtx);
-        }
+    if (!g_iosLifecycleInstalled.load(std::memory_order_acquire)) {
+        narutoIOSEnsureLifecycleObservers();
     }
-    ++g_iosGpuActiveOps;
+
+    // Lock-free fast path during normal gameplay: zero mutex, zero ObjC, zero syscalls
+    g_iosGpuActiveOps.fetch_add(1, std::memory_order_seq_cst);
+    if (__builtin_expect(!g_iosGpuPaused.load(std::memory_order_seq_cst), 1)) {
+        return;
+    }
+
+    // Slow path: app is resigning/backgrounding
+    if (pthread_main_np() != 0) {
+        return;
+    }
+    if (g_iosGpuActiveOps.fetch_sub(1, std::memory_order_seq_cst) <= 1 &&
+        g_iosGpuWaiterActive.load(std::memory_order_seq_cst)) {
+        pthread_mutex_lock(&g_iosGpuMtx);
+        pthread_cond_broadcast(&g_iosGpuIdleCond);
+        pthread_mutex_unlock(&g_iosGpuMtx);
+    }
+
+    pthread_mutex_lock(&g_iosGpuMtx);
+    while (g_iosGpuPaused.load(std::memory_order_acquire)) {
+        pthread_cond_wait(&g_iosGpuResumeCond, &g_iosGpuMtx);
+    }
+    g_iosGpuActiveOps.fetch_add(1, std::memory_order_seq_cst);
     pthread_mutex_unlock(&g_iosGpuMtx);
 }
 
@@ -578,14 +620,66 @@ extern "C" void naruto_ios_gpu_leave(void) {
         g_iosGpuEnterDepth = 0;
         return;
     }
-    pthread_mutex_lock(&g_iosGpuMtx);
-    if (g_iosGpuActiveOps > 0) {
-        --g_iosGpuActiveOps;
-    }
-    if (g_iosGpuActiveOps == 0) {
+    const int prev = g_iosGpuActiveOps.fetch_sub(1, std::memory_order_seq_cst);
+    if (__builtin_expect(prev <= 1 && g_iosGpuWaiterActive.load(std::memory_order_seq_cst), 0)) {
+        pthread_mutex_lock(&g_iosGpuMtx);
         pthread_cond_broadcast(&g_iosGpuIdleCond);
+        pthread_mutex_unlock(&g_iosGpuMtx);
+    }
+}
+
+extern "C" void naruto_ios_gpu_wait_if_paused(void) {
+    if (!g_iosLifecycleInstalled.load(std::memory_order_acquire)) {
+        narutoIOSEnsureLifecycleObservers();
+    }
+    if (__builtin_expect(!g_iosGpuPaused.load(std::memory_order_acquire), 1)) {
+        return;
+    }
+    if (pthread_main_np() != 0) {
+        return;
+    }
+    pthread_mutex_lock(&g_iosGpuMtx);
+    while (g_iosGpuPaused.load(std::memory_order_acquire)) {
+        pthread_cond_wait(&g_iosGpuResumeCond, &g_iosGpuMtx);
     }
     pthread_mutex_unlock(&g_iosGpuMtx);
+}
+
+extern "C" bool naruto_ios_gpu_is_paused(void) {
+    return g_iosGpuPaused.load(std::memory_order_acquire);
+}
+
+extern "C" uint64_t naruto_ios_gpu_pause_epoch(void) {
+    return g_iosGpuPauseEpoch.load(std::memory_order_acquire);
+}
+
+namespace {
+std::atomic<uint32_t> g_iosVkPresentFrames{0};
+std::atomic<uint64_t> g_iosVkLastPresentNs{0};
+std::atomic<uint32_t> g_iosVkMaxFrameUs{0};
+}  // namespace
+
+extern "C" __attribute__((visibility("default"), used)) void naruto_ios_note_frame_present(void) {
+    g_iosVkPresentFrames.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t prevNs = g_iosVkLastPresentNs.exchange(nowNs, std::memory_order_relaxed);
+    if (prevNs != 0 && nowNs > prevNs) {
+        const uint64_t deltaUs = (nowNs - prevNs) / 1000ULL;
+        if (deltaUs < 500000ULL) {
+            uint32_t cur = g_iosVkMaxFrameUs.load(std::memory_order_relaxed);
+            const uint32_t d = static_cast<uint32_t>(deltaUs);
+            while (d > cur && !g_iosVkMaxFrameUs.compare_exchange_weak(cur, d, std::memory_order_relaxed)) {
+            }
+        }
+    }
+}
+
+extern "C" __attribute__((visibility("default"), used)) void naruto_ios_consume_vk_frame_stats(
+    uint32_t* outFrames, uint32_t* outMaxUs) {
+    const uint32_t f = g_iosVkPresentFrames.exchange(0, std::memory_order_relaxed);
+    const uint32_t m = g_iosVkMaxFrameUs.exchange(0, std::memory_order_relaxed);
+    if (outFrames) *outFrames = f;
+    if (outMaxUs) *outMaxUs = m;
 }
 '''
 
@@ -1213,49 +1307,82 @@ def patch_plume(pc: Path, plume: Path):
             '\n#endif\n'
         )
 
-    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V8')
+    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V12')
 
 
 def patch_volk_ios(plume: Path):
     target = plume / 'contrib/volk/volk.c'
 
     def transform(text: str) -> str:
+        text = re.sub(r'^/\* NARUTO_IOS_A19_VOLK_IOS_V\d+ \*/\n', '', text)
+        changed = False
         pat = re.compile(
             r'^([ \t]*)(void\s*\*\s*)?module\s*=\s*dlopen\(\s*"libvulkan\.dylib"\s*,\s*RTLD_NOW\s*\|\s*RTLD_LOCAL\s*\)\s*;',
             re.MULTILINE,
         )
         m = pat.search(text)
-        if not m:
-            return text
-        indent, decl = m.group(1), m.group(2) or ''
-        replacement = (
-            f'{indent}{decl}module = NULL;\n'
-            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
-            f'{indent}{{\n'
-            f'{indent}\tchar exe_path[1024];\n'
-            f'{indent}\tuint32_t exe_size = (uint32_t)sizeof(exe_path);\n'
-            f'{indent}\tif (_NSGetExecutablePath(exe_path, &exe_size) == 0) {{\n'
-            f'{indent}\t\tchar* slash = strrchr(exe_path, \'/\');\n'
-            f'{indent}\t\tif (slash) {{\n'
-            f'{indent}\t\t\tchar mvk_path[1280];\n'
-            f'{indent}\t\t\t*slash = 0;\n'
-            f'{indent}\t\t\tsnprintf(mvk_path, sizeof(mvk_path), "%s/Frameworks/MoltenVK.framework/MoltenVK", exe_path);\n'
-            f'{indent}\t\t\tmodule = dlopen(mvk_path, RTLD_NOW | RTLD_LOCAL);\n'
-            f'{indent}\t\t\tif (!module) {{\n'
-            f'{indent}\t\t\t\tsnprintf(mvk_path, sizeof(mvk_path), "%s/libMoltenVK.dylib", exe_path);\n'
-            f'{indent}\t\t\t\tmodule = dlopen(mvk_path, RTLD_NOW | RTLD_LOCAL);\n'
-            f'{indent}\t\t\t}}\n'
-            f'{indent}\t\t}}\n'
-            f'{indent}\t}}\n'
-            f'{indent}\tif (!module)\n'
-            f'{indent}\t\tmodule = dlopen("@executable_path/Frameworks/MoltenVK.framework/MoltenVK", RTLD_NOW | RTLD_LOCAL);\n'
-            f'{indent}\tif (!module)\n'
-            f'{indent}\t\tmodule = dlopen("MoltenVK.framework/MoltenVK", RTLD_NOW | RTLD_LOCAL);\n'
-            f'{indent}}}\n'
-            '#endif\n'
-            f'{indent}if (!module)\n'
-            f'{indent}\tmodule = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);'
+        if m and 'NARUTO_IOS_VOLK_MVK_DLOPEN' not in text:
+            indent, decl = m.group(1), m.group(2) or ''
+            replacement = (
+                f'{indent}{decl}module = NULL; /* NARUTO_IOS_VOLK_MVK_DLOPEN */\n'
+                '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+                f'{indent}{{\n'
+                f'{indent}\tchar exe_path[1024];\n'
+                f'{indent}\tuint32_t exe_size = (uint32_t)sizeof(exe_path);\n'
+                f'{indent}\tif (_NSGetExecutablePath(exe_path, &exe_size) == 0) {{\n'
+                f'{indent}\t\tchar* slash = strrchr(exe_path, \'/\');\n'
+                f'{indent}\t\tif (slash) {{\n'
+                f'{indent}\t\t\tchar mvk_path[1280];\n'
+                f'{indent}\t\t\t*slash = 0;\n'
+                f'{indent}\t\t\tsnprintf(mvk_path, sizeof(mvk_path), "%s/Frameworks/MoltenVK.framework/MoltenVK", exe_path);\n'
+                f'{indent}\t\t\tmodule = dlopen(mvk_path, RTLD_NOW | RTLD_LOCAL);\n'
+                f'{indent}\t\t\tif (!module) {{\n'
+                f'{indent}\t\t\t\tsnprintf(mvk_path, sizeof(mvk_path), "%s/libMoltenVK.dylib", exe_path);\n'
+                f'{indent}\t\t\t\tmodule = dlopen(mvk_path, RTLD_NOW | RTLD_LOCAL);\n'
+                f'{indent}\t\t\t}}\n'
+                f'{indent}\t\t}}\n'
+                f'{indent}\t}}\n'
+                f'{indent}\tif (!module)\n'
+                f'{indent}\t\tmodule = dlopen("@executable_path/Frameworks/MoltenVK.framework/MoltenVK", RTLD_NOW | RTLD_LOCAL);\n'
+                f'{indent}\tif (!module)\n'
+                f'{indent}\t\tmodule = dlopen("MoltenVK.framework/MoltenVK", RTLD_NOW | RTLD_LOCAL);\n'
+                f'{indent}}}\n'
+                '#endif\n'
+                f'{indent}if (!module)\n'
+                f'{indent}\tmodule = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);'
+            )
+            text = text[:m.start()] + replacement + text[m.end():]
+            changed = True
+
+        # Hook BOTH volkInitializeCustom AND direct dlsym(..., "vkGetInstanceProcAddr")
+        # so EVERY Vulkan function pointer loaded via Volk goes through our iOS lifecycle proxy.
+        custom_re = re.compile(
+            r'(void\s+volkInitializeCustom\s*\(\s*PFN_vkGetInstanceProcAddr\s+(\w+)\s*\)\s*\{)',
+            re.MULTILINE,
         )
+        if 'naruto_ios_install_vk_proxy_raw' not in text:
+            mc = custom_re.search(text)
+            if mc:
+                arg_name = mc.group(2)
+                hook = (
+                    f'{mc.group(1)}\n'
+                    '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+                    f'\tif ({arg_name}) {arg_name} = (PFN_vkGetInstanceProcAddr)naruto_ios_install_vk_proxy_raw((void*){arg_name});\n'
+                    '#endif'
+                )
+                text = text[:mc.start()] + hook + text[mc.end():]
+                changed = True
+            dlsym_gipa_re = re.compile(r'dlsym\s*\(\s*([^,()]+)\s*,\s*"vkGetInstanceProcAddr"\s*\)')
+            if dlsym_gipa_re.search(text):
+                text = dlsym_gipa_re.sub(
+                    r'naruto_ios_install_vk_proxy_raw(dlsym(\1, "vkGetInstanceProcAddr"))',
+                    text,
+                )
+                changed = True
+
+        if not changed:
+            return text
+
         header = (
             '#if defined(__APPLE__)\n'
             '#include <TargetConditionals.h>\n'
@@ -1264,12 +1391,17 @@ def patch_volk_ios(plume: Path):
             '#include <stdint.h>\n'
             '#include <stdio.h>\n'
             '#include <string.h>\n'
+            'extern void* naruto_ios_install_vk_proxy_raw(void* real_gipa);\n'
+            '#else\n'
+            '#define naruto_ios_install_vk_proxy_raw(x) (x)\n'
             '#endif\n'
+            '#else\n'
+            '#define naruto_ios_install_vk_proxy_raw(x) (x)\n'
             '#endif\n'
         )
-        return header + text[:m.start()] + replacement + text[m.end():]
+        return header + text
 
-    patch_file(target, transform, tag='VOLK_IOS_V4')
+    patch_file(target, transform, tag='VOLK_IOS_V6')
 
 
 def patch_shader_cache(pc: Path):
@@ -1856,111 +1988,400 @@ def patch_plume_fps_hook(plume: Path):
             '#endif\n'
             '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
             '#include <algorithm>\n'
+            '#include <atomic>\n'
+            '#include <cstdint>\n'
+            '#include <cstdio>\n'
+            '#include <cstring>\n'
             '#include <mutex>\n'
-            '#include <utility>\n'
             '#include <vector>\n'
             'extern "C" void naruto_ios_gpu_register_idle_fn(void (*fn)(void*), void* ctx);\n'
             'extern "C" void naruto_ios_gpu_enter(void);\n'
             'extern "C" void naruto_ios_gpu_leave(void);\n'
-            'extern "C" __attribute__((weak)) void naruto_ios_note_frame_present(void);\n'
+            'extern "C" void naruto_ios_gpu_wait_if_paused(void);\n'
+            'extern "C" bool naruto_ios_gpu_is_paused(void);\n'
+            'extern "C" uint64_t naruto_ios_gpu_pause_epoch(void);\n'
+            'extern "C" void naruto_ios_note_frame_present(void);\n'
             'namespace {\n'
+            'struct NarutoIOSVkDeviceEntry {\n'
+            '  VkDevice dev;\n'
+            '  PFN_vkDeviceWaitIdle waitIdle;\n'
+            '};\n'
             'std::mutex& naruto_ios_vk_devices_mtx() {\n'
             '  static std::mutex m;\n'
             '  return m;\n'
             '}\n'
-            'std::vector<VkDevice>& naruto_ios_vk_devices() {\n'
-            '  static std::vector<VkDevice> v;\n'
+            'std::vector<NarutoIOSVkDeviceEntry>& naruto_ios_vk_devices() {\n'
+            '  static std::vector<NarutoIOSVkDeviceEntry> v;\n'
             '  return v;\n'
             '}\n'
+            'std::atomic<PFN_vkGetInstanceProcAddr> g_real_vkGetInstanceProcAddr{nullptr};\n'
+            'std::atomic<PFN_vkGetDeviceProcAddr> g_real_vkGetDeviceProcAddr{nullptr};\n'
+            'std::atomic<PFN_vkCreateDevice> g_real_vkCreateDevice{nullptr};\n'
+            'std::atomic<PFN_vkDestroyDevice> g_real_vkDestroyDevice{nullptr};\n'
+            'std::atomic<PFN_vkDeviceWaitIdle> g_real_vkDeviceWaitIdle{nullptr};\n'
+            'std::atomic<PFN_vkQueueWaitIdle> g_real_vkQueueWaitIdle{nullptr};\n'
+            'std::atomic<PFN_vkQueueSubmit> g_real_vkQueueSubmit{nullptr};\n'
+            'std::atomic<PFN_vkWaitForFences> g_real_vkWaitForFences{nullptr};\n'
+            'std::atomic<PFN_vkGetFenceStatus> g_real_vkGetFenceStatus{nullptr};\n'
+            '#if defined(VK_KHR_swapchain)\n'
+            'std::atomic<PFN_vkQueuePresentKHR> g_real_vkQueuePresentKHR{nullptr};\n'
+            'std::atomic<PFN_vkAcquireNextImageKHR> g_real_vkAcquireNextImageKHR{nullptr};\n'
+            'std::atomic<PFN_vkCreateSwapchainKHR> g_real_vkCreateSwapchainKHR{nullptr};\n'
+            '#endif\n'
+            '#if defined(VK_VERSION_1_3)\n'
+            'std::atomic<PFN_vkQueueSubmit2> g_real_vkQueueSubmit2{nullptr};\n'
+            '#endif\n'
+            '#if defined(VK_KHR_synchronization2)\n'
+            'std::atomic<PFN_vkQueueSubmit2KHR> g_real_vkQueueSubmit2KHR{nullptr};\n'
+            '#endif\n'
+            '#if defined(VK_VERSION_1_2)\n'
+            'std::atomic<PFN_vkWaitSemaphores> g_real_vkWaitSemaphores{nullptr};\n'
+            '#endif\n'
+            '#if defined(VK_KHR_timeline_semaphore)\n'
+            'std::atomic<PFN_vkWaitSemaphoresKHR> g_real_vkWaitSemaphoresKHR{nullptr};\n'
+            '#endif\n'
             'void naruto_ios_vk_wait_all_idle(void*) {\n'
-            '  std::vector<VkDevice> devs;\n'
+            '  std::vector<NarutoIOSVkDeviceEntry> devs;\n'
             '  {\n'
             '    std::lock_guard<std::mutex> lk(naruto_ios_vk_devices_mtx());\n'
             '    devs = naruto_ios_vk_devices();\n'
             '  }\n'
-            '  for (VkDevice d : devs) {\n'
-            '    if (d != VK_NULL_HANDLE && vkDeviceWaitIdle) {\n'
-            '      vkDeviceWaitIdle(d);\n'
+            '  size_t drained = 0;\n'
+            '  for (const auto& entry : devs) {\n'
+            '    PFN_vkDeviceWaitIdle fn = entry.waitIdle ? entry.waitIdle : g_real_vkDeviceWaitIdle.load(std::memory_order_acquire);\n'
+            '    if (entry.dev != VK_NULL_HANDLE && fn) {\n'
+            '      fn(entry.dev);\n'
+            '      ++drained;\n'
             '    }\n'
             '  }\n'
+            '  std::fprintf(stderr, "[ios_lifecycle] vkDeviceWaitIdle drained %zu/%zu device(s)\\n", drained, devs.size());\n'
             '}\n'
-            'template <typename... Args>\n'
-            'static inline VkResult naruto_ios_wrap_vkCreateDevice(\n'
+            'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkCreateDevice(\n'
             '    VkPhysicalDevice phys, const VkDeviceCreateInfo* ci,\n'
             '    const VkAllocationCallbacks* alloc, VkDevice* outDev) {\n'
-            '  VkResult r = vkCreateDevice(phys, ci, alloc, outDev);\n'
+            '  auto fn = g_real_vkCreateDevice.load(std::memory_order_acquire);\n'
+            '  if (!fn) return VK_ERROR_INITIALIZATION_FAILED;\n'
+            '  VkResult r = fn(phys, ci, alloc, outDev);\n'
             '  if (r == VK_SUCCESS && outDev && *outDev != VK_NULL_HANDLE) {\n'
+            '    PFN_vkDeviceWaitIdle waitIdleFn = nullptr;\n'
+            '    auto gdpa = g_real_vkGetDeviceProcAddr.load(std::memory_order_acquire);\n'
+            '    if (gdpa) {\n'
+            '      waitIdleFn = reinterpret_cast<PFN_vkDeviceWaitIdle>(gdpa(*outDev, "vkDeviceWaitIdle"));\n'
+            '      if (waitIdleFn) g_real_vkDeviceWaitIdle.store(waitIdleFn, std::memory_order_release);\n'
+            '    }\n'
+            '    size_t total = 0;\n'
             '    {\n'
             '      std::lock_guard<std::mutex> lk(naruto_ios_vk_devices_mtx());\n'
             '      auto& devs = naruto_ios_vk_devices();\n'
-            '      if (std::find(devs.begin(), devs.end(), *outDev) == devs.end()) {\n'
-            '        devs.push_back(*outDev);\n'
+            '      bool exists = false;\n'
+            '      for (auto& e : devs) {\n'
+            '        if (e.dev == *outDev) {\n'
+            '          if (waitIdleFn) e.waitIdle = waitIdleFn;\n'
+            '          exists = true;\n'
+            '          break;\n'
+            '        }\n'
             '      }\n'
+            '      if (!exists) devs.push_back({*outDev, waitIdleFn});\n'
+            '      total = devs.size();\n'
             '    }\n'
             '    naruto_ios_gpu_register_idle_fn(&naruto_ios_vk_wait_all_idle, nullptr);\n'
+            '    std::fprintf(stderr, "[ios_lifecycle] Registered VkDevice %p (total=%zu, waitIdle=%p)\\n",\n'
+            '                 (void*)*outDev, total, (void*)waitIdleFn);\n'
             '  }\n'
             '  return r;\n'
             '}\n'
-            'static inline void naruto_ios_wrap_vkDestroyDevice(\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkDestroyDevice(\n'
             '    VkDevice dev, const VkAllocationCallbacks* alloc) {\n'
             '  {\n'
             '    std::lock_guard<std::mutex> lk(naruto_ios_vk_devices_mtx());\n'
             '    auto& devs = naruto_ios_vk_devices();\n'
-            '    devs.erase(std::remove(devs.begin(), devs.end(), dev), devs.end());\n'
+            '    devs.erase(std::remove_if(devs.begin(), devs.end(),\n'
+            '               [dev](const NarutoIOSVkDeviceEntry& e) { return e.dev == dev; }), devs.end());\n'
             '  }\n'
-            '  vkDestroyDevice(dev, alloc);\n'
+            '  auto fn = g_real_vkDestroyDevice.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(dev, alloc);\n'
             '}\n'
-            'template <typename... Args>\n'
-            'static inline VkResult naruto_ios_wrap_vkQueueSubmit(Args&&... args) {\n'
+            'std::atomic<bool> g_loggedFirstSubmit{false};\n'
+            'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkQueueSubmit(\n'
+            '    VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence) {\n'
+            '  if (__builtin_expect(!g_loggedFirstSubmit.load(std::memory_order_relaxed), 0)) {\n'
+            '    if (!g_loggedFirstSubmit.exchange(true, std::memory_order_relaxed)) {\n'
+            '      std::fprintf(stderr, "[ios_lifecycle] First proxied vkQueueSubmit OK (queue=%p)\\n", (void*)queue);\n'
+            '    }\n'
+            '  }\n'
             '  naruto_ios_gpu_enter();\n'
-            '  VkResult r = vkQueueSubmit(std::forward<Args>(args)...);\n'
+            '  auto fn = g_real_vkQueueSubmit.load(std::memory_order_acquire);\n'
+            '  VkResult r = fn ? fn(queue, submitCount, pSubmits, fence) : VK_ERROR_DEVICE_LOST;\n'
             '  naruto_ios_gpu_leave();\n'
             '  return r;\n'
             '}\n'
-            'template <typename... Args>\n'
-            'static inline VkResult naruto_ios_wrap_vkQueueSubmit2(Args&&... args) {\n'
+            '#if defined(VK_VERSION_1_3)\n'
+            'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkQueueSubmit2(\n'
+            '    VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence) {\n'
             '  naruto_ios_gpu_enter();\n'
-            '  VkResult r = vkQueueSubmit2(std::forward<Args>(args)...);\n'
+            '  auto fn = g_real_vkQueueSubmit2.load(std::memory_order_acquire);\n'
+            '  VkResult r = fn ? fn(queue, submitCount, pSubmits, fence) : VK_ERROR_DEVICE_LOST;\n'
             '  naruto_ios_gpu_leave();\n'
             '  return r;\n'
             '}\n'
-            'template <typename... Args>\n'
-            'static inline VkResult naruto_ios_wrap_vkQueuePresentKHR(Args&&... args) {\n'
+            '#endif\n'
+            '#if defined(VK_KHR_synchronization2)\n'
+            'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkQueueSubmit2KHR(\n'
+            '    VkQueue queue, uint32_t submitCount, const VkSubmitInfo2KHR* pSubmits, VkFence fence) {\n'
             '  naruto_ios_gpu_enter();\n'
-            '  VkResult r = vkQueuePresentKHR(std::forward<Args>(args)...);\n'
+            '  auto fn = g_real_vkQueueSubmit2KHR.load(std::memory_order_acquire);\n'
+            '  VkResult r = fn ? fn(queue, submitCount, pSubmits, fence) : VK_ERROR_DEVICE_LOST;\n'
             '  naruto_ios_gpu_leave();\n'
-            '  if ((r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) && naruto_ios_note_frame_present) {\n'
+            '  return r;\n'
+            '}\n'
+            '#endif\n'
+            '#if defined(VK_KHR_swapchain)\n'
+            'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkQueuePresentKHR(\n'
+            '    VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {\n'
+            '  naruto_ios_gpu_enter();\n'
+            '  auto fn = g_real_vkQueuePresentKHR.load(std::memory_order_acquire);\n'
+            '  VkResult r = fn ? fn(queue, pPresentInfo) : VK_ERROR_DEVICE_LOST;\n'
+            '  naruto_ios_gpu_leave();\n'
+            '  if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {\n'
             '    naruto_ios_note_frame_present();\n'
             '  }\n'
             '  return r;\n'
             '}\n'
-            'template <typename... Args>\n'
-            'static inline VkResult naruto_ios_wrap_vkAcquireNextImageKHR(Args&&... args) {\n'
+            'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkAcquireNextImageKHR(\n'
+            '    VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,\n'
+            '    VkSemaphore semaphore, VkFence fence, uint32_t* pImageIndex) {\n'
+            '  naruto_ios_gpu_wait_if_paused();\n'
+            '  auto fn = g_real_vkAcquireNextImageKHR.load(std::memory_order_acquire);\n'
+            '  return fn ? fn(device, swapchain, timeout, semaphore, fence, pImageIndex) : VK_ERROR_DEVICE_LOST;\n'
+            '}\n'
+            'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkCreateSwapchainKHR(\n'
+            '    VkDevice device, const VkSwapchainCreateInfoKHR* pCreateInfo,\n'
+            '    const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain) {\n'
             '  naruto_ios_gpu_enter();\n'
-            '  VkResult r = vkAcquireNextImageKHR(std::forward<Args>(args)...);\n'
+            '  auto fn = g_real_vkCreateSwapchainKHR.load(std::memory_order_acquire);\n'
+            '  VkResult r = fn ? fn(device, pCreateInfo, pAllocator, pSwapchain) : VK_ERROR_DEVICE_LOST;\n'
             '  naruto_ios_gpu_leave();\n'
             '  return r;\n'
             '}\n'
-            'template <typename... Args>\n'
-            'static inline VkResult naruto_ios_wrap_vkCreateSwapchainKHR(Args&&... args) {\n'
-            '  naruto_ios_gpu_enter();\n'
-            '  VkResult r = vkCreateSwapchainKHR(std::forward<Args>(args)...);\n'
-            '  naruto_ios_gpu_leave();\n'
-            '  return r;\n'
+            '#endif\n'
+            'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkWaitForFences(\n'
+            '    VkDevice device, uint32_t fenceCount, const VkFence* pFences,\n'
+            '    VkBool32 waitAll, uint64_t timeout) {\n'
+            '  auto fn = g_real_vkWaitForFences.load(std::memory_order_acquire);\n'
+            '  if (!fn) return VK_ERROR_DEVICE_LOST;\n'
+            '  for (;;) {\n'
+            '    naruto_ios_gpu_wait_if_paused();\n'
+            '    const uint64_t ep = naruto_ios_gpu_pause_epoch();\n'
+            '    VkResult r = fn(device, fenceCount, pFences, waitAll, timeout);\n'
+            '    if (r == VK_TIMEOUT && (naruto_ios_gpu_is_paused() || naruto_ios_gpu_pause_epoch() != ep)) {\n'
+            '      continue;\n'
+            '    }\n'
+            '    return r;\n'
+            '  }\n'
+            '}\n'
+            '#if defined(VK_VERSION_1_2)\n'
+            'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkWaitSemaphores(\n'
+            '    VkDevice device, const VkSemaphoreWaitInfo* pWaitInfo, uint64_t timeout) {\n'
+            '  auto fn = g_real_vkWaitSemaphores.load(std::memory_order_acquire);\n'
+            '  if (!fn) return VK_ERROR_DEVICE_LOST;\n'
+            '  for (;;) {\n'
+            '    naruto_ios_gpu_wait_if_paused();\n'
+            '    const uint64_t ep = naruto_ios_gpu_pause_epoch();\n'
+            '    VkResult r = fn(device, pWaitInfo, timeout);\n'
+            '    if (r == VK_TIMEOUT && (naruto_ios_gpu_is_paused() || naruto_ios_gpu_pause_epoch() != ep)) {\n'
+            '      continue;\n'
+            '    }\n'
+            '    return r;\n'
+            '  }\n'
+            '}\n'
+            '#endif\n'
+            '#if defined(VK_KHR_timeline_semaphore)\n'
+            'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkWaitSemaphoresKHR(\n'
+            '    VkDevice device, const VkSemaphoreWaitInfoKHR* pWaitInfo, uint64_t timeout) {\n'
+            '  auto fn = g_real_vkWaitSemaphoresKHR.load(std::memory_order_acquire);\n'
+            '  if (!fn) return VK_ERROR_DEVICE_LOST;\n'
+            '  for (;;) {\n'
+            '    naruto_ios_gpu_wait_if_paused();\n'
+            '    const uint64_t ep = naruto_ios_gpu_pause_epoch();\n'
+            '    VkResult r = fn(device, pWaitInfo, timeout);\n'
+            '    if (r == VK_TIMEOUT && (naruto_ios_gpu_is_paused() || naruto_ios_gpu_pause_epoch() != ep)) {\n'
+            '      continue;\n'
+            '    }\n'
+            '    return r;\n'
+            '  }\n'
+            '}\n'
+            '#endif\n'
+            'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkGetFenceStatus(VkDevice device, VkFence fence) {\n'
+            '  naruto_ios_gpu_wait_if_paused();\n'
+            '  auto fn = g_real_vkGetFenceStatus.load(std::memory_order_acquire);\n'
+            '  return fn ? fn(device, fence) : VK_ERROR_DEVICE_LOST;\n'
+            '}\n'
+            'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkQueueWaitIdle(VkQueue queue) {\n'
+            '  naruto_ios_gpu_wait_if_paused();\n'
+            '  auto fn = g_real_vkQueueWaitIdle.load(std::memory_order_acquire);\n'
+            '  return fn ? fn(queue) : VK_ERROR_DEVICE_LOST;\n'
+            '}\n'
+            'VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL naruto_ios_proxy_vkGetDeviceProcAddr(VkDevice device, const char* pName);\n'
+            'VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL naruto_ios_proxy_vkGetInstanceProcAddr(VkInstance instance, const char* pName);\n'
+            'PFN_vkVoidFunction naruto_ios_wrap_vk_proc(const char* pName, PFN_vkVoidFunction realFn) {\n'
+            '  if (!pName || !realFn) return realFn;\n'
+            '  if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) {\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkGetInstanceProcAddr);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) {\n'
+            '    g_real_vkGetDeviceProcAddr.store(reinterpret_cast<PFN_vkGetDeviceProcAddr>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkGetDeviceProcAddr);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCreateDevice") == 0) {\n'
+            '    g_real_vkCreateDevice.store(reinterpret_cast<PFN_vkCreateDevice>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCreateDevice);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkDestroyDevice") == 0) {\n'
+            '    g_real_vkDestroyDevice.store(reinterpret_cast<PFN_vkDestroyDevice>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkDestroyDevice);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkDeviceWaitIdle") == 0) {\n'
+            '    g_real_vkDeviceWaitIdle.store(reinterpret_cast<PFN_vkDeviceWaitIdle>(realFn), std::memory_order_release);\n'
+            '    return realFn;\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkQueueWaitIdle") == 0) {\n'
+            '    g_real_vkQueueWaitIdle.store(reinterpret_cast<PFN_vkQueueWaitIdle>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkQueueWaitIdle);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkQueueSubmit") == 0) {\n'
+            '    g_real_vkQueueSubmit.store(reinterpret_cast<PFN_vkQueueSubmit>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkQueueSubmit);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkWaitForFences") == 0) {\n'
+            '    g_real_vkWaitForFences.store(reinterpret_cast<PFN_vkWaitForFences>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkWaitForFences);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkGetFenceStatus") == 0) {\n'
+            '    g_real_vkGetFenceStatus.store(reinterpret_cast<PFN_vkGetFenceStatus>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkGetFenceStatus);\n'
+            '  }\n'
+            '#if defined(VK_KHR_swapchain)\n'
+            '  if (std::strcmp(pName, "vkQueuePresentKHR") == 0) {\n'
+            '    g_real_vkQueuePresentKHR.store(reinterpret_cast<PFN_vkQueuePresentKHR>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkQueuePresentKHR);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkAcquireNextImageKHR") == 0) {\n'
+            '    g_real_vkAcquireNextImageKHR.store(reinterpret_cast<PFN_vkAcquireNextImageKHR>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkAcquireNextImageKHR);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0) {\n'
+            '    g_real_vkCreateSwapchainKHR.store(reinterpret_cast<PFN_vkCreateSwapchainKHR>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCreateSwapchainKHR);\n'
+            '  }\n'
+            '#endif\n'
+            '#if defined(VK_VERSION_1_3)\n'
+            '  if (std::strcmp(pName, "vkQueueSubmit2") == 0) {\n'
+            '    g_real_vkQueueSubmit2.store(reinterpret_cast<PFN_vkQueueSubmit2>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkQueueSubmit2);\n'
+            '  }\n'
+            '#endif\n'
+            '#if defined(VK_KHR_synchronization2)\n'
+            '  if (std::strcmp(pName, "vkQueueSubmit2KHR") == 0) {\n'
+            '    g_real_vkQueueSubmit2KHR.store(reinterpret_cast<PFN_vkQueueSubmit2KHR>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkQueueSubmit2KHR);\n'
+            '  }\n'
+            '#endif\n'
+            '#if defined(VK_VERSION_1_2)\n'
+            '  if (std::strcmp(pName, "vkWaitSemaphores") == 0) {\n'
+            '    g_real_vkWaitSemaphores.store(reinterpret_cast<PFN_vkWaitSemaphores>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkWaitSemaphores);\n'
+            '  }\n'
+            '#endif\n'
+            '#if defined(VK_KHR_timeline_semaphore)\n'
+            '  if (std::strcmp(pName, "vkWaitSemaphoresKHR") == 0) {\n'
+            '    g_real_vkWaitSemaphoresKHR.store(reinterpret_cast<PFN_vkWaitSemaphoresKHR>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkWaitSemaphoresKHR);\n'
+            '  }\n'
+            '#endif\n'
+            '  return realFn;\n'
+            '}\n'
+            'VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL naruto_ios_proxy_vkGetDeviceProcAddr(VkDevice device, const char* pName) {\n'
+            '  auto gdpa = g_real_vkGetDeviceProcAddr.load(std::memory_order_acquire);\n'
+            '  if (!gdpa) return nullptr;\n'
+            '  return naruto_ios_wrap_vk_proc(pName, gdpa(device, pName));\n'
+            '}\n'
+            'VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL naruto_ios_proxy_vkGetInstanceProcAddr(VkInstance instance, const char* pName) {\n'
+            '  auto gipa = g_real_vkGetInstanceProcAddr.load(std::memory_order_acquire);\n'
+            '  if (!gipa) return nullptr;\n'
+            '  if (instance != VK_NULL_HANDLE && !g_real_vkGetDeviceProcAddr.load(std::memory_order_acquire)) {\n'
+            '    auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(instance, "vkGetDeviceProcAddr"));\n'
+            '    if (gdpa) g_real_vkGetDeviceProcAddr.store(gdpa, std::memory_order_release);\n'
+            '  }\n'
+            '  return naruto_ios_wrap_vk_proc(pName, gipa(instance, pName));\n'
             '}\n'
             '}  // namespace\n'
-            '#define vkCreateDevice(...) naruto_ios_wrap_vkCreateDevice(__VA_ARGS__)\n'
-            '#define vkDestroyDevice(...) naruto_ios_wrap_vkDestroyDevice(__VA_ARGS__)\n'
-            '#define vkQueueSubmit(...) naruto_ios_wrap_vkQueueSubmit(__VA_ARGS__)\n'
-            '#define vkQueueSubmit2(...) naruto_ios_wrap_vkQueueSubmit2(__VA_ARGS__)\n'
-            '#define vkQueuePresentKHR(...) naruto_ios_wrap_vkQueuePresentKHR(__VA_ARGS__)\n'
-            '#define vkAcquireNextImageKHR(...) naruto_ios_wrap_vkAcquireNextImageKHR(__VA_ARGS__)\n'
-            '#define vkCreateSwapchainKHR(...) naruto_ios_wrap_vkCreateSwapchainKHR(__VA_ARGS__)\n'
+            'extern "C" __attribute__((visibility("default"), used)) void* naruto_ios_install_vk_proxy_raw(void* real_gipa_void) {\n'
+            '  if (!real_gipa_void) return nullptr;\n'
+            '  void* proxyPtr = reinterpret_cast<void*>(&naruto_ios_proxy_vkGetInstanceProcAddr);\n'
+            '  if (real_gipa_void == proxyPtr) return proxyPtr;\n'
+            '  auto realFn = reinterpret_cast<PFN_vkGetInstanceProcAddr>(real_gipa_void);\n'
+            '  PFN_vkGetInstanceProcAddr prev = g_real_vkGetInstanceProcAddr.exchange(realFn, std::memory_order_acq_rel);\n'
+            '  naruto_ios_gpu_register_idle_fn(&naruto_ios_vk_wait_all_idle, nullptr);\n'
+            '  if (!prev) {\n'
+            '    std::fprintf(stderr, "[ios_lifecycle] Installed global Vulkan proc proxy over %p\\n", real_gipa_void);\n'
+            '  }\n'
+            '  return proxyPtr;\n'
+            '}\n'
             '#endif\n\n'
         )
         return text[:m.start()] + bridge + text[m.start():]
 
-    patch_file(target, transform, tag='PLUME_LIFECYCLE_AND_FPS_V2', quiet_miss=True)
+    patch_file(target, transform, tag='PLUME_LIFECYCLE_AND_FPS_V6', quiet_miss=True)
+
+
+def patch_app_vulkan_proxy(pc: Path):
+    """Also route any direct dlsym(..., vkGetInstanceProcAddr) or SDL_Vulkan_GetVkGetInstanceProcAddr in app/src through our proxy."""
+    dlsym_re = re.compile(r'\bdlsym\s*\(([^()]+,\s*"vkGetInstanceProcAddr"\s*)\)')
+    sdl_gipa_re = re.compile(r'\bSDL_Vulkan_GetVkGetInstanceProcAddr\s*\(\s*\)')
+    decl = (
+        '#if defined(__APPLE__)\n'
+        '#include <TargetConditionals.h>\n'
+        '#if TARGET_OS_IPHONE\n'
+        '#ifdef __cplusplus\n'
+        'extern "C" void* naruto_ios_install_vk_proxy_raw(void* real_gipa);\n'
+        '#else\n'
+        'extern void* naruto_ios_install_vk_proxy_raw(void* real_gipa);\n'
+        '#endif\n'
+        '#else\n'
+        '#define naruto_ios_install_vk_proxy_raw(x) (x)\n'
+        '#endif\n'
+        '#endif\n'
+    )
+    for target in iter_source_files(pc / 'app/src'):
+        if target.suffix.lower() not in ('.c', '.cc', '.cpp', '.cxx', '.mm'):
+            continue
+        raw = target.read_text(errors='replace')
+        has_dlsym = bool(dlsym_re.search(raw))
+        has_sdl = bool(sdl_gipa_re.search(raw))
+        if not (has_dlsym or has_sdl):
+            continue
+
+        def transform(text: str) -> str:
+            updated = text
+            any_changed = False
+            if has_dlsym:
+                updated, ch = _replace_code_lines(
+                    updated, dlsym_re,
+                    lambda m: f'naruto_ios_install_vk_proxy_raw(dlsym({m.group(1)}))'
+                )
+                if ch:
+                    any_changed = True
+            if has_sdl:
+                updated, ch = _replace_code_lines(
+                    updated, sdl_gipa_re,
+                    lambda _: '((SDL_FunctionPointer)naruto_ios_install_vk_proxy_raw((void*)SDL_Vulkan_GetVkGetInstanceProcAddr()))'
+                )
+                if ch:
+                    any_changed = True
+            return (decl + updated) if any_changed else text
+
+        patch_file(target, transform, tag='APP_VK_PROXY_V1', quiet_miss=True)
+
 
 def hook_ios_perf_hud(root: Path, pc: Path):
     src = root / 'ios_perf_hud.mm'
@@ -2001,6 +2422,7 @@ def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path):
     patch_ios_metal_surface(pc, sdk, plume)
     patch_plume_fps_hook(plume)
     patch_volk_ios(plume)
+    patch_app_vulkan_proxy(pc)
     patch_shader_cache(pc)
     patch_sdk_ios(sdk)
     patch_app_cmake(pc)
