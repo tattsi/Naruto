@@ -640,20 +640,20 @@ def main():
         opt_c = (
             f'-O3 -flto=full -mcpu={best_cpu} -fomit-frame-pointer '
             '-fno-stack-protector -fno-semantic-interposition '
-            '-fno-math-errno -fno-trapping-math '
+            '-fno-math-errno -fno-trapping-math -ffp-contract=fast '
             '-ffunction-sections -fdata-sections -DNDEBUG'
         )
-        link_flags = f'-flto=full -O3 -mcpu={best_cpu} -Wl,-dead_strip'
+        link_flags = f'-flto=full -O3 -mcpu={best_cpu} -Wl,-dead_strip -Wl,-dead_strip_dylibs'
     else:
         opt_c = (
             f'-O3 -flto=thin -mcpu={best_cpu} -fomit-frame-pointer '
             '-fno-stack-protector -fno-semantic-interposition '
-            '-fno-math-errno -fno-trapping-math '
+            '-fno-math-errno -fno-trapping-math -ffp-contract=fast '
             '-ffunction-sections -fdata-sections -DNDEBUG'
         )
-        link_flags = f'-flto=thin -O3 -mcpu={best_cpu} -Wl,-dead_strip'
+        link_flags = f'-flto=thin -O3 -mcpu={best_cpu} -Wl,-dead_strip -Wl,-dead_strip_dylibs'
     perf_define = ' -DNARUTO_IOS_PERF_STUB=1' if perf_off else ''
-    opt_cxx = f'{opt_c} -fvisibility-inlines-hidden{perf_define}'
+    opt_cxx = f'{opt_c} -fvisibility-inlines-hidden -DSPDLOG_ACTIVE_LEVEL=4{perf_define}'
     print(f'[A19 OPT] REXGLUE_ENABLE_PERF_COUNTERS={"OFF (zero-overhead stub)" if perf_off else "ON (fallback)"}', flush=True)
     sdk_ios_install = BUILD / 'sdk-ios-install'
     ios_flags = [
@@ -679,7 +679,7 @@ def main():
     h_sdk = hashlib.sha256()
     h_sdk.update((ROOT / 'ios_patcher.py').read_bytes())
     h_sdk.update(best_cpu.encode())
-    h_sdk.update(b'perf_v12_a19_max100')
+    h_sdk.update(b'perf_v12_5_a19_maxcool')
     h_sdk.update(b'fast_dev' if args.fast_dev else (b'full_lto' if use_full_lto else b'thin_lto'))
     h_sdk.update(b'perf_off' if perf_off else b'perf_on')
     h_sdk.update(ENV.get('DEVELOPER_DIR', '').encode())

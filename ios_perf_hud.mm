@@ -1,66 +1,23 @@
-// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v12.0 MAX100).
-// Self-contained, ARC-enabled, true zero-overhead when FPS is OFF.
+// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v12.5 MAXCOOL).
+// Self-contained, ARC-enabled, zero CAMetalLayer swizzle, zero background timer when FPS is OFF.
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
-#import <objc/runtime.h>
 
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <time.h>
 
 extern "C" void naruto_ios_set_fps_hud_enabled(bool enabled);
 extern "C" void naruto_ios_consume_vk_frame_stats(uint32_t* outFrames, uint32_t* outMaxUs);
+extern "C" void naruto_ios_set_fps_cap(int fps);
+extern "C" int naruto_ios_get_fps_cap(void);
+extern "C" void naruto_ios_set_thermal_guard(bool enabled);
+extern "C" bool naruto_ios_get_thermal_guard(void);
 
 namespace {
-std::atomic<bool> g_hudFpsActive{true};
-std::atomic<uint32_t> g_drawableFrames{0};
-std::atomic<uint64_t> g_lastDrawableNs{0};
-std::atomic<uint32_t> g_maxDrawableUs{0};
-std::atomic<bool> g_swizzleInstalled{false};
-IMP g_origNextDrawableImp = nullptr;
-
-static void narutoNoteDrawablePresented(void) {
-    if (__builtin_expect(!g_hudFpsActive.load(std::memory_order_relaxed), 0)) {
-        return;
-    }
-    g_drawableFrames.fetch_add(1, std::memory_order_relaxed);
-    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    const uint64_t prevNs = g_lastDrawableNs.exchange(nowNs, std::memory_order_relaxed);
-    if (prevNs != 0 && nowNs > prevNs) {
-        const uint64_t deltaUs = (nowNs - prevNs) / 1000ULL;
-        if (deltaUs < 500000ULL) {
-            uint32_t cur = g_maxDrawableUs.load(std::memory_order_relaxed);
-            const uint32_t d = static_cast<uint32_t>(deltaUs);
-            while (d > cur && !g_maxDrawableUs.compare_exchange_weak(cur, d, std::memory_order_relaxed)) {
-            }
-        }
-    }
-}
-
-static id narutoSwizzledNextDrawable(id self, SEL _cmd) {
-    using NextDrawableFn = id (*)(id, SEL);
-    id drawable = g_origNextDrawableImp ? reinterpret_cast<NextDrawableFn>(g_origNextDrawableImp)(self, _cmd) : nil;
-    if (drawable != nil && g_hudFpsActive.load(std::memory_order_relaxed)) {
-        narutoNoteDrawablePresented();
-    }
-    return drawable;
-}
-
-static void narutoInstallDrawableFpsHook(void) {
-    bool expected = false;
-    if (!g_swizzleInstalled.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        return;
-    }
-    Method m = class_getInstanceMethod([CAMetalLayer class], @selector(nextDrawable));
-    if (m) {
-        g_origNextDrawableImp = method_setImplementation(m, reinterpret_cast<IMP>(&narutoSwizzledNextDrawable));
-    }
-}
-
 static CGFloat narutoTargetMetalScale(void) {
     CGFloat native = [[UIScreen mainScreen] nativeScale];
     if (native <= 0.0) native = 1.0;
@@ -69,7 +26,7 @@ static CGFloat narutoTargetMetalScale(void) {
         double v = strtod(envScale, nullptr);
         if (v >= 1.0 && v <= 4.0) return static_cast<CGFloat>(v);
     }
-    return (native > 2.0) ? 2.0 : native;
+    return (native > 1.5) ? 1.5 : native;
 }
 }  // namespace
 
@@ -81,10 +38,10 @@ static NSString* narutoTogglesFilePath(void) {
 
 static NSString* narutoThermalShort(void) {
     switch ([NSProcessInfo processInfo].thermalState) {
-        case NSProcessInfoThermalStateNominal: return @"OK";
-        case NSProcessInfoThermalStateFair:    return @"WARM";
-        case NSProcessInfoThermalStateSerious: return @"HOT";
-        case NSProcessInfoThermalStateCritical:return @"THROT";
+        case NSProcessInfoThermalStateNominal:  return @"OK";
+        case NSProcessInfoThermalStateFair:     return @"WARM";
+        case NSProcessInfoThermalStateSerious:  return @"HOT";
+        case NSProcessInfoThermalStateCritical: return @"THROT";
         default: return @"OK";
     }
 }
@@ -138,7 +95,6 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
     }
 }
 
-// Passthrough container: touches outside visible pill/bar pass straight to the game & vpad.
 @interface NarutoPerfPassthroughView : UIView
 @property (nonatomic, copy) void (^onSafeAreaChanged)(void);
 @end
@@ -177,6 +133,7 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
 @property (nonatomic, strong) UIButton* wideButton;
 @property (nonatomic, strong) UIButton* fpsButton;
 @property (nonatomic, strong) UIButton* scaleButton;
+@property (nonatomic, strong) UIButton* capButton;
 @property (nonatomic, strong) UIButton* mtlButton;
 @property (nonatomic, strong) UILabel* toastLabel;
 @property (nonatomic, strong) NSTimer* tickTimer;
@@ -185,6 +142,8 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
 @property (nonatomic, assign) BOOL mtlHudEnabled;
 @property (nonatomic, assign) BOOL mtlHudArmedAtBoot;
 @property (nonatomic, assign) CGFloat savedScale;
+@property (nonatomic, assign) int fpsCap;
+@property (nonatomic, assign) BOOL thermalGuard;
 @property (nonatomic, assign) BOOL panelExpanded;
 @property (nonatomic, assign) BOOL metalViewsSynced;
 @property (nonatomic, assign) CFTimeInterval lastTickTime;
@@ -208,15 +167,20 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
     if (self) {
         const char* envHud = getenv("MTL_HUD_ENABLED");
         _mtlHudArmedAtBoot = (envHud && envHud[0] == '1');
-        _wideEnabled = YES;   // Убираем полосы по бокам по умолчанию (можно вернуть в 1 тап)
-        _fpsEnabled = YES;    // Компактная FPS-метрика (при OFF = 0% нагрузки на рендер-потоке)
+        _wideEnabled = YES;
+        _fpsEnabled = YES;
         _mtlHudEnabled = _mtlHudArmedAtBoot;
         _savedScale = narutoTargetMetalScale();
+        _fpsCap = naruto_ios_get_fps_cap();
+        if (_fpsCap < 0) _fpsCap = 60;
+        _thermalGuard = naruto_ios_get_thermal_guard() ? YES : NO;
         _panelExpanded = NO;
         _metalViewsSynced = NO;
         _pillCenterXRatio = 0.50;
         _pillCenterYRatio = 0.93;
         [self loadState];
+        naruto_ios_set_fps_cap(_fpsCap);
+        naruto_ios_set_thermal_guard(_thermalGuard != NO);
         [self saveState];
         [self syncFpsCaptureFlag];
     }
@@ -224,12 +188,7 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
 }
 
 - (void)syncFpsCaptureFlag {
-    const bool on = (self.fpsEnabled != NO);
-    g_hudFpsActive.store(on, std::memory_order_relaxed);
-    naruto_ios_set_fps_hud_enabled(on);
-    if (!on) {
-        g_lastDrawableNs.store(0, std::memory_order_relaxed);
-    }
+    naruto_ios_set_fps_hud_enabled(self.fpsEnabled != NO);
 }
 
 - (void)loadState {
@@ -257,6 +216,11 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         else if ([key isEqualToString:@"SCALE"]) {
             double sc = [val doubleValue];
             if (sc >= 1.0 && sc <= 4.0) _savedScale = (CGFloat)sc;
+        } else if ([key isEqualToString:@"FPS_CAP"]) {
+            int cap = [val intValue];
+            if (cap == 0 || (cap >= 20 && cap <= 120)) _fpsCap = cap;
+        } else if ([key isEqualToString:@"THERMAL_GUARD"]) {
+            _thermalGuard = ![val isEqualToString:@"0"];
         }
     }
 }
@@ -269,18 +233,20 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         @"WIDE=%d\n"
         @"FPS=%d\n"
         @"MTL_HUD=%d\n"
-        @"SCALE=%.1f\n",
+        @"SCALE=%.1f\n"
+        @"FPS_CAP=%d\n"
+        @"THERMAL_GUARD=%d\n",
         self.wideEnabled ? 1 : 0,
         self.fpsEnabled ? 1 : 0,
         self.mtlHudEnabled ? 1 : 0,
-        self.savedScale];
+        self.savedScale,
+        self.fpsCap,
+        self.thermalGuard ? 1 : 0];
     [body writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
 - (void)start {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.tickTimer) return;
-        narutoInstallDrawableFpsHook();
         [self syncFpsCaptureFlag];
         self.lastTickTime = CACurrentMediaTime();
         NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
@@ -292,8 +258,8 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
                selector:@selector(onDidBecomeActive:)
                    name:UIApplicationDidBecomeActiveNotification
                  object:nil];
-        [self rescheduleTimer];
         [self ensureAttached];
+        [self rescheduleTimer];
     });
 }
 
@@ -302,13 +268,16 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         [self.tickTimer invalidate];
         self.tickTimer = nil;
     }
-    NSTimeInterval interval = self.fpsEnabled ? 0.5 : 2.0;
+    if (!self.fpsEnabled && self.attachedWindow && self.overlayView && self.metalViewsSynced) {
+        return;
+    }
+    NSTimeInterval interval = self.fpsEnabled ? 0.5 : 1.0;
     self.tickTimer = [NSTimer scheduledTimerWithTimeInterval:interval
                                                       target:self
                                                     selector:@selector(onTick:)
                                                     userInfo:nil
                                                      repeats:YES];
-    self.tickTimer.tolerance = self.fpsEnabled ? 0.05 : 0.4;
+    self.tickTimer.tolerance = self.fpsEnabled ? 0.05 : 0.2;
     [[NSRunLoop mainRunLoop] addTimer:self.tickTimer forMode:NSRunLoopCommonModes];
 }
 
@@ -316,12 +285,11 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
     (void)note;
     uint32_t dummyF = 0, dummyM = 0;
     naruto_ios_consume_vk_frame_stats(&dummyF, &dummyM);
-    g_drawableFrames.exchange(0, std::memory_order_relaxed);
-    g_maxDrawableUs.exchange(0, std::memory_order_relaxed);
-    g_lastDrawableNs.store(0, std::memory_order_relaxed);
     self.lastTickTime = CACurrentMediaTime();
     self.metalViewsSynced = NO;
+    [self ensureAttached];
     [self syncMetalViewsIfNeeded:NO];
+    [self rescheduleTimer];
 }
 
 - (void)onOrientationChanged:(NSNotification*)note {
@@ -335,9 +303,9 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
 
 - (UIButton*)makeToggleButton:(SEL)action {
     UIButton* btn = [UIButton buttonWithType:UIButtonTypeCustom];
-    btn.titleLabel.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightSemibold];
+    btn.titleLabel.font = [UIFont monospacedSystemFontOfSize:10.0 weight:UIFontWeightSemibold];
     btn.titleLabel.adjustsFontSizeToFitWidth = YES;
-    btn.titleLabel.minimumScaleFactor = 0.75;
+    btn.titleLabel.minimumScaleFactor = 0.72;
     btn.layer.cornerRadius = 8.0;
     btn.layer.borderWidth = 1.0;
     [btn addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
@@ -366,7 +334,16 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
                active:self.fpsEnabled];
     [self styleButton:self.scaleButton
                 title:[NSString stringWithFormat:@"RES: %.1fx", self.savedScale]
-               active:(self.savedScale <= 2.05)];
+               active:(self.savedScale <= 1.55)];
+    NSString* capTitle = @"CAP: MAX";
+    if (self.fpsCap == 60 && self.thermalGuard) {
+        capTitle = @"CAP:AUTO";
+    } else if (self.fpsCap > 0) {
+        capTitle = [NSString stringWithFormat:@"CAP: %d", self.fpsCap];
+    }
+    [self styleButton:self.capButton
+                title:capTitle
+               active:(self.fpsCap > 0 && self.fpsCap <= 60)];
     [self styleButton:self.mtlButton
                 title:self.mtlHudEnabled ? @"MTL: ON" : @"MTL: OFF"
                active:self.mtlHudEnabled];
@@ -393,7 +370,6 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
             }
         };
 
-        // Compact draggable pill
         UIView* pill = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 128, 24)];
         pill.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.68];
         pill.layer.cornerRadius = 12.0;
@@ -416,8 +392,7 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         UIPanGestureRecognizer* pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPillPan:)];
         [pill addGestureRecognizer:pan];
 
-        // Expandable 4-button toggle bar (WIDE / FPS / RES / MTL) — compact 306pt
-        UIView* panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 306, 36)];
+        UIView* panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 376, 36)];
         panel.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.88];
         panel.layer.cornerRadius = 11.0;
         panel.layer.borderWidth = 1.0;
@@ -428,19 +403,21 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         self.wideButton  = [self makeToggleButton:@selector(onToggleWide:)];
         self.fpsButton   = [self makeToggleButton:@selector(onToggleFps:)];
         self.scaleButton = [self makeToggleButton:@selector(onCycleScale:)];
+        self.capButton   = [self makeToggleButton:@selector(onCycleCap:)];
         self.mtlButton   = [self makeToggleButton:@selector(onToggleMtlHud:)];
 
-        self.wideButton.frame  = CGRectMake(5,   4, 71, 28);
-        self.fpsButton.frame   = CGRectMake(80,  4, 65, 28);
-        self.scaleButton.frame = CGRectMake(149, 4, 77, 28);
-        self.mtlButton.frame   = CGRectMake(230, 4, 71, 28);
+        self.wideButton.frame  = CGRectMake(5,   4, 69, 28);
+        self.fpsButton.frame   = CGRectMake(78,  4, 65, 28);
+        self.scaleButton.frame = CGRectMake(147, 4, 75, 28);
+        self.capButton.frame   = CGRectMake(226, 4, 74, 28);
+        self.mtlButton.frame   = CGRectMake(304, 4, 67, 28);
         [panel addSubview:self.wideButton];
         [panel addSubview:self.fpsButton];
         [panel addSubview:self.scaleButton];
+        [panel addSubview:self.capButton];
         [panel addSubview:self.mtlButton];
 
-        // Short non-blocking toast for notices
-        UILabel* toast = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 290, 24)];
+        UILabel* toast = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 310, 24)];
         toast.backgroundColor = [UIColor colorWithRed:0.10 green:0.10 blue:0.14 alpha:0.92];
         toast.textColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.42 alpha:1.0];
         toast.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
@@ -535,7 +512,7 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
     self.pillView.center = CGPointMake(cx, cy);
     self.pillLabel.frame = self.pillView.bounds;
 
-    CGFloat panelW = 306.0;
+    CGFloat panelW = 376.0;
     CGFloat panelH = 36.0;
     CGFloat minPx = leftPad + panelW * 0.5;
     CGFloat maxPx = b.size.width - rightPad - panelW * 0.5;
@@ -571,7 +548,6 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
     CGSize sz = win.bounds.size;
     if (sz.width <= 0.0 || sz.height <= 0.0) return;
 
-    // Only stretch horizontally when actually in landscape; never distort during portrait launch transition
     constexpr CGFloat kBaseAspect = 16.0 / 9.0;
     CGFloat scaleX = 1.0;
     if (self.wideEnabled && sz.width > sz.height) {
@@ -585,8 +561,6 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
     [CATransaction setDisableActions:YES];
     for (UIView* mv in metalViews) {
         UIView* sup = mv.superview;
-        // Prefer superview.layer.sublayerTransform so mv.transform stays Identity!
-        // This prevents UIKit autoresizingMask / SDL setFrame from corrupting mv.bounds & drawableSize.
         if (sup && ![sup isKindOfClass:[UIWindow class]]) {
             if (!CGAffineTransformIsIdentity(mv.transform)) {
                 mv.transform = CGAffineTransformIdentity;
@@ -603,7 +577,6 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
                 sup.clipsToBounds = YES;
             }
         } else {
-            // Fallback if metal view sits directly in UIWindow: pin bounds & center (never touch .frame while transformed)
             CGRect targetBounds = sup ? sup.bounds : win.bounds;
             mv.autoresizingMask = UIViewAutoresizingNone;
             mv.bounds = CGRectMake(0.0, 0.0, targetBounds.size.width, targetBounds.size.height);
@@ -670,7 +643,6 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
     (void)sender;
     self.fpsEnabled = !self.fpsEnabled;
     [self syncFpsCaptureFlag];
-    [self rescheduleTimer];
     [self saveState];
     [self refreshButtons];
     if (!self.fpsEnabled) {
@@ -679,25 +651,57 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
     } else {
         uint32_t dummyF = 0, dummyM = 0;
         naruto_ios_consume_vk_frame_stats(&dummyF, &dummyM);
-        g_drawableFrames.exchange(0, std::memory_order_relaxed);
-        g_maxDrawableUs.exchange(0, std::memory_order_relaxed);
         self.lastTickTime = CACurrentMediaTime();
     }
+    [self rescheduleTimer];
     [self layoutOverlay];
 }
 
 - (void)onCycleScale:(UIButton*)sender {
     (void)sender;
-    if (self.savedScale < 1.75) {
+    if (self.savedScale < 1.35) {
+        self.savedScale = 1.5;
+    } else if (self.savedScale < 1.75) {
         self.savedScale = 2.0;
     } else if (self.savedScale < 2.5) {
         self.savedScale = 3.0;
     } else {
-        self.savedScale = 1.5;
+        self.savedScale = 1.2;
     }
     [self saveState];
     [self refreshButtons];
     [self showToast:[NSString stringWithFormat:@"Scale %.1fx (перезапусти игру)", self.savedScale]];
+}
+
+- (void)onCycleCap:(UIButton*)sender {
+    (void)sender;
+    NSString* msg = nil;
+    if (self.fpsCap == 60 && self.thermalGuard) {
+        self.fpsCap = 60;
+        self.thermalGuard = NO;
+        msg = @"Строгие 60 FPS (Thermal Guard OFF)";
+    } else if (self.fpsCap == 60) {
+        self.fpsCap = 40;
+        self.thermalGuard = NO;
+        msg = @"40 FPS (ровный 120Гц, холодный корпус)";
+    } else if (self.fpsCap == 40) {
+        self.fpsCap = 30;
+        self.thermalGuard = NO;
+        msg = @"30 FPS (максимальный холод / батарея)";
+    } else if (self.fpsCap == 30) {
+        self.fpsCap = 0;
+        self.thermalGuard = NO;
+        msg = @"Лимит FPS снят (MAX)";
+    } else {
+        self.fpsCap = 60;
+        self.thermalGuard = YES;
+        msg = @"AUTO: 60 FPS + защита от HOT (40 FPS)";
+    }
+    naruto_ios_set_fps_cap(self.fpsCap);
+    naruto_ios_set_thermal_guard(self.thermalGuard != NO);
+    [self saveState];
+    [self refreshButtons];
+    [self showToast:msg];
 }
 
 - (void)onToggleMtlHud:(UIButton*)sender {
@@ -730,21 +734,21 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         [self.attachedWindow bringSubviewToFront:self.overlayView];
     }
 
-    if (!self.fpsEnabled || !self.pillLabel) return;
+    if (!self.fpsEnabled) {
+        if (self.attachedWindow && self.overlayView && self.metalViewsSynced) {
+            [self rescheduleTimer];
+        }
+        return;
+    }
+    if (!self.pillLabel) return;
 
     const CFTimeInterval now = CACurrentMediaTime();
     const CFTimeInterval dt = now - self.lastTickTime;
     self.lastTickTime = now;
 
-    uint32_t vkFrames = 0;
-    uint32_t vkMaxUs = 0;
-    naruto_ios_consume_vk_frame_stats(&vkFrames, &vkMaxUs);
-
-    const uint32_t drawFrames = g_drawableFrames.exchange(0, std::memory_order_relaxed);
-    const uint32_t drawMaxUs = g_maxDrawableUs.exchange(0, std::memory_order_relaxed);
-
-    const uint32_t frames = (vkFrames > 0) ? vkFrames : drawFrames;
-    const uint32_t maxUs = (vkFrames > 0) ? vkMaxUs : drawMaxUs;
+    uint32_t frames = 0;
+    uint32_t maxUs = 0;
+    naruto_ios_consume_vk_frame_stats(&frames, &maxUs);
 
     if (dt > 0.05 && frames > 0) {
         const double fps = static_cast<double>(frames) / dt;
@@ -753,7 +757,7 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         const double worstMs = (maxUs > 0) ? (static_cast<double>(maxUs) / 1000.0) : avgMs;
         self.pillLabel.text = [NSString stringWithFormat:@"%2.0f FPS %.1f(%.0f)ms %@",
                                fps, avgMs, worstMs, therm];
-        if (fps >= 55.0) {
+        if (fps >= 55.0 || (self.fpsCap > 0 && fps >= self.fpsCap - 3.0)) {
             self.pillLabel.textColor = [UIColor colorWithRed:0.42 green:0.96 blue:0.55 alpha:1.0];
         } else if (fps >= 35.0) {
             self.pillLabel.textColor = [UIColor colorWithRed:1.0 green:0.82 blue:0.35 alpha:1.0];

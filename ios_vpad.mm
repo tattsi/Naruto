@@ -2,12 +2,16 @@
 #if TARGET_OS_IPHONE
 
 #import <Foundation/Foundation.h>
+#import <CoreHaptics/CoreHaptics.h>
 #import <GameController/GameController.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #include <SDL3/SDL.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <time.h>
+#include <type_traits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -564,6 +568,241 @@ static SDL_Joystick* g_sdlVirtJoy = nullptr;
 static SDL_JoystickID g_sdlJoyId = 0;
 static bool g_sdlVirtReady = false;
 
+
+static std::atomic<uint32_t> g_lastRumblePacked{0};
+static std::atomic<uint64_t> g_lastRumbleUpdateNs{0};
+
+// ============================================================================
+// In-Game Xbox 360 Rumble -> iPhone Taptic Engine (CoreHaptics) Bridge
+// ============================================================================
+
+@interface NarutoGameRumbleBridge : NSObject
++ (instancetype)shared;
+- (void)setLowFreq:(uint16_t)low highFreq:(uint16_t)high;
+- (void)stopImmediate;
+@end
+
+@implementation NarutoGameRumbleBridge {
+    CHHapticEngine* _engine;
+    id<CHHapticAdvancedPatternPlayer> _player;
+    BOOL _engineReady;
+    BOOL _isPlaying;
+    float _lastRaw;
+    UIImpactFeedbackGenerator* _impactHeavy;
+    UIImpactFeedbackGenerator* _impactLight;
+}
+
++ (instancetype)shared {
+    static NarutoGameRumbleBridge* inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[NarutoGameRumbleBridge alloc] init];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _engineReady = NO;
+        _isPlaying = NO;
+        _lastRaw = 0.0f;
+    }
+    return self;
+}
+
+- (void)ensureEngineOnMain {
+    if (_engineReady && _engine && _player) return;
+    if (@available(iOS 13.0, *)) {
+        if (![CHHapticEngine capabilitiesForHardware].supportsHaptics) return;
+        NSError* err = nil;
+        if (!_engine) {
+            _engine = [[CHHapticEngine alloc] initAndReturnError:&err];
+            if (!_engine || err) {
+                _engine = nil;
+                return;
+            }
+            _engine.playsHapticsOnly = YES;
+            _engine.autoShutdownEnabled = YES;
+            __weak typeof(self) weakSelf = self;
+            _engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
+                (void)reason;
+                __strong typeof(weakSelf) s = weakSelf;
+                if (s) {
+                    s->_engineReady = NO;
+                    s->_isPlaying = NO;
+                }
+            };
+            _engine.resetHandler = ^{
+                __strong typeof(weakSelf) s = weakSelf;
+                if (s) {
+                    s->_engineReady = NO;
+                    s->_isPlaying = NO;
+                }
+            };
+        }
+
+        if (![_engine startAndReturnError:&err] || err) {
+            _engineReady = NO;
+            return;
+        }
+
+        if (!_player) {
+            CHHapticEventParameter* intenParam = [[CHHapticEventParameter alloc]
+                initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1.0f];
+            CHHapticEventParameter* sharpParam = [[CHHapticEventParameter alloc]
+                initWithParameterID:CHHapticEventParameterIDHapticSharpness value:0.35f];
+            CHHapticEvent* ev = [[CHHapticEvent alloc]
+                initWithEventType:CHHapticEventTypeHapticContinuous
+                       parameters:@[intenParam, sharpParam]
+                     relativeTime:0.0
+                         duration:30.0];
+            CHHapticPattern* pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&err];
+            if (!pat || err) return;
+            _player = [_engine createAdvancedPlayerWithPattern:pat error:&err];
+            if (!_player || err) {
+                _player = nil;
+                return;
+            }
+            _player.loopEnabled = YES;
+        }
+        _engineReady = YES;
+    }
+    if (!_impactHeavy) {
+        _impactHeavy = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
+        [_impactHeavy prepare];
+    }
+    if (!_impactLight) {
+        _impactLight = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [_impactLight prepare];
+    }
+}
+
+- (void)stopImmediate {
+    _lastRaw = 0.0f;
+    g_lastRumblePacked.store(0, std::memory_order_relaxed);
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self stopImmediate];
+        });
+        return;
+    }
+    if (_player && _isPlaying) {
+        [_player stopAtTime:CHHapticTimeImmediate error:nil];
+    }
+    _isPlaying = NO;
+}
+
+- (void)applyOnMainLow:(float)low high:(float)high {
+    float raw = std::max(low, high * 0.88f);
+    if (raw < 0.03f) {
+        [self stopImmediate];
+        return;
+    }
+
+    [self ensureEngineOnMain];
+
+    // Crisp transient punch on sudden impact spikes (hits, slams, jutsu detonation)
+    if (raw - _lastRaw > 0.32f) {
+        if (low >= high && _impactHeavy) {
+            [_impactHeavy impactOccurredWithIntensity:std::clamp((CGFloat)raw, (CGFloat)0.35, (CGFloat)1.0)];
+            [_impactHeavy prepare];
+        } else if (_impactLight) {
+            [_impactLight impactOccurredWithIntensity:std::clamp((CGFloat)raw, (CGFloat)0.30, (CGFloat)1.0)];
+            [_impactLight prepare];
+        }
+    }
+    _lastRaw = raw;
+
+    if (!_engineReady || !_player) return;
+
+    float intensity = std::clamp(0.20f + 0.80f * std::pow(raw, 0.72f), 0.20f, 1.0f);
+    float sharpness = std::clamp(0.15f + 0.75f * (high / (low + high + 0.001f)), 0.15f, 0.90f);
+
+    CHHapticDynamicParameter* pInten = [[CHHapticDynamicParameter alloc]
+        initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
+                      value:intensity
+               relativeTime:0.0];
+    CHHapticDynamicParameter* pSharp = [[CHHapticDynamicParameter alloc]
+        initWithParameterID:CHHapticDynamicParameterIDHapticSharpnessControl
+                      value:sharpness
+               relativeTime:0.0];
+    NSError* err = nil;
+    [_player sendParameters:@[pInten, pSharp] atTime:CHHapticTimeImmediate error:&err];
+    if (err) {
+        _engineReady = NO;
+        _isPlaying = NO;
+        return;
+    }
+    if (!_isPlaying) {
+        [_player startAtTime:CHHapticTimeImmediate error:&err];
+        if (!err) {
+            _isPlaying = YES;
+        } else {
+            _engineReady = NO;
+        }
+    }
+}
+
+- (void)setLowFreq:(uint16_t)low highFreq:(uint16_t)high {
+    bool allowed = true;
+    {
+        VPadLockGuard lock(g_vpadMtx);
+        allowed = activeProfileLocked().hapticsEnabled;
+    }
+    if (!allowed || (low == 0 && high == 0)) {
+        [self stopImmediate];
+        return;
+    }
+    const float lf = static_cast<float>(low) / 65535.0f;
+    const float hf = static_cast<float>(high) / 65535.0f;
+    if ([NSThread isMainThread]) {
+        [self applyOnMainLow:lf high:hf];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self applyOnMainLow:lf high:hf];
+        });
+    }
+}
+
+@end
+
+static void narutoVpadHandleGameRumble(Uint16 lowFreq, Uint16 highFreq) {
+    const uint32_t packed = (static_cast<uint32_t>(lowFreq) << 16) | static_cast<uint32_t>(highFreq);
+    const uint32_t prev = g_lastRumblePacked.load(std::memory_order_relaxed);
+    if (packed == prev) return;
+    const bool isEdge = (packed == 0 || prev == 0);
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!isEdge) {
+        const uint64_t prevNs = g_lastRumbleUpdateNs.load(std::memory_order_relaxed);
+        const int dl = std::abs(static_cast<int>(lowFreq) - static_cast<int>(prev >> 16));
+        const int dh = std::abs(static_cast<int>(highFreq) - static_cast<int>(prev & 0xFFFFu));
+        if (nowNs - prevNs < 30000000ULL && dl < 8000 && dh < 8000) {
+            return;
+        }
+    }
+    g_lastRumblePacked.store(packed, std::memory_order_relaxed);
+    g_lastRumbleUpdateNs.store(nowNs, std::memory_order_relaxed);
+    [[NarutoGameRumbleBridge shared] setLowFreq:lowFreq highFreq:highFreq];
+}
+
+template <typename Ret>
+static Ret SDLCALL vpadVirtualRumbleImpl(void* userdata, Uint16 lowFreq, Uint16 highFreq) {
+    (void)userdata;
+    narutoVpadHandleGameRumble(lowFreq, highFreq);
+    if constexpr (std::is_same_v<Ret, bool>) {
+        return true;
+    } else {
+        return static_cast<Ret>(0);
+    }
+}
+
+template <typename FnPtr>
+static void vpadBindRumbleCallback(FnPtr& slot) {
+    using Ret = decltype(slot(nullptr, 0, 0));
+    slot = &vpadVirtualRumbleImpl<Ret>;
+}
+
 static void ensureSDLVirtualJoystick(bool allowInitSubsys = true) {
     if (g_sdlVirtReady && g_sdlVirtJoy) return;
     if (!SDL_WasInit(SDL_INIT_JOYSTICK)) {
@@ -579,6 +818,7 @@ static void ensureSDLVirtualJoystick(bool allowInitSubsys = true) {
     desc.name = "NarutoRise iOS Custom Pad";
     desc.vendor_id = 0x045E;
     desc.product_id = 0x028E;
+    vpadBindRumbleCallback(desc.Rumble);
 
     g_sdlJoyId = SDL_AttachVirtualJoystick(&desc);
     if (g_sdlJoyId != 0) {
@@ -2396,6 +2636,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 }
 
 - (void)releaseAllControls {
+    [[NarutoGameRumbleBridge shared] stopImmediate];
     [self.cameraPadView resetCameraPad];
     for (int i = 0; i < VPAD_CTL_COUNT; ++i) {
         if ([_views[i] isKindOfClass:[NarutoCustomButton class]]) {
@@ -2632,9 +2873,14 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 }
 
 - (void)onToggleHaptic {
+    bool nowOn = true;
     {
         VPadLockGuard lock(g_vpadMtx);
         activeProfileLocked().hapticsEnabled = !activeProfileLocked().hapticsEnabled;
+        nowOn = activeProfileLocked().hapticsEnabled;
+    }
+    if (!nowOn) {
+        [[NarutoGameRumbleBridge shared] stopImmediate];
     }
     [self syncControlsToSelected];
 }
