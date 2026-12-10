@@ -57,16 +57,17 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
         FILE *tmpl = fopen(env_path, "w");
         if (tmpl) {
             fputs(
-                "# Hot-reload performance & debug overrides for Naruto Rise iOS (A19 v12 MAX100)\n"
+                "# Hot-reload performance & debug overrides for Naruto Rise iOS (A19 v12.2)\n"
                 "# Remove '#' from any line and relaunch in LiveContainer (no IPA rebuild needed):\n"
-                "# NARUTO_IOS_METAL_SCALE=2.0   # 1.5=cold/ultra-stable, 2.0=default sharp 60fps, 3.0=native 3K\n"
-                "# NARUTO_IOS_VSYNC=1           # set 1 to force FIFO VSync (default 0 = IMMEDIATE + 60fps cap)\n"
+                "# NARUTO_IOS_METAL_SCALE=2.0   # 1.5=cool, 2.0=default sharp, 3.0=native 3K\n"
+                "# NARUTO_IOS_VSYNC=0           # set 0 for IMMEDIATE (default 1 = FIFO VSync)\n"
+                "# NARUTO_IOS_MASK_SUBOPTIMAL=0 # set 0 to disable steady-state SUBOPTIMAL mask\n"
                 "# MTL_HUD_ENABLED=1\n"
-                "# MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=0   # set 0 if any stutter/glitch (default 1)\n"
-                "# MVK_CONFIG_FULL_IMAGE_VIEW_SWIZZLE=1         # set 1 if any color/icon looks swapped (default 0, HW swizzle)\n"
-                "# MVK_CONFIG_FAST_MATH_ENABLED=2               # set 2 if any shadow glitch occurs (default 1)\n"
-                "# MVK_CONFIG_USE_MTLHEAP=2\n"
-                "# SDL_AUDIO_CATEGORY=playback                  # uncomment for audio with iPhone Silent switch ON\n"
+                "# MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=0\n"
+                "# MVK_CONFIG_USE_MTLHEAP=0\n"
+                "# MVK_CONFIG_FULL_IMAGE_VIEW_SWIZZLE=1\n"
+                "# MVK_CONFIG_FAST_MATH_ENABLED=2\n"
+                "# SDL_AUDIO_CATEGORY=playback  # audio even with iPhone Silent switch ON\n"
                 "# MVK_CONFIG_LOG_LEVEL=1\n"
                 "# CLEAR_PIPELINE_CACHE=1\n"
                 "# RESET_TOML=1\n",
@@ -120,7 +121,7 @@ static void write_a19_default_toml(const char *cfg_path, const char *user_dir,
     FILE *f = fopen(cfg_path, "w");
     if (!f) return;
     fprintf(f,
-        "# Auto-generated for iOS (Apple A19 100%% Tuned)\n"
+        "# Auto-generated for iOS (Apple A19 v12.2 Thermal & Swapchain Tuned)\n"
         "user_data_root = \"%s\"\n"
         "cache_root = \"%s\"\n"
         "custom_game_root = \"%s\"\n"
@@ -128,11 +129,16 @@ static void write_a19_default_toml(const char *cfg_path, const char *user_dir,
         "native_backend = \"vulkan\"\n"
         "fps_limit = 60\n"
         "frame_rate = 60\n"
-        "vsync = false\n"
+        "vsync = true\n"
         "triple_buffering = true\n"
         "max_frame_latency = 3\n"
         "skip_intro_videos = true\n"
         "resolution_scale = 1\n"
+        "anisotropic_override = 2\n"
+        "msaa_samples = 0\n"
+        "present_effect = \"none\"\n"
+        "swap_post_effect = \"none\"\n"
+        "transparency_antialiasing = false\n"
         "log_level = \"error\"\n"
         "log_verbose = false\n",
         user_dir, cache_dir, game_dir);
@@ -141,20 +147,16 @@ static void write_a19_default_toml(const char *cfg_path, const char *user_dir,
 
 __attribute__((constructor(101)))
 static void naruto_ios_a19_bootstrap(void) {
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-    /* 1. Максимальный профиль MoltenVK под Apple A19:
-     *    - USE_METAL_ARGUMENT_BUFFERS = 1: обязателен для 32-сэмплерного descriptor indexing
-     *    - USE_MTLHEAP = 2: placement MTLHeap снижает оверхед аллокаций на unified RAM A19
-     *    - LOG_LEVEL = 1: только ошибки (нулевой лог-спам при компиляции пайплайнов)
-     *    - FAST_MATH = 2: ON_DEMAND (безопасная точность теней/глубины; в ios_env.txt можно задать 1)
-     *    - CONCURRENT_COMPILATION = 1: компиляция MSL на всех ядрах A19 */
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+
+    /* 1. Стабильный и холодный профиль MoltenVK под Apple A19 */
     setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1", 1);
-    setenv("MVK_CONFIG_USE_MTLHEAP", "2", 1);
+    setenv("MVK_CONFIG_USE_MTLHEAP", "0", 1);
     setenv("MVK_CONFIG_USE_COMMAND_POOLING", "1", 1);
     setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0", 1);
-    setenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS", "1", 1);
+    setenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS", "0", 1);
     setenv("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1", 1);
-    setenv("MVK_CONFIG_FAST_MATH_ENABLED", "1", 1);
+    setenv("MVK_CONFIG_FAST_MATH_ENABLED", "2", 1);
     setenv("MVK_CONFIG_FULL_IMAGE_VIEW_SWIZZLE", "0", 1);
     setenv("MVK_CONFIG_PERFORMANCE_TRACKING", "0", 1);
     setenv("MVK_CONFIG_LOG_LEVEL", "0", 1);
@@ -162,6 +164,9 @@ static void naruto_ios_a19_bootstrap(void) {
     setenv("MVK_CONFIG_RESUME_LOST_DEVICE", "1", 1);
     setenv("MVK_CONFIG_DISPLAY_WATERMARK", "0", 1);
     setenv("MVK_CONFIG_MAX_ACTIVE_METAL_COMMAND_BUFFERS_PER_QUEUE", "64", 1);
+
+    /* Дефолт FIFO VSync (переопределяется в ios_env.txt через NARUTO_IOS_VSYNC=0) */
+    setenv("NARUTO_IOS_VSYNC", "1", 0);
 
     /* 2. Поведение SDL3/iOS */
     setenv("SDL_IOS_HIDE_HOME_INDICATOR", "2", 1);
@@ -197,13 +202,13 @@ static void naruto_ios_a19_bootstrap(void) {
     snprintf(cache_dir, sizeof(cache_dir), "%s/cache", user_dir);
     snprintf(logs_dir, sizeof(logs_dir), "%s/logs", user_dir);
     snprintf(cfg_path, sizeof(cfg_path), "%s/narutorise.toml", user_dir);
-    snprintf(cfg_stamp, sizeof(cfg_stamp), "%s/.a19_toml_v9", user_dir);
+    snprintf(cfg_stamp, sizeof(cfg_stamp), "%s/.a19_toml_v10", user_dir);
     snprintf(loc_path, sizeof(loc_path), "%s/data_location.json", docs);
     snprintf(toggles_path, sizeof(toggles_path), "%s/ios_toggles.cfg", user_dir);
     snprintf(env_path, sizeof(env_path), "%s/ios_env.txt", user_dir);
     snprintf(stdio_log, sizeof(stdio_log), "%s/ios_stdio.log", logs_dir);
     snprintf(pipe_cache, sizeof(pipe_cache), "%s/native-vulkan-pipelines.bin", cache_dir);
-    snprintf(pipe_stamp, sizeof(pipe_stamp), "%s/.mvk_a19_v12", cache_dir);
+    snprintf(pipe_stamp, sizeof(pipe_stamp), "%s/.mvk_a19_v12_2", cache_dir);
 
     ensure_dir(docs);
     ensure_dir(game_dir);
@@ -211,7 +216,7 @@ static void naruto_ios_a19_bootstrap(void) {
     ensure_dir(cache_dir);
     ensure_dir(logs_dir);
 
-    /* 4. Построчно-буферизованный лог (минимальный I/O оверхед) */
+    /* 4. Построчно-буферизованный лог */
     int log_fd = open(stdio_log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (log_fd >= 0) {
         dup2(log_fd, STDOUT_FILENO);
@@ -221,22 +226,22 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         setvbuf(stdout, NULL, _IOLBF, 0);
         setvbuf(stderr, NULL, _IOLBF, 0);
-        fprintf(stderr, "[ios_bootstrap] v12.0-max100 qos=UI vsync=false lat=3 prefill=1 hw_swiz=1 argbuf=1 mtlheap=2 cmd_pool=1 fast_math=1\n");
+        fprintf(stderr, "[ios_bootstrap] v12.2-swapfix qos=balanced vsync=true lat=3 prefill=0 hw_swiz=1 argbuf=1 mtlheap=0 cmd_pool=1 fast_math=2\n");
     }
 
-    /* 5. Одноразовый сброс старого кеша пайплайнов от сборки с argbuf=0 */
+    /* 5. Одноразовый сброс кеша пайплайнов при смене флагов MoltenVK */
     if (access(pipe_stamp, F_OK) != 0) {
         if (unlink(pipe_cache) == 0) {
             fprintf(stderr, "[ios_bootstrap] cleared stale pipeline cache: %s\n", pipe_cache);
         }
         FILE *st = fopen(pipe_stamp, "w");
         if (st) {
-            fputs("v12_prefill1_hwswiz\n", st);
+            fputs("v12_2_prefill0_mtlheap0_fm2\n", st);
             fclose(st);
         }
     }
 
-    /* 6. Сохранённые UI-тумблеры (WIDE / FPS / MTL_HUD) и ручные overrides из ios_env.txt */
+    /* 6. Сохранённые UI-тумблеры и ручные overrides из ios_env.txt */
     apply_toggles_file(toggles_path);
     apply_ios_env_file(env_path, pipe_cache, cfg_stamp);
 
@@ -251,14 +256,13 @@ static void naruto_ios_a19_bootstrap(void) {
         fclose(loc);
     }
 
-    /* Генерируем оптимальный narutorise.toml при первом запуске или миграции v6 */
     if (access(cfg_path, F_OK) != 0 || access(cfg_stamp, F_OK) != 0) {
         write_a19_default_toml(cfg_path, user_dir, cache_dir, game_dir);
         FILE *cs = fopen(cfg_stamp, "w");
         if (cs) {
-            fputs("v9\n", cs);
+            fputs("v10\n", cs);
             fclose(cs);
         }
-        fprintf(stderr, "[ios_bootstrap] Wrote A19 v12.0 default narutorise.toml (vsync=false, fps_limit=60, triple_buffering=true, max_frame_latency=3)\n");
+        fprintf(stderr, "[ios_bootstrap] Wrote A19 v12.2 default narutorise.toml (vsync=true, present_effect=none, swap_post_effect=none)\n");
     }
 }
