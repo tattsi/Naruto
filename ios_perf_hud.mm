@@ -1,9 +1,8 @@
-// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v11.1 MAX100).
+// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v12.0 MAX100).
 // Self-contained, ARC-enabled, true zero-overhead when FPS is OFF.
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
-#import <mach/mach.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -80,15 +79,6 @@ static NSString* narutoTogglesFilePath(void) {
     return [NSString stringWithFormat:@"%s/Documents/user/ios_toggles.cfg", home];
 }
 
-static uint32_t narutoCurrentMemoryMB(void) {
-    task_vm_info_data_t vmInfo;
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmInfo, &count) == KERN_SUCCESS) {
-        return static_cast<uint32_t>(vmInfo.phys_footprint / (1024ULL * 1024ULL));
-    }
-    return 0;
-}
-
 static NSString* narutoThermalShort(void) {
     switch ([NSProcessInfo processInfo].thermalState) {
         case NSProcessInfoThermalStateNominal: return @"OK";
@@ -130,6 +120,21 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
     }
     for (UIView* sub in root.subviews) {
         narutoCollectMetalViews(sub, outViews);
+    }
+}
+
+static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
+    if (!layer) return;
+    if ([layer isKindOfClass:[CAMetalLayer class]]) {
+        SEL setHudSel = NSSelectorFromString(@"setDeveloperHUDProperties:");
+        if ([layer respondsToSelector:setHudSel]) {
+            NSDictionary* props = @{@"mode": enabled ? @"default" : @"disabled"};
+            ((void (*)(id, SEL, id))objc_msgSend)(layer, setHudSel, props);
+        }
+    }
+    NSArray<CALayer*>* subs = [layer.sublayers copy];
+    for (CALayer* sub in subs) {
+        narutoApplyMetalHudToLayerTree(sub, enabled);
     }
 }
 
@@ -287,14 +292,24 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
                selector:@selector(onDidBecomeActive:)
                    name:UIApplicationDidBecomeActiveNotification
                  object:nil];
-        self.tickTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
-                                                          target:self
-                                                        selector:@selector(onTick:)
-                                                        userInfo:nil
-                                                         repeats:YES];
-        [[NSRunLoop mainRunLoop] addTimer:self.tickTimer forMode:NSRunLoopCommonModes];
+        [self rescheduleTimer];
         [self ensureAttached];
     });
+}
+
+- (void)rescheduleTimer {
+    if (self.tickTimer) {
+        [self.tickTimer invalidate];
+        self.tickTimer = nil;
+    }
+    NSTimeInterval interval = self.fpsEnabled ? 0.5 : 2.0;
+    self.tickTimer = [NSTimer scheduledTimerWithTimeInterval:interval
+                                                      target:self
+                                                    selector:@selector(onTick:)
+                                                    userInfo:nil
+                                                     repeats:YES];
+    self.tickTimer.tolerance = self.fpsEnabled ? 0.05 : 0.4;
+    [[NSRunLoop mainRunLoop] addTimer:self.tickTimer forMode:NSRunLoopCommonModes];
 }
 
 - (void)onDidBecomeActive:(NSNotification*)note {
@@ -367,6 +382,7 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
         ov.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         ov.backgroundColor = [UIColor clearColor];
         ov.layer.zPosition = 9999.0;
+        ov.layer.allowsGroupOpacity = NO;
         __weak typeof(self) weakHudSelf = self;
         ov.onSafeAreaChanged = ^{
             __strong typeof(self) s = weakHudSelf;
@@ -384,6 +400,7 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
         pill.layer.borderWidth = 1.0;
         pill.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
         pill.userInteractionEnabled = YES;
+        pill.exclusiveTouch = YES;
 
         UILabel* lbl = [[UILabel alloc] initWithFrame:pill.bounds];
         lbl.font = [UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightSemibold];
@@ -399,12 +416,13 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
         UIPanGestureRecognizer* pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPillPan:)];
         [pill addGestureRecognizer:pan];
 
-        // Expandable 4-button toggle bar (WIDE / FPS / RES / MTL)
-        UIView* panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 354, 38)];
-        panel.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.86];
-        panel.layer.cornerRadius = 12.0;
+        // Expandable 4-button toggle bar (WIDE / FPS / RES / MTL) — compact 306pt
+        UIView* panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 306, 36)];
+        panel.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.88];
+        panel.layer.cornerRadius = 11.0;
         panel.layer.borderWidth = 1.0;
-        panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+        panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
+        panel.exclusiveTouch = YES;
         panel.hidden = !self.panelExpanded;
 
         self.wideButton  = [self makeToggleButton:@selector(onToggleWide:)];
@@ -412,10 +430,10 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
         self.scaleButton = [self makeToggleButton:@selector(onCycleScale:)];
         self.mtlButton   = [self makeToggleButton:@selector(onToggleMtlHud:)];
 
-        self.wideButton.frame  = CGRectMake(6, 5, 82, 28);
-        self.fpsButton.frame   = CGRectMake(94, 5, 76, 28);
-        self.scaleButton.frame = CGRectMake(176, 5, 86, 28);
-        self.mtlButton.frame   = CGRectMake(268, 5, 80, 28);
+        self.wideButton.frame  = CGRectMake(5,   4, 71, 28);
+        self.fpsButton.frame   = CGRectMake(80,  4, 65, 28);
+        self.scaleButton.frame = CGRectMake(149, 4, 77, 28);
+        self.mtlButton.frame   = CGRectMake(230, 4, 71, 28);
         [panel addSubview:self.wideButton];
         [panel addSubview:self.fpsButton];
         [panel addSubview:self.scaleButton];
@@ -503,7 +521,7 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
     CGFloat topPad    = fmax(safe.top, 10.0) + 6.0;
     CGFloat bottomPad = fmax(safe.bottom, 12.0) + 6.0;
 
-    CGFloat pillW = self.fpsEnabled ? 214.0 : 66.0;
+    CGFloat pillW = self.fpsEnabled ? 176.0 : 66.0;
     CGFloat pillH = 24.0;
     CGFloat minCx = leftPad + pillW * 0.5;
     CGFloat maxCx = b.size.width - rightPad - pillW * 0.5;
@@ -517,8 +535,8 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
     self.pillView.center = CGPointMake(cx, cy);
     self.pillLabel.frame = self.pillView.bounds;
 
-    CGFloat panelW = 354.0;
-    CGFloat panelH = 38.0;
+    CGFloat panelW = 306.0;
+    CGFloat panelH = 36.0;
     CGFloat minPx = leftPad + panelW * 0.5;
     CGFloat maxPx = b.size.width - rightPad - panelW * 0.5;
     CGFloat px = (maxPx > minPx) ? fmin(fmax(cx, minPx), maxPx) : (b.size.width * 0.5);
@@ -603,18 +621,17 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
 }
 
 - (void)applyLiveMetalHudPropertyToViews:(NSArray<UIView*>*)metalViews {
-    SEL setHudSel = NSSelectorFromString(@"setDeveloperHUDProperties:");
-    NSDictionary* props = @{@"mode": self.mtlHudEnabled ? @"default" : @"disabled"};
-    for (UIView* mv in metalViews) {
-        CAMetalLayer* layer = (CAMetalLayer*)mv.layer;
-        if (layer && [layer respondsToSelector:setHudSel]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(layer, setHudSel, props);
-        }
+    (void)metalViews;
+    if (self.attachedWindow) {
+        narutoApplyMetalHudToLayerTree(self.attachedWindow.layer, self.mtlHudEnabled);
     }
 }
 
 - (void)onPillTap:(UITapGestureRecognizer*)gr {
     (void)gr;
+    if (self.attachedWindow && self.overlayView && self.attachedWindow.subviews.lastObject != self.overlayView) {
+        [self.attachedWindow bringSubviewToFront:self.overlayView];
+    }
     self.panelExpanded = !self.panelExpanded;
     self.panelView.hidden = !self.panelExpanded;
     [self layoutOverlay];
@@ -653,6 +670,7 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
     (void)sender;
     self.fpsEnabled = !self.fpsEnabled;
     [self syncFpsCaptureFlag];
+    [self rescheduleTimer];
     [self saveState];
     [self refreshButtons];
     if (!self.fpsEnabled) {
@@ -685,6 +703,9 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
 - (void)onToggleMtlHud:(UIButton*)sender {
     (void)sender;
     self.mtlHudEnabled = !self.mtlHudEnabled;
+    NSUserDefaults* ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:self.mtlHudEnabled forKey:@"MetalHudEnabled"];
+    [ud setBool:self.mtlHudEnabled forKey:@"MetalHUDEnabled"];
     if (self.mtlHudEnabled) {
         setenv("MTL_HUD_ENABLED", "1", 1);
     } else {
@@ -705,6 +726,8 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
     (void)timer;
     if (!self.attachedWindow || !self.overlayView || self.overlayView.superview != self.attachedWindow || !self.metalViewsSynced) {
         [self ensureAttached];
+    } else if (self.attachedWindow.subviews.lastObject != self.overlayView) {
+        [self.attachedWindow bringSubviewToFront:self.overlayView];
     }
 
     if (!self.fpsEnabled || !self.pillLabel) return;
@@ -726,11 +749,10 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
     if (dt > 0.05 && frames > 0) {
         const double fps = static_cast<double>(frames) / dt;
         const double avgMs = (dt * 1000.0) / static_cast<double>(frames);
-        const uint32_t ramMB = narutoCurrentMemoryMB();
         NSString* therm = narutoThermalShort();
         const double worstMs = (maxUs > 0) ? (static_cast<double>(maxUs) / 1000.0) : avgMs;
-        self.pillLabel.text = [NSString stringWithFormat:@"%2.0f FPS %.1f(%.0f)ms %uM %@",
-                               fps, avgMs, worstMs, ramMB, therm];
+        self.pillLabel.text = [NSString stringWithFormat:@"%2.0f FPS %.1f(%.0f)ms %@",
+                               fps, avgMs, worstMs, therm];
         if (fps >= 55.0) {
             self.pillLabel.textColor = [UIColor colorWithRed:0.42 green:0.96 blue:0.55 alpha:1.0];
         } else if (fps >= 35.0) {
@@ -739,8 +761,7 @@ static void narutoCollectMetalViews(UIView* root, NSMutableArray<UIView*>* outVi
             self.pillLabel.textColor = [UIColor colorWithRed:1.0 green:0.42 blue:0.40 alpha:1.0];
         }
     } else {
-        const uint32_t ramMB = narutoCurrentMemoryMB();
-        self.pillLabel.text = [NSString stringWithFormat:@"-- FPS | %uM %@", ramMB, narutoThermalShort()];
+        self.pillLabel.text = [NSString stringWithFormat:@"-- FPS | %@", narutoThermalShort()];
         self.pillLabel.textColor = [UIColor colorWithWhite:0.80 alpha:1.0];
     }
 }

@@ -621,7 +621,8 @@ def main():
     host_compress, host_smolv = build_host_shader_tools(gen, ccache_flags, args.jobs)
 
     # 2. Применяем iOS-патчи только после сборки хостовых инструментов
-    apply_ios_patches(ROOT, PC, SDK, PLUME)
+    patch_info = apply_ios_patches(ROOT, PC, SDK, PLUME) or {}
+    perf_off = bool(patch_info.get('perf_counters_stubbed', False))
 
     # 3. TARGET (iOS ARM64 / A19)
     use_full_lto = (not args.fast_dev) and (
@@ -638,18 +639,22 @@ def main():
         print(f'[BUILD MODE] --full-lto enabled: -O3 -flto=full -mcpu={best_cpu} -fno-stack-protector', flush=True)
         opt_c = (
             f'-O3 -flto=full -mcpu={best_cpu} -fomit-frame-pointer '
-            '-fno-stack-protector -fno-math-errno -fno-trapping-math '
+            '-fno-stack-protector -fno-semantic-interposition '
+            '-fno-math-errno -fno-trapping-math '
             '-ffunction-sections -fdata-sections -DNDEBUG'
         )
         link_flags = f'-flto=full -O3 -mcpu={best_cpu} -Wl,-dead_strip'
     else:
         opt_c = (
             f'-O3 -flto=thin -mcpu={best_cpu} -fomit-frame-pointer '
-            '-fno-stack-protector -fno-math-errno -fno-trapping-math '
+            '-fno-stack-protector -fno-semantic-interposition '
+            '-fno-math-errno -fno-trapping-math '
             '-ffunction-sections -fdata-sections -DNDEBUG'
         )
         link_flags = f'-flto=thin -O3 -mcpu={best_cpu} -Wl,-dead_strip'
-    opt_cxx = f'{opt_c} -fvisibility-inlines-hidden'
+    perf_define = ' -DNARUTO_IOS_PERF_STUB=1' if perf_off else ''
+    opt_cxx = f'{opt_c} -fvisibility-inlines-hidden{perf_define}'
+    print(f'[A19 OPT] REXGLUE_ENABLE_PERF_COUNTERS={"OFF (zero-overhead stub)" if perf_off else "ON (fallback)"}', flush=True)
     sdk_ios_install = BUILD / 'sdk-ios-install'
     ios_flags = [
         '-DCMAKE_SYSTEM_NAME=iOS',
@@ -674,8 +679,9 @@ def main():
     h_sdk = hashlib.sha256()
     h_sdk.update((ROOT / 'ios_patcher.py').read_bytes())
     h_sdk.update(best_cpu.encode())
-    h_sdk.update(b'perf_v9_a19_max100')
+    h_sdk.update(b'perf_v12_a19_max100')
     h_sdk.update(b'fast_dev' if args.fast_dev else (b'full_lto' if use_full_lto else b'thin_lto'))
+    h_sdk.update(b'perf_off' if perf_off else b'perf_on')
     h_sdk.update(ENV.get('DEVELOPER_DIR', '').encode())
     h_sdk.update(sources['sdk']['commit'].encode())
     sdk_sig = h_sdk.hexdigest()
@@ -692,7 +698,8 @@ def main():
             *ios_flags, f'-DCMAKE_INSTALL_PREFIX={sdk_ios_install}',
             f'-DCPM_SOURCE_CACHE={BUILD / "dependencies"}', '-DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON',
             '-DREXGLUE_BUILD_TOOLS=OFF', '-DREXGLUE_ENABLE_TRACY=OFF',
-            '-DREXGLUE_ENABLE_FIDELITYFX=OFF', '-DREXGLUE_ENABLE_PERF_COUNTERS=ON')
+            '-DREXGLUE_ENABLE_FIDELITYFX=OFF',
+            f'-DREXGLUE_ENABLE_PERF_COUNTERS={"OFF" if perf_off else "ON"}')
         run('cmake', '--build', BUILD / 'sdk-ios', '--target', 'install', '--parallel', args.jobs, *ninja_keep)
         sdk_stamp.write_text(sdk_sig)
 

@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <pthread.h>
 #include <unistd.h>
 
 static void ensure_dir(const char *path) {
@@ -56,16 +57,17 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
         FILE *tmpl = fopen(env_path, "w");
         if (tmpl) {
             fputs(
-                "# Hot-reload performance & debug overrides for Naruto Rise iOS (A19 v10 Final)\n"
+                "# Hot-reload performance & debug overrides for Naruto Rise iOS (A19 v12 MAX100)\n"
                 "# Remove '#' from any line and relaunch in LiveContainer (no IPA rebuild needed):\n"
                 "# NARUTO_IOS_METAL_SCALE=2.0   # 1.5=cold/ultra-stable, 2.0=default sharp 60fps, 3.0=native 3K\n"
+                "# NARUTO_IOS_VSYNC=1           # set 1 to force FIFO VSync (default 0 = IMMEDIATE + 60fps cap)\n"
                 "# MTL_HUD_ENABLED=1\n"
+                "# MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=0   # set 0 if any stutter/glitch (default 1)\n"
+                "# MVK_CONFIG_FULL_IMAGE_VIEW_SWIZZLE=1         # set 1 if any color/icon looks swapped (default 0, HW swizzle)\n"
+                "# MVK_CONFIG_FAST_MATH_ENABLED=2               # set 2 if any shadow glitch occurs (default 1)\n"
                 "# MVK_CONFIG_USE_MTLHEAP=2\n"
-                "# MVK_CONFIG_FAST_MATH_ENABLED=2   # set 2 if any shadow glitch occurs (default is 1)\n"
-                "# SDL_AUDIO_CATEGORY=playback    # uncomment only if you want audio with iPhone Silent switch ON\n"
+                "# SDL_AUDIO_CATEGORY=playback                  # uncomment for audio with iPhone Silent switch ON\n"
                 "# MVK_CONFIG_LOG_LEVEL=1\n"
-                "# MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=0\n"
-                "# MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=1   # test lower submit latency (default 0)\n"
                 "# CLEAR_PIPELINE_CACHE=1\n"
                 "# RESET_TOML=1\n",
                 tmpl
@@ -126,9 +128,9 @@ static void write_a19_default_toml(const char *cfg_path, const char *user_dir,
         "native_backend = \"vulkan\"\n"
         "fps_limit = 60\n"
         "frame_rate = 60\n"
-        "vsync = true\n"
+        "vsync = false\n"
         "triple_buffering = true\n"
-        "max_frame_latency = 2\n"
+        "max_frame_latency = 3\n"
         "skip_intro_videos = true\n"
         "resolution_scale = 1\n"
         "log_level = \"error\"\n"
@@ -139,6 +141,7 @@ static void write_a19_default_toml(const char *cfg_path, const char *user_dir,
 
 __attribute__((constructor(101)))
 static void naruto_ios_a19_bootstrap(void) {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     /* 1. Максимальный профиль MoltenVK под Apple A19:
      *    - USE_METAL_ARGUMENT_BUFFERS = 1: обязателен для 32-сэмплерного descriptor indexing
      *    - USE_MTLHEAP = 2: placement MTLHeap снижает оверхед аллокаций на unified RAM A19
@@ -149,10 +152,10 @@ static void naruto_ios_a19_bootstrap(void) {
     setenv("MVK_CONFIG_USE_MTLHEAP", "2", 1);
     setenv("MVK_CONFIG_USE_COMMAND_POOLING", "1", 1);
     setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0", 1);
-    setenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS", "0", 1);
+    setenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS", "1", 1);
     setenv("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1", 1);
     setenv("MVK_CONFIG_FAST_MATH_ENABLED", "1", 1);
-    setenv("MVK_CONFIG_FULL_IMAGE_VIEW_SWIZZLE", "1", 1);
+    setenv("MVK_CONFIG_FULL_IMAGE_VIEW_SWIZZLE", "0", 1);
     setenv("MVK_CONFIG_PERFORMANCE_TRACKING", "0", 1);
     setenv("MVK_CONFIG_LOG_LEVEL", "0", 1);
     setenv("MVK_CONFIG_DEBUG", "0", 1);
@@ -194,13 +197,13 @@ static void naruto_ios_a19_bootstrap(void) {
     snprintf(cache_dir, sizeof(cache_dir), "%s/cache", user_dir);
     snprintf(logs_dir, sizeof(logs_dir), "%s/logs", user_dir);
     snprintf(cfg_path, sizeof(cfg_path), "%s/narutorise.toml", user_dir);
-    snprintf(cfg_stamp, sizeof(cfg_stamp), "%s/.a19_toml_v7", user_dir);
+    snprintf(cfg_stamp, sizeof(cfg_stamp), "%s/.a19_toml_v9", user_dir);
     snprintf(loc_path, sizeof(loc_path), "%s/data_location.json", docs);
     snprintf(toggles_path, sizeof(toggles_path), "%s/ios_toggles.cfg", user_dir);
     snprintf(env_path, sizeof(env_path), "%s/ios_env.txt", user_dir);
     snprintf(stdio_log, sizeof(stdio_log), "%s/ios_stdio.log", logs_dir);
     snprintf(pipe_cache, sizeof(pipe_cache), "%s/native-vulkan-pipelines.bin", cache_dir);
-    snprintf(pipe_stamp, sizeof(pipe_stamp), "%s/.mvk_argbuf_v1", cache_dir);
+    snprintf(pipe_stamp, sizeof(pipe_stamp), "%s/.mvk_a19_v12", cache_dir);
 
     ensure_dir(docs);
     ensure_dir(game_dir);
@@ -218,7 +221,7 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         setvbuf(stdout, NULL, _IOLBF, 0);
         setvbuf(stderr, NULL, _IOLBF, 0);
-        fprintf(stderr, "[ios_bootstrap] v11-max100 mvk_argbuf=1 mtlheap=2 cmd_pool=1 fast_math=1 log_level=0 metal_scale_cap=2.0\n");
+        fprintf(stderr, "[ios_bootstrap] v12.0-max100 qos=UI vsync=false lat=3 prefill=1 hw_swiz=1 argbuf=1 mtlheap=2 cmd_pool=1 fast_math=1\n");
     }
 
     /* 5. Одноразовый сброс старого кеша пайплайнов от сборки с argbuf=0 */
@@ -228,7 +231,7 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         FILE *st = fopen(pipe_stamp, "w");
         if (st) {
-            fputs("argbuf=1\n", st);
+            fputs("v12_prefill1_hwswiz\n", st);
             fclose(st);
         }
     }
@@ -253,9 +256,9 @@ static void naruto_ios_a19_bootstrap(void) {
         write_a19_default_toml(cfg_path, user_dir, cache_dir, game_dir);
         FILE *cs = fopen(cfg_stamp, "w");
         if (cs) {
-            fputs("v7\n", cs);
+            fputs("v9\n", cs);
             fclose(cs);
         }
-        fprintf(stderr, "[ios_bootstrap] Wrote A19 v10 default narutorise.toml (triple_buffering=true, max_frame_latency=2, log_level=error)\n");
+        fprintf(stderr, "[ios_bootstrap] Wrote A19 v12.0 default narutorise.toml (vsync=false, fps_limit=60, triple_buffering=true, max_frame_latency=3)\n");
     }
 }

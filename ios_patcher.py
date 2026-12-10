@@ -97,7 +97,9 @@ PLUME_IOS_UIKIT_IMPL = r'''
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -186,6 +188,14 @@ namespace plume {
                                std::lround(bounds.size.height * scale));
         if (px.width > 0 && px.height > 0) {
             layer.drawableSize = px;
+        }
+        const char* envHud = std::getenv("MTL_HUD_ENABLED");
+        if (envHud && envHud[0] == '1') {
+            SEL setHudSel = NSSelectorFromString(@"setDeveloperHUDProperties:");
+            if ([layer respondsToSelector:setHudSel]) {
+                NSDictionary* props = @{@"mode": @"default"};
+                ((void (*)(id, SEL, id))objc_msgSend)(layer, setHudSel, props);
+            }
         }
     }
 
@@ -477,7 +487,47 @@ void (*g_iosGpuWaitIdleFn)(void*) = nullptr;
 void* g_iosGpuWaitIdleCtx = nullptr;
 thread_local int g_iosGpuEnterDepth = 0;
 
+static void narutoIOSControlAudioForBackground(bool pause) {
+    // 1. Pause/Resume all tracked SDL3 logical & physical audio devices via dlsym (zero link coupling)
+    using SdlAudioPauseFn = void (*)(bool);
+    static SdlAudioPauseFn sdlPauseFn = nullptr;
+    if (!sdlPauseFn) {
+        sdlPauseFn = reinterpret_cast<SdlAudioPauseFn>(dlsym(RTLD_DEFAULT, "naruto_ios_pause_sdl_audio"));
+    }
+    if (sdlPauseFn) {
+        sdlPauseFn(pause);
+    }
+
+    // 2. Dynamically deactivate/reactivate AVAudioSession (works without linking AVFAudio)
+    Class avCls = NSClassFromString(@"AVAudioSession");
+    if (!avCls) return;
+    SEL sharedSel = NSSelectorFromString(@"sharedInstance");
+    if (![avCls respondsToSelector:sharedSel]) return;
+    id session = ((id (*)(id, SEL))objc_msgSend)(avCls, sharedSel);
+    if (!session) return;
+
+    NSError* err = nil;
+    if (pause) {
+        SEL setActiveOptsSel = NSSelectorFromString(@"setActive:withOptions:error:");
+        if ([session respondsToSelector:setActiveOptsSel]) {
+            ((BOOL (*)(id, SEL, BOOL, NSUInteger, NSError**))objc_msgSend)(
+                session, setActiveOptsSel, NO, (NSUInteger)1 /* NotifyOthersOnDeactivation */, &err);
+        } else {
+            SEL setActiveSel = NSSelectorFromString(@"setActive:error:");
+            if ([session respondsToSelector:setActiveSel]) {
+                ((BOOL (*)(id, SEL, BOOL, NSError**))objc_msgSend)(session, setActiveSel, NO, &err);
+            }
+        }
+    } else {
+        SEL setActiveSel = NSSelectorFromString(@"setActive:error:");
+        if ([session respondsToSelector:setActiveSel]) {
+            ((BOOL (*)(id, SEL, BOOL, NSError**))objc_msgSend)(session, setActiveSel, YES, &err);
+        }
+    }
+}
+
 static void narutoIOSPauseGpu(const char* reason, bool drainDevice) {
+    narutoIOSControlAudioForBackground(true);
     pthread_mutex_lock(&g_iosGpuMtx);
     const bool wasPaused = g_iosGpuPaused.exchange(true, std::memory_order_seq_cst);
     g_iosGpuPauseEpoch.fetch_add(1, std::memory_order_seq_cst);
@@ -526,6 +576,7 @@ static void narutoIOSResumeGpu(const char* reason) {
     pthread_cond_broadcast(&g_iosGpuResumeCond);
     pthread_mutex_unlock(&g_iosGpuMtx);
 
+    narutoIOSControlAudioForBackground(false);
     if (wasPaused) {
         fprintf(stderr, "[ios_lifecycle] GPU RESUMED (%s)\n", reason);
     }
@@ -607,8 +658,8 @@ extern "C" void naruto_ios_gpu_enter(void) {
     }
 
     // Lock-free fast path during normal gameplay: zero mutex, zero ObjC, zero syscalls
-    g_iosGpuActiveOps.fetch_add(1, std::memory_order_seq_cst);
-    if (__builtin_expect(!g_iosGpuPaused.load(std::memory_order_seq_cst), 1)) {
+    g_iosGpuActiveOps.fetch_add(1, std::memory_order_acq_rel);
+    if (__builtin_expect(!g_iosGpuPaused.load(std::memory_order_acquire), 1)) {
         return;
     }
 
@@ -637,8 +688,8 @@ extern "C" void naruto_ios_gpu_leave(void) {
         g_iosGpuEnterDepth = 0;
         return;
     }
-    const int prev = g_iosGpuActiveOps.fetch_sub(1, std::memory_order_seq_cst);
-    if (__builtin_expect(prev <= 1 && g_iosGpuWaiterActive.load(std::memory_order_seq_cst), 0)) {
+    const int prev = g_iosGpuActiveOps.fetch_sub(1, std::memory_order_acq_rel);
+    if (__builtin_expect(prev <= 1 && g_iosGpuWaiterActive.load(std::memory_order_acquire), 0)) {
         pthread_mutex_lock(&g_iosGpuMtx);
         pthread_cond_broadcast(&g_iosGpuIdleCond);
         pthread_mutex_unlock(&g_iosGpuMtx);
@@ -708,6 +759,30 @@ extern "C" __attribute__((visibility("default"), used)) void naruto_ios_consume_
     const uint32_t m = g_iosVkMaxFrameUs.exchange(0, std::memory_order_relaxed);
     if (outFrames) *outFrames = f;
     if (outMaxUs) *outMaxUs = m;
+}
+extern "C" __attribute__((visibility("default"), used)) void naruto_ios_get_target_metal_scale(
+    float* outEffectiveScale, float* outNativeScale) {
+    CGFloat native = [[UIScreen mainScreen] nativeScale];
+    if (native <= 0.0) native = 1.0;
+    CGFloat eff = narutoEffectiveMetalScale(native);
+    if (outEffectiveScale) *outEffectiveScale = static_cast<float>(eff);
+    if (outNativeScale) *outNativeScale = static_cast<float>(native);
+}
+
+extern "C" __attribute__((visibility("default"), used)) void naruto_ios_get_target_swapchain_info(
+    uint32_t* outWidth, uint32_t* outHeight, float* outEffectiveScale, float* outNativeScale) {
+    CGRect bounds = [[UIScreen mainScreen] bounds];
+    CGFloat native = [[UIScreen mainScreen] nativeScale];
+    if (native <= 0.0) native = 1.0;
+    CGFloat eff = narutoEffectiveMetalScale(native);
+    CGFloat lw = std::max(bounds.size.width, bounds.size.height);
+    CGFloat lh = std::min(bounds.size.width, bounds.size.height);
+    uint32_t tw = static_cast<uint32_t>(std::max<long>(320L, std::lround(lw * eff)));
+    uint32_t th = static_cast<uint32_t>(std::max<long>(240L, std::lround(lh * eff)));
+    if (outWidth) *outWidth = tw;
+    if (outHeight) *outHeight = th;
+    if (outEffectiveScale) *outEffectiveScale = static_cast<float>(eff);
+    if (outNativeScale) *outNativeScale = static_cast<float>(native);
 }
 '''
 
@@ -1058,7 +1133,8 @@ def patch_platform_posix(pc: Path):
                 '#include <TargetConditionals.h>\n'
                 '#include <mach-o/dyld.h>\n'
                 '#include <cstdio>\n'
-                '#include <cstring>\n'
+                '#include <cstdlib>\n'
+            '#include <cstring>\n'
                 '#endif\n'
             )
             text = prefix + text
@@ -1335,7 +1411,7 @@ def patch_plume(pc: Path, plume: Path):
             '\n#endif\n'
         )
 
-    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V14')
+    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V16')
 
 
 def patch_volk_ios(plume: Path):
@@ -2033,6 +2109,7 @@ def patch_plume_fps_hook(plume: Path):
             'extern "C" bool naruto_ios_gpu_is_paused(void);\n'
             'extern "C" uint64_t naruto_ios_gpu_pause_epoch(void);\n'
             'extern "C" void naruto_ios_note_frame_present(void);\n'
+            'extern "C" void naruto_ios_get_target_swapchain_info(uint32_t* outW, uint32_t* outH, float* outEffectiveScale, float* outNativeScale);\n'
             'namespace {\n'
             'struct NarutoIOSVkDeviceEntry {\n'
             '  VkDevice dev;\n'
@@ -2182,7 +2259,7 @@ def patch_plume_fps_hook(plume: Path):
             'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkAcquireNextImageKHR(\n'
             '    VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,\n'
             '    VkSemaphore semaphore, VkFence fence, uint32_t* pImageIndex) {\n'
-            '  naruto_ios_gpu_wait_if_paused();\n'
+            '  if (__builtin_expect(naruto_ios_gpu_is_paused(), 0)) naruto_ios_gpu_wait_if_paused();\n'
             '  auto fn = g_real_vkAcquireNextImageKHR.load(std::memory_order_acquire);\n'
             '  return fn ? fn(device, swapchain, timeout, semaphore, fence, pImageIndex) : VK_ERROR_DEVICE_LOST;\n'
             '}\n'
@@ -2191,7 +2268,56 @@ def patch_plume_fps_hook(plume: Path):
             '    const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain) {\n'
             '  naruto_ios_gpu_enter();\n'
             '  auto fn = g_real_vkCreateSwapchainKHR.load(std::memory_order_acquire);\n'
-            '  VkResult r = fn ? fn(device, pCreateInfo, pAllocator, pSwapchain) : VK_ERROR_DEVICE_LOST;\n'
+            '  if (!fn) { naruto_ios_gpu_leave(); return VK_ERROR_DEVICE_LOST; }\n'
+            '  VkSwapchainCreateInfoKHR modCi;\n'
+            '  const VkSwapchainCreateInfoKHR* useCi = pCreateInfo;\n'
+            '  bool modifiedModeOrImgs = false;\n'
+            '  uint32_t targetW = 0, targetH = 0;\n'
+            '  float effScale = 2.0f, nativeScale = 3.0f;\n'
+            '  if (pCreateInfo) {\n'
+            '    modCi = *pCreateInfo;\n'
+            '    naruto_ios_get_target_swapchain_info(&targetW, &targetH, &effScale, &nativeScale);\n'
+            '    if (targetW >= 320u && targetH >= 240u && effScale < nativeScale - 0.05f) {\n'
+            '      const bool isLandscape = (modCi.imageExtent.width >= modCi.imageExtent.height);\n'
+            '      const uint32_t maxW = isLandscape ? targetW : targetH;\n'
+            '      const uint32_t maxH = isLandscape ? targetH : targetW;\n'
+            '      if (modCi.imageExtent.width > maxW + 16u || modCi.imageExtent.height > maxH + 16u) {\n'
+            '        modCi.imageExtent.width = maxW;\n'
+            '        modCi.imageExtent.height = maxH;\n'
+            '        useCi = &modCi;\n'
+            '      }\n'
+            '    }\n'
+            '    const char* envVsync = std::getenv("NARUTO_IOS_VSYNC");\n'
+            '    const bool forceVsync = (envVsync && envVsync[0] == \'1\');\n'
+            '    if (!forceVsync && modCi.presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR) {\n'
+            '      modCi.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;\n'
+            '      modifiedModeOrImgs = true;\n'
+            '      useCi = &modCi;\n'
+            '    }\n'
+            '    if (modCi.minImageCount < 3u) {\n'
+            '      modCi.minImageCount = 3u;\n'
+            '      modifiedModeOrImgs = true;\n'
+            '      useCi = &modCi;\n'
+            '    }\n'
+            '    std::fprintf(stderr, "[ios_swapchain] create %ux%u (req=%ux%u, scale=%.2f/%.2f, mode=%d->%d, imgs=%u->%u)\\n",\n'
+            '                 useCi->imageExtent.width, useCi->imageExtent.height,\n'
+            '                 pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,\n'
+            '                 effScale, nativeScale,\n'
+            '                 static_cast<int>(pCreateInfo->presentMode), static_cast<int>(useCi->presentMode),\n'
+            '                 pCreateInfo->minImageCount, useCi->minImageCount);\n'
+            '  }\n'
+            '  VkResult r = fn(device, useCi, pAllocator, pSwapchain);\n'
+            '  if (r != VK_SUCCESS && pCreateInfo && modifiedModeOrImgs) {\n'
+            '    std::fprintf(stderr, "[ios_swapchain] IMMEDIATE/3buf rejected (r=%d), falling back to requested mode=%d imgs=%u\\n",\n'
+            '                 static_cast<int>(r), static_cast<int>(pCreateInfo->presentMode), pCreateInfo->minImageCount);\n'
+            '    modCi.presentMode = pCreateInfo->presentMode;\n'
+            '    modCi.minImageCount = pCreateInfo->minImageCount;\n'
+            '    r = fn(device, &modCi, pAllocator, pSwapchain);\n'
+            '  }\n'
+            '  if (r != VK_SUCCESS && pCreateInfo && useCi != pCreateInfo) {\n'
+            '    std::fprintf(stderr, "[ios_swapchain] scaled extent rejected (r=%d), retrying untouched createInfo\\n", static_cast<int>(r));\n'
+            '    r = fn(device, pCreateInfo, pAllocator, pSwapchain);\n'
+            '  }\n'
             '  naruto_ios_gpu_leave();\n'
             '  return r;\n'
             '}\n'
@@ -2244,12 +2370,12 @@ def patch_plume_fps_hook(plume: Path):
             '}\n'
             '#endif\n'
             'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkGetFenceStatus(VkDevice device, VkFence fence) {\n'
-            '  naruto_ios_gpu_wait_if_paused();\n'
+            '  if (__builtin_expect(naruto_ios_gpu_is_paused(), 0)) naruto_ios_gpu_wait_if_paused();\n'
             '  auto fn = g_real_vkGetFenceStatus.load(std::memory_order_acquire);\n'
             '  return fn ? fn(device, fence) : VK_ERROR_DEVICE_LOST;\n'
             '}\n'
             'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkQueueWaitIdle(VkQueue queue) {\n'
-            '  naruto_ios_gpu_wait_if_paused();\n'
+            '  if (__builtin_expect(naruto_ios_gpu_is_paused(), 0)) naruto_ios_gpu_wait_if_paused();\n'
             '  auto fn = g_real_vkQueueWaitIdle.load(std::memory_order_acquire);\n'
             '  return fn ? fn(queue) : VK_ERROR_DEVICE_LOST;\n'
             '}\n'
@@ -2363,7 +2489,7 @@ def patch_plume_fps_hook(plume: Path):
         )
         return text[:m.start()] + bridge + text[m.start():]
 
-    patch_file(target, transform, tag='PLUME_LIFECYCLE_AND_FPS_V6', quiet_miss=True)
+    patch_file(target, transform, tag='PLUME_LIFECYCLE_AND_FPS_V8', quiet_miss=True)
 
 
 def patch_app_vulkan_proxy(pc: Path):
@@ -2440,8 +2566,318 @@ def hook_ios_perf_hud(root: Path, pc: Path):
     patch_file(cmakelists, transform, tag='IOS_PERF_HUD_V1', is_cmake=True)
 
 
-def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path):
-    print('[PATCH] Applying iOS + Apple A19 patches...', flush=True)
+
+def patch_ios_sdl_audio_hook(pc: Path, sdk: Path):
+    """Tracks every SDL3 logical audio device opened in SDK/app via dlsym so backgrounding silences audio immediately."""
+    open_dev_re = re.compile(r'(?<![\w.>:])SDL_OpenAudioDevice\s*\(')
+    open_stream_re = re.compile(r'(?<![\w.>:])SDL_OpenAudioDeviceStream\s*\(')
+    close_dev_re = re.compile(r'(?<![\w.>:])SDL_CloseAudioDevice\s*\(')
+
+    audio_shim = (
+        '#if defined(__APPLE__)\n'
+        '#include <TargetConditionals.h>\n'
+        '#if TARGET_OS_IPHONE\n'
+        '#include <SDL3/SDL_audio.h>\n'
+        '#include <dlfcn.h>\n'
+        '#include <cstdint>\n'
+        'static inline SDL_AudioDeviceID naruto_ios_open_audio_dev(\n'
+        '    SDL_AudioDeviceID devid, const SDL_AudioSpec* spec) {\n'
+        '  SDL_AudioDeviceID opened = SDL_OpenAudioDevice(devid, spec);\n'
+        '  if (opened != 0) {\n'
+        '    using RegFn = void (*)(uint32_t);\n'
+        '    static RegFn fn = reinterpret_cast<RegFn>(dlsym(RTLD_DEFAULT, "naruto_ios_register_sdl_audio_dev"));\n'
+        '    if (fn) fn(static_cast<uint32_t>(opened));\n'
+        '  }\n'
+        '  return opened;\n'
+        '}\n'
+        'static inline SDL_AudioStream* naruto_ios_open_audio_stream(\n'
+        '    SDL_AudioDeviceID devid, const SDL_AudioSpec* spec,\n'
+        '    SDL_AudioStreamCallback callback, void* userdata) {\n'
+        '  SDL_AudioStream* stream = SDL_OpenAudioDeviceStream(devid, spec, callback, userdata);\n'
+        '  if (stream) {\n'
+        '    SDL_AudioDeviceID opened = SDL_GetAudioStreamDevice(stream);\n'
+        '    if (opened != 0) {\n'
+        '      using RegFn = void (*)(uint32_t);\n'
+        '      static RegFn fn = reinterpret_cast<RegFn>(dlsym(RTLD_DEFAULT, "naruto_ios_register_sdl_audio_dev"));\n'
+        '      if (fn) fn(static_cast<uint32_t>(opened));\n'
+        '    }\n'
+        '  }\n'
+        '  return stream;\n'
+        '}\n'
+        'static inline void naruto_ios_close_audio_dev(SDL_AudioDeviceID devid) {\n'
+        '  if (devid != 0) {\n'
+        '    using UnregFn = void (*)(uint32_t);\n'
+        '    static UnregFn fn = reinterpret_cast<UnregFn>(dlsym(RTLD_DEFAULT, "naruto_ios_unregister_sdl_audio_dev"));\n'
+        '    if (fn) fn(static_cast<uint32_t>(devid));\n'
+        '  }\n'
+        '  SDL_CloseAudioDevice(devid);\n'
+        '}\n'
+        '#endif\n'
+        '#endif\n'
+    )
+
+    for base in (sdk / 'src', pc / 'app/src'):
+        for p in iter_source_files(base):
+            if p.suffix.lower() not in ('.cpp', '.cc', '.cxx', '.mm'):
+                continue
+            if p.name in ('ios_vpad.mm', 'ios_perf_hud.mm'):
+                continue
+            raw = p.read_text(errors='replace')
+            has_open = bool(open_dev_re.search(raw))
+            has_stream = bool(open_stream_re.search(raw))
+            has_close = bool(close_dev_re.search(raw))
+            if not (has_open or has_stream or has_close):
+                continue
+
+            def transform(text: str) -> str:
+                updated = text
+                any_changed = False
+                if has_open:
+                    updated, ch = _replace_code_lines(updated, open_dev_re, lambda _: 'naruto_ios_open_audio_dev(')
+                    any_changed = any_changed or ch
+                if has_stream:
+                    updated, ch = _replace_code_lines(updated, open_stream_re, lambda _: 'naruto_ios_open_audio_stream(')
+                    any_changed = any_changed or ch
+                if has_close:
+                    updated, ch = _replace_code_lines(updated, close_dev_re, lambda _: 'naruto_ios_close_audio_dev(')
+                    any_changed = any_changed or ch
+                if not any_changed:
+                    return text
+                return (
+                    audio_shim
+                    + '#if !(defined(__APPLE__) && TARGET_OS_IPHONE)\n'
+                    + '#define naruto_ios_open_audio_dev SDL_OpenAudioDevice\n'
+                    + '#define naruto_ios_open_audio_stream SDL_OpenAudioDeviceStream\n'
+                    + '#define naruto_ios_close_audio_dev SDL_CloseAudioDevice\n'
+                    + '#endif\n'
+                    + updated
+                )
+
+            patch_file(p, transform, tag='IOS_SDL_AUDIO_LIFECYCLE_V1', quiet_miss=True)
+
+
+def patch_sdk_thread_qos(pc: Path, sdk: Path):
+    """Boosts ALL Xbox 360 guest CPU / render / audio threads to QOS_CLASS_USER_INTERACTIVE on iOS so A19 keeps them on P-cores even when WARM."""
+    qos_re = re.compile(r'\bQOS_CLASS_DEFAULT\b')
+    pthread_create_re = re.compile(r'(?<![\w.>:])(?:::)?pthread_create\s*\(')
+    pthread_setname_re = re.compile(r'(?<![\w.>:])(?:::)?pthread_setname_np\s*\(')
+
+    pthread_create_shim = (
+        '#if defined(__APPLE__)\n'
+        '#include <TargetConditionals.h>\n'
+        '#if TARGET_OS_IPHONE\n'
+        '#include <pthread.h>\n'
+        'struct NarutoIOSPthreadTramp {\n'
+        '  void* (*fn)(void*);\n'
+        '  void* arg;\n'
+        '};\n'
+        'static void* naruto_ios_pthread_entry(void* raw) {\n'
+        '  auto* t = static_cast<NarutoIOSPthreadTramp*>(raw);\n'
+        '  auto fn = t->fn;\n'
+        '  void* arg = t->arg;\n'
+        '  delete t;\n'
+        '  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);\n'
+        '  return fn(arg);\n'
+        '}\n'
+        'static inline int naruto_ios_pthread_create(\n'
+        '    pthread_t* thread, const pthread_attr_t* attr,\n'
+        '    void* (*start_routine)(void*), void* arg) {\n'
+        '  auto* t = new NarutoIOSPthreadTramp{start_routine, arg};\n'
+        '  int rc = pthread_create(thread, attr, &naruto_ios_pthread_entry, t);\n'
+        '  if (rc != 0) delete t;\n'
+        '  return rc;\n'
+        '}\n'
+        '#else\n'
+        '#define naruto_ios_pthread_create pthread_create\n'
+        '#endif\n'
+        '#else\n'
+        '#define naruto_ios_pthread_create pthread_create\n'
+        '#endif\n'
+    )
+
+    pthread_setname_shim = (
+        '#if defined(__APPLE__)\n'
+        '#include <TargetConditionals.h>\n'
+        '#if TARGET_OS_IPHONE\n'
+        '#include <pthread.h>\n'
+        '#include <cstring>\n'
+        'static inline bool naruto_ios_is_low_prio_thread_name(const char* name) {\n'
+        '  if (!name) return false;\n'
+        '  return std::strstr(name, "shader") || std::strstr(name, "Shader") ||\n'
+        '         std::strstr(name, "cache")  || std::strstr(name, "Cache")  ||\n'
+        '         std::strstr(name, "log")    || std::strstr(name, "Log");\n'
+        '}\n'
+        'static inline int naruto_ios_pthread_setname_np(const char* name) {\n'
+        '  if (!naruto_ios_is_low_prio_thread_name(name)) {\n'
+        '    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);\n'
+        '  }\n'
+        '  return pthread_setname_np(name);\n'
+        '}\n'
+        '#else\n'
+        '#define naruto_ios_pthread_setname_np pthread_setname_np\n'
+        '#endif\n'
+        '#else\n'
+        '#define naruto_ios_pthread_setname_np pthread_setname_np\n'
+        '#endif\n'
+    )
+
+    for base in (sdk / 'src', pc / 'app/src'):
+        for p in iter_source_files(base):
+            if p.suffix.lower() not in ('.cpp', '.cc', '.cxx', '.mm'):
+                continue
+            if p.name in ('ios_vpad.mm', 'ios_perf_hud.mm', 'plume_apple.mm'):
+                continue
+            raw = p.read_text(errors='replace')
+
+            if 'pthread_set_qos_class_self_np' in raw and 'QOS_CLASS_DEFAULT' in raw:
+                def transform_qos(t: str) -> str:
+                    hdr = (
+                        '#if defined(__APPLE__)\n#include <TargetConditionals.h>\n#endif\n'
+                        '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+                        '#define NARUTO_IOS_THREAD_QOS QOS_CLASS_USER_INTERACTIVE\n'
+                        '#else\n'
+                        '#define NARUTO_IOS_THREAD_QOS QOS_CLASS_DEFAULT\n'
+                        '#endif\n'
+                    )
+                    updated, ch = _replace_code_lines(t, qos_re, lambda _: 'NARUTO_IOS_THREAD_QOS')
+                    return (hdr + updated) if ch else t
+
+                patch_file(p, transform_qos, tag='SDK_THREAD_QOS_IOS_V1', quiet_miss=True)
+                raw = p.read_text(errors='replace')
+
+            has_pc = bool(pthread_create_re.search(raw))
+            has_sn = bool(pthread_setname_re.search(raw))
+            if has_pc or has_sn:
+                def transform_pthreads(t: str) -> str:
+                    hdrs = []
+                    updated = t
+                    any_ch = False
+                    if has_pc and 'naruto_ios_pthread_create' not in updated:
+                        updated, ch = _replace_code_lines(
+                            updated, pthread_create_re, lambda _: 'naruto_ios_pthread_create('
+                        )
+                        if ch:
+                            hdrs.append(pthread_create_shim)
+                            any_ch = True
+                    if has_sn and 'naruto_ios_pthread_setname_np' not in updated:
+                        updated, ch = _replace_code_lines(
+                            updated, pthread_setname_re, lambda _: 'naruto_ios_pthread_setname_np('
+                        )
+                        if ch:
+                            hdrs.append(pthread_setname_shim)
+                            any_ch = True
+                    return (''.join(hdrs) + updated) if any_ch else t
+
+                patch_file(p, transform_pthreads, tag='IOS_PTHREAD_QOS_BOOST_V1', quiet_miss=True)
+
+
+def patch_sdk_perf_counters_stub(pc: Path, sdk: Path) -> bool:
+    """Safely stubs rex::perf::* getters referenced by app/src when REXGLUE_ENABLE_PERF_COUNTERS=OFF.
+    Returns True ONLY if every referenced rex::perf::* symbol is cleanly stubbed (zero linker risk).
+    """
+    perf_call_re = re.compile(r'\brex::perf::([A-Za-z_]\w*)\s*\(')
+    referenced: set[str] = set()
+    for p in iter_source_files(pc / 'app/src'):
+        txt = p.read_text(errors='replace')
+        for m in perf_call_re.finditer(txt):
+            referenced.add(m.group(1))
+    if not referenced:
+        referenced.add('GetSnapshotCounter')
+    print(f'[PATCH][PERF] Referenced rex::perf functions in app/src: {sorted(referenced)}', flush=True)
+
+    # Search SDK headers for declarations of referenced functions
+    header_roots = [sdk / 'include', sdk / 'src']
+    headers: list[Path] = []
+    for root in header_roots:
+        if not root.is_dir():
+            continue
+        for p in root.rglob('*'):
+            if not p.is_file() or p.suffix.lower() not in ('.h', '.hh', '.hpp'):
+                continue
+            if any(part in ('thirdparty', 'third_party', '.git') for part in p.parts):
+                continue
+            txt = p.read_text(errors='replace')
+            if any(fn in txt for fn in referenced):
+                headers.append(p)
+
+    stubbed: set[str] = set()
+    for hp in headers:
+        raw = hp.read_text(errors='replace')
+        if 'NARUTO_IOS_A19_PERF_STUB_V1' in raw:
+            for fn in referenced:
+                if f'NARUTO_IOS_PERF_STUB' in raw and fn in raw:
+                    stubbed.add(fn)
+            continue
+
+        new_text = raw
+        file_changed = False
+        for fn in sorted(referenced):
+            if fn in stubbed:
+                continue
+            # Match a clean non-inline single-line or compact function declaration ending in ';'
+            decl_re = re.compile(
+                rf'^([ \t]*)((?:[\w:*&<>\[\], ]+?)\b{re.escape(fn)}\s*\([^;{{}}]*\)(?:\s*noexcept)?)\s*;([ \t]*)$',
+                re.MULTILINE,
+            )
+            m = decl_re.search(new_text)
+            if not m:
+                # Check if already inline in header (definition with '{')
+                inl_re = re.compile(rf'\binline\b[^;\n]*\b{re.escape(fn)}\s*\(')
+                if inl_re.search(new_text):
+                    stubbed.add(fn)
+                continue
+            indent, sig, trail = m.group(1), m.group(2).strip(), m.group(3)
+            # Refuse to stub reference-returning functions (cannot safely `return {}`)
+            ret_part = sig.split(fn, 1)[0].strip()
+            if ret_part.endswith('&') or 'operator' in ret_part:
+                print(f'[PATCH][PERF][SKIP] Ref/operator signature for {fn}: {sig}', flush=True)
+                continue
+            clean_sig = re.sub(r'\bextern\b\s*', '', sig)
+            clean_sig = re.sub(r'\bREX_[A-Z0-9_]*EXPORT[A-Z0-9_]*\b\s*', '', clean_sig)
+            if not re.search(r'\binline\b', clean_sig):
+                clean_sig = 'inline ' + clean_sig
+            is_void = bool(re.match(r'^(?:inline\s+)?(?:\[\[[^\]]+\]\]\s*)?void\s+' + re.escape(fn) + r'\b', clean_sig))
+            body = '{}' if is_void else '{ return {}; }'
+            repl = (
+                f'#if defined(NARUTO_IOS_PERF_STUB)\n'
+                f'{indent}{clean_sig} {body}\n'
+                f'#else\n'
+                f'{indent}{sig};{trail}\n'
+                f'#endif'
+            )
+            new_text = new_text[:m.start()] + repl + new_text[m.end():]
+            stubbed.add(fn)
+            file_changed = True
+            print(f'[PATCH][PERF][OK] Stubbed rex::perf::{fn} in {hp.name}', flush=True)
+
+        if file_changed:
+            marker = make_marker('PERF_STUB_V1', is_cmake=False)
+            hp.write_text(f'{marker}\n{new_text}')
+
+    # Also guard any unguarded .cpp definitions in sdk/src if NARUTO_IOS_PERF_STUB is active
+    if stubbed == referenced:
+        for p in iter_source_files(sdk / 'src'):
+            if p.suffix.lower() not in ('.cpp', '.cc', '.cxx'):
+                continue
+            raw = p.read_text(errors='replace')
+            if any(re.search(rf'\b{re.escape(fn)}\s*\(', raw) for fn in stubbed):
+                if 'NARUTO_IOS_PERF_STUB' not in raw and any(
+                    re.search(rf'\b{re.escape(fn)}\s*\([^;]*\)\s*\{{', raw) for fn in stubbed
+                ):
+                    def wrap_cpp(t: str) -> str:
+                        return '#if !defined(NARUTO_IOS_PERF_STUB)\n' + t + '\n#endif\n'
+
+                    patch_file(p, wrap_cpp, tag='PERF_STUB_CPP_GUARD_V1', quiet_miss=True)
+        print(f'[PATCH][PERF] All {len(stubbed)} rex::perf symbol(s) safely stubbed -> REXGLUE_ENABLE_PERF_COUNTERS=OFF enabled!', flush=True)
+        return True
+
+    missing = sorted(referenced - stubbed)
+    print(f'[PATCH][PERF][FALLBACK] Could not stub {missing} -> keeping REXGLUE_ENABLE_PERF_COUNTERS=ON', flush=True)
+    return False
+
+
+def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
+    print('[PATCH] Applying iOS + Apple A19 patches (v12.0 MAX100)...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)
@@ -2457,9 +2893,13 @@ def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path):
     patch_app_vulkan_proxy(pc)
     patch_shader_cache(pc)
     patch_sdk_ios(sdk)
+    patch_sdk_thread_qos(pc, sdk)
+    patch_ios_sdl_audio_hook(pc, sdk)
+    perf_stubbed = patch_sdk_perf_counters_stub(pc, sdk)
     patch_app_cmake(pc)
     patch_skip_desktop_vulkan_copy(pc, sdk)
     hook_ios_bootstrap(root, pc)
     hook_ios_vpad(root, pc)
     hook_ios_perf_hud(root, pc)
     audit_ios_hazards(pc, sdk, plume)
+    return {'perf_counters_stubbed': perf_stubbed}

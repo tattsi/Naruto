@@ -16,7 +16,7 @@
 
 namespace {
 
-constexpr int kVPadConfigVersion = 4;
+constexpr int kVPadConfigVersion = 5;
 
 enum VPadControlId {
     VPAD_CTL_LSTICK = 0,
@@ -79,10 +79,10 @@ struct VPadItemConfig {
     CGFloat itemAlpha;
     bool hidden;
     bool locked;
-    bool toggleMode;
-    int shape;      // 0 = circle/capsule, 1 = rounded rect
-    int accentHue;  // 0 = orange, 1 = cyan, 2 = crimson, 3 = emerald, 4 = gold, 5 = slate
-    int action;     // VPadActionKind
+    bool toggleMode; // Hybrid Tap/Hold when true (quick tap latches, hold >= 240ms releases on lift)
+    int shape;       // 0 = circle/capsule, 1 = rounded rect
+    int accentHue;   // 0 = orange, 1 = cyan, 2 = crimson, 3 = emerald, 4 = gold, 5 = slate
+    int action;      // VPadActionKind
 };
 
 struct VPadProfile {
@@ -95,8 +95,9 @@ struct VPadProfile {
     bool dynamicRightStick = false;
     bool autoCenterStick = true;
     bool hapticsEnabled = true;
-    CGFloat masterOpacity = 0.62;
-    CGFloat stickDeadzone = 0.08;
+    bool cameraSwipeEnabled = true;
+    CGFloat masterOpacity = 0.68;
+    CGFloat stickDeadzone = 0.07;
     VPadItemConfig items[VPAD_CTL_COUNT];
 };
 
@@ -124,6 +125,10 @@ struct VPadLockGuard {
 static bool isFaceButtonId(int ctlId) {
     return ctlId == VPAD_CTL_A || ctlId == VPAD_CTL_B ||
            ctlId == VPAD_CTL_X || ctlId == VPAD_CTL_Y;
+}
+
+static bool isTriggerButtonId(int ctlId) {
+    return ctlId == VPAD_CTL_LT || ctlId == VPAD_CTL_RT;
 }
 
 static int defaultActionFor(int idx) {
@@ -166,24 +171,25 @@ static int defaultShapeFor(int idx) {
 
 static int defaultHueFor(int idx) {
     switch (idx) {
-        case VPAD_CTL_A:      return 3; // emerald (Jump / Dodge)
-        case VPAD_CTL_B:      return 2; // crimson (Heavy / Throw)
-        case VPAD_CTL_X:      return 1; // cyan (Quick Attack / Combo)
-        case VPAD_CTL_Y:      return 4; // gold (Kunai / Special)
-        case VPAD_CTL_LT:     return 1; // chakra cyan (Jutsu / Chakra)
-        case VPAD_CTL_RT:     return 0; // guard orange (Block / Kawarimi)
+        case VPAD_CTL_A:      return 3; // leaf emerald (Jump / Dodge)
+        case VPAD_CTL_B:      return 2; // sharingan crimson (Grab / Throw)
+        case VPAD_CTL_X:      return 1; // chakra cyan (Fast Attack / Combo)
+        case VPAD_CTL_Y:      return 4; // kunai gold (Heavy Attack)
+        case VPAD_CTL_LT:     return 1; // chakra cyan (Jutsu / Hand Seals)
+        case VPAD_CTL_RT:     return 0; // shinobi orange (Block / Kawarimi)
         case VPAD_CTL_LSTICK: return 0; // naruto orange
-        case VPAD_CTL_RSTICK: return 1; // subtle cyan
-        default:              return 5; // clean slate
+        case VPAD_CTL_RSTICK: return 1; // chakra cyan
+        default:              return 5; // clean silver-slate
     }
 }
 
-// Slot 1 (Default): "Shinobi 2T" — Ergonomic 2-thumb layout tailored to Naruto: Rise of a Ninja.
-// - Top HP/Chakra HUD (y=0.085..0.225) and bottom FPS HUD pill (x=0.50, y=0.93) are 100% unobstructed.
-// - LT (Chakra/Jutsu) sits cleanly above Left Stick with Toggle ON so you can tap LT once,
-//   form hand seals comfortably with BOTH sticks, and tap LT again to unleash the Jutsu.
-// - RT (Block/Kawarimi) sits directly above X/Y for instant reflex blocking.
-// - L3/R3 are hidden by default (double-tap Left/Right Stick still triggers L3/R3).
+// Slot 1 (Default): "Shinobi 2T" — Ergonomic iPhone 17 layout for Naruto: Rise of a Ninja.
+// - Zero overlap with top HP/Chakra portraits (y <= 0.295) or bottom FPS/Control HUD (x=0.32..0.68, y >= 0.78).
+// - LT (JUTSU) sits cleanly above Left Stick with Hybrid Tap/Hold:
+//   quick tap latches ON (and lights both sticks in chakra-cyan for 2-stick hand seals),
+//   holding >= 240ms releases immediately when lifted.
+// - RT (BLK / Kawarimi) sits inside the right thumb's upper-left golden arc next to X/Y for instant Substitution.
+// - Right-half empty screen supports Touch-Swipe Camera (CamSwipe) for effortless Konoha exploration.
 static VPadItemConfig defaultItemFor(int idx) {
     VPadItemConfig cfg{};
     cfg.itemAlpha = 1.0;
@@ -195,19 +201,19 @@ static VPadItemConfig defaultItemFor(int idx) {
     cfg.action = defaultActionFor(idx);
 
     switch (idx) {
-        case VPAD_CTL_LSTICK: cfg.nx = 0.125; cfg.ny = 0.720; cfg.scale = 1.00; break;
-        case VPAD_CTL_DPAD:   cfg.nx = 0.275; cfg.ny = 0.780; cfg.scale = 1.00; cfg.itemAlpha = 0.85; break;
-        case VPAD_CTL_LB:     cfg.nx = 0.080; cfg.ny = 0.280; cfg.scale = 0.95; cfg.itemAlpha = 0.82; break;
-        case VPAD_CTL_LT:     cfg.nx = 0.095; cfg.ny = 0.430; cfg.scale = 1.00; cfg.toggleMode = true; break;
-        case VPAD_CTL_RSTICK: cfg.nx = 0.695; cfg.ny = 0.780; cfg.scale = 1.00; cfg.itemAlpha = 0.90; break;
-        case VPAD_CTL_Y:      cfg.nx = 0.865; cfg.ny = 0.470; cfg.scale = 1.00; break;
-        case VPAD_CTL_X:      cfg.nx = 0.795; cfg.ny = 0.600; cfg.scale = 1.00; break;
-        case VPAD_CTL_B:      cfg.nx = 0.935; cfg.ny = 0.600; cfg.scale = 1.00; break;
-        case VPAD_CTL_A:      cfg.nx = 0.865; cfg.ny = 0.730; cfg.scale = 1.00; break;
-        case VPAD_CTL_RT:     cfg.nx = 0.795; cfg.ny = 0.340; cfg.scale = 1.00; break;
-        case VPAD_CTL_RB:     cfg.nx = 0.920; cfg.ny = 0.300; cfg.scale = 0.95; cfg.itemAlpha = 0.82; break;
-        case VPAD_CTL_BACK:   cfg.nx = 0.390; cfg.ny = 0.042; cfg.scale = 1.00; cfg.itemAlpha = 0.78; break;
-        case VPAD_CTL_START:  cfg.nx = 0.610; cfg.ny = 0.042; cfg.scale = 1.00; cfg.itemAlpha = 0.78; break;
+        case VPAD_CTL_LSTICK: cfg.nx = 0.116; cfg.ny = 0.710; cfg.scale = 1.00; break;
+        case VPAD_CTL_DPAD:   cfg.nx = 0.252; cfg.ny = 0.818; cfg.scale = 1.00; cfg.itemAlpha = 0.78; break;
+        case VPAD_CTL_LB:     cfg.nx = 0.072; cfg.ny = 0.348; cfg.scale = 1.00; cfg.itemAlpha = 0.84; break;
+        case VPAD_CTL_LT:     cfg.nx = 0.104; cfg.ny = 0.468; cfg.scale = 1.00; cfg.toggleMode = true; break;
+        case VPAD_CTL_RSTICK: cfg.nx = 0.716; cfg.ny = 0.812; cfg.scale = 1.00; cfg.itemAlpha = 0.86; break;
+        case VPAD_CTL_Y:      cfg.nx = 0.874; cfg.ny = 0.492; cfg.scale = 1.00; break;
+        case VPAD_CTL_X:      cfg.nx = 0.812; cfg.ny = 0.608; cfg.scale = 1.00; break;
+        case VPAD_CTL_B:      cfg.nx = 0.936; cfg.ny = 0.608; cfg.scale = 1.00; break;
+        case VPAD_CTL_A:      cfg.nx = 0.874; cfg.ny = 0.724; cfg.scale = 1.00; break;
+        case VPAD_CTL_RT:     cfg.nx = 0.778; cfg.ny = 0.434; cfg.scale = 1.00; break;
+        case VPAD_CTL_RB:     cfg.nx = 0.926; cfg.ny = 0.350; cfg.scale = 1.00; cfg.itemAlpha = 0.84; break;
+        case VPAD_CTL_BACK:   cfg.nx = 0.388; cfg.ny = 0.044; cfg.scale = 1.00; cfg.itemAlpha = 0.76; break;
+        case VPAD_CTL_START:  cfg.nx = 0.612; cfg.ny = 0.044; cfg.scale = 1.00; cfg.itemAlpha = 0.76; break;
         case VPAD_CTL_L3:     cfg.nx = 0.320; cfg.ny = 0.920; cfg.scale = 0.90; cfg.hidden = true; break;
         case VPAD_CTL_R3:     cfg.nx = 0.680; cfg.ny = 0.920; cfg.scale = 0.90; cfg.hidden = true; break;
         default:              cfg.nx = 0.500; cfg.ny = 0.500; cfg.scale = 1.00; break;
@@ -228,42 +234,43 @@ static void resetSlotLocked(int slotIdx) {
     p.dynamicRightStick = false;
     p.autoCenterStick = true;
     p.hapticsEnabled = true;
-    p.masterOpacity = 0.62;
-    p.stickDeadzone = 0.08;
+    p.cameraSwipeEnabled = true;
+    p.masterOpacity = 0.68;
+    p.stickDeadzone = 0.07;
     for (int i = 0; i < VPAD_CTL_COUNT; ++i) {
         p.items[i] = defaultItemFor(i);
     }
 
     if (slotIdx == 1) {
-        // Slot 2: "Claw 4F" — 3/4-finger claw grip: LT/RT in instant HOLD mode at upper flanks below HP bars
-        p.masterOpacity = 0.65;
-        p.items[VPAD_CTL_LSTICK].nx = 0.125; p.items[VPAD_CTL_LSTICK].ny = 0.720; p.items[VPAD_CTL_LSTICK].scale = 1.05;
-        p.items[VPAD_CTL_DPAD].nx   = 0.275; p.items[VPAD_CTL_DPAD].ny   = 0.780; p.items[VPAD_CTL_DPAD].scale   = 0.95;
-        p.items[VPAD_CTL_LB].nx     = 0.075; p.items[VPAD_CTL_LB].ny     = 0.290; p.items[VPAD_CTL_LB].scale     = 0.95;
-        p.items[VPAD_CTL_LT].nx     = 0.185; p.items[VPAD_CTL_LT].ny     = 0.290; p.items[VPAD_CTL_LT].scale     = 1.00;
+        // Slot 2: "Claw 4F" — 3/4-finger claw grip: LT/RT positioned for index fingers below HP bars, instant HOLD mode
+        p.masterOpacity = 0.70;
+        p.items[VPAD_CTL_LSTICK].nx = 0.118; p.items[VPAD_CTL_LSTICK].ny = 0.720; p.items[VPAD_CTL_LSTICK].scale = 1.04;
+        p.items[VPAD_CTL_DPAD].nx   = 0.255; p.items[VPAD_CTL_DPAD].ny   = 0.818; p.items[VPAD_CTL_DPAD].scale   = 0.95;
+        p.items[VPAD_CTL_LB].nx     = 0.072; p.items[VPAD_CTL_LB].ny     = 0.342; p.items[VPAD_CTL_LB].scale     = 0.96;
+        p.items[VPAD_CTL_LT].nx     = 0.184; p.items[VPAD_CTL_LT].ny     = 0.342; p.items[VPAD_CTL_LT].scale     = 1.04;
         p.items[VPAD_CTL_LT].toggleMode = false;
-        p.items[VPAD_CTL_RT].nx     = 0.805; p.items[VPAD_CTL_RT].ny     = 0.290; p.items[VPAD_CTL_RT].scale     = 1.00;
-        p.items[VPAD_CTL_RB].nx     = 0.920; p.items[VPAD_CTL_RB].ny     = 0.290; p.items[VPAD_CTL_RB].scale     = 0.95;
-        p.items[VPAD_CTL_RSTICK].nx = 0.690; p.items[VPAD_CTL_RSTICK].ny = 0.780; p.items[VPAD_CTL_RSTICK].scale = 1.00;
-        p.items[VPAD_CTL_Y].nx      = 0.865; p.items[VPAD_CTL_Y].ny      = 0.480; p.items[VPAD_CTL_Y].scale      = 1.05;
-        p.items[VPAD_CTL_X].nx      = 0.790; p.items[VPAD_CTL_X].ny      = 0.610; p.items[VPAD_CTL_X].scale      = 1.05;
-        p.items[VPAD_CTL_B].nx      = 0.940; p.items[VPAD_CTL_B].ny      = 0.610; p.items[VPAD_CTL_B].scale      = 1.05;
-        p.items[VPAD_CTL_A].nx      = 0.865; p.items[VPAD_CTL_A].ny      = 0.750; p.items[VPAD_CTL_A].scale      = 1.05;
+        p.items[VPAD_CTL_RT].nx     = 0.808; p.items[VPAD_CTL_RT].ny     = 0.342; p.items[VPAD_CTL_RT].scale     = 1.04;
+        p.items[VPAD_CTL_RB].nx     = 0.924; p.items[VPAD_CTL_RB].ny     = 0.342; p.items[VPAD_CTL_RB].scale     = 0.96;
+        p.items[VPAD_CTL_RSTICK].nx = 0.705; p.items[VPAD_CTL_RSTICK].ny = 0.778; p.items[VPAD_CTL_RSTICK].scale = 1.00;
+        p.items[VPAD_CTL_Y].nx      = 0.866; p.items[VPAD_CTL_Y].ny      = 0.482; p.items[VPAD_CTL_Y].scale      = 1.06;
+        p.items[VPAD_CTL_X].nx      = 0.790; p.items[VPAD_CTL_X].ny      = 0.614; p.items[VPAD_CTL_X].scale      = 1.06;
+        p.items[VPAD_CTL_B].nx      = 0.938; p.items[VPAD_CTL_B].ny      = 0.614; p.items[VPAD_CTL_B].scale      = 1.06;
+        p.items[VPAD_CTL_A].nx      = 0.866; p.items[VPAD_CTL_A].ny      = 0.750; p.items[VPAD_CTL_A].scale      = 1.06;
     } else if (slotIdx == 2) {
-        // Slot 3: "Minimal" — Compact & ultra-translucent for immersive Konoha exploration
+        // Slot 3: "Minimal" — Compact & ultra-clean for Konoha exploration & screenshots
         p.masterOpacity = 0.44;
-        p.items[VPAD_CTL_LSTICK].nx = 0.115; p.items[VPAD_CTL_LSTICK].ny = 0.740; p.items[VPAD_CTL_LSTICK].scale = 0.92;
-        p.items[VPAD_CTL_DPAD].nx   = 0.250; p.items[VPAD_CTL_DPAD].ny   = 0.800; p.items[VPAD_CTL_DPAD].scale   = 0.88;
-        p.items[VPAD_CTL_LB].nx     = 0.070; p.items[VPAD_CTL_LB].ny     = 0.300; p.items[VPAD_CTL_LB].scale     = 0.88;
-        p.items[VPAD_CTL_LT].nx     = 0.085; p.items[VPAD_CTL_LT].ny     = 0.440; p.items[VPAD_CTL_LT].scale     = 0.92;
+        p.items[VPAD_CTL_LSTICK].nx = 0.110; p.items[VPAD_CTL_LSTICK].ny = 0.742; p.items[VPAD_CTL_LSTICK].scale = 0.92;
+        p.items[VPAD_CTL_DPAD].nx   = 0.242; p.items[VPAD_CTL_DPAD].ny   = 0.830; p.items[VPAD_CTL_DPAD].scale   = 0.86;
+        p.items[VPAD_CTL_LB].nx     = 0.068; p.items[VPAD_CTL_LB].ny     = 0.352; p.items[VPAD_CTL_LB].scale     = 0.88;
+        p.items[VPAD_CTL_LT].nx     = 0.098; p.items[VPAD_CTL_LT].ny     = 0.468; p.items[VPAD_CTL_LT].scale     = 0.92;
         p.items[VPAD_CTL_LT].toggleMode = true;
-        p.items[VPAD_CTL_RSTICK].nx = 0.710; p.items[VPAD_CTL_RSTICK].ny = 0.800; p.items[VPAD_CTL_RSTICK].scale = 0.90;
-        p.items[VPAD_CTL_Y].nx      = 0.875; p.items[VPAD_CTL_Y].ny      = 0.485; p.items[VPAD_CTL_Y].scale      = 0.92;
-        p.items[VPAD_CTL_X].nx      = 0.806; p.items[VPAD_CTL_X].ny      = 0.615; p.items[VPAD_CTL_X].scale      = 0.92;
-        p.items[VPAD_CTL_B].nx      = 0.942; p.items[VPAD_CTL_B].ny      = 0.615; p.items[VPAD_CTL_B].scale      = 0.92;
-        p.items[VPAD_CTL_A].nx      = 0.875; p.items[VPAD_CTL_A].ny      = 0.745; p.items[VPAD_CTL_A].scale      = 0.92;
-        p.items[VPAD_CTL_RT].nx     = 0.805; p.items[VPAD_CTL_RT].ny     = 0.350; p.items[VPAD_CTL_RT].scale     = 0.92;
-        p.items[VPAD_CTL_RB].nx     = 0.925; p.items[VPAD_CTL_RB].ny     = 0.310; p.items[VPAD_CTL_RB].scale     = 0.88;
+        p.items[VPAD_CTL_RSTICK].nx = 0.720; p.items[VPAD_CTL_RSTICK].ny = 0.792; p.items[VPAD_CTL_RSTICK].scale = 0.90;
+        p.items[VPAD_CTL_Y].nx      = 0.875; p.items[VPAD_CTL_Y].ny      = 0.490; p.items[VPAD_CTL_Y].scale      = 0.92;
+        p.items[VPAD_CTL_X].nx      = 0.806; p.items[VPAD_CTL_X].ny      = 0.618; p.items[VPAD_CTL_X].scale      = 0.92;
+        p.items[VPAD_CTL_B].nx      = 0.942; p.items[VPAD_CTL_B].ny      = 0.618; p.items[VPAD_CTL_B].scale      = 0.92;
+        p.items[VPAD_CTL_A].nx      = 0.875; p.items[VPAD_CTL_A].ny      = 0.748; p.items[VPAD_CTL_A].scale      = 0.92;
+        p.items[VPAD_CTL_RT].nx     = 0.780; p.items[VPAD_CTL_RT].ny     = 0.432; p.items[VPAD_CTL_RT].scale     = 0.92;
+        p.items[VPAD_CTL_RB].nx     = 0.926; p.items[VPAD_CTL_RB].ny     = 0.352; p.items[VPAD_CTL_RB].scale     = 0.88;
     }
 }
 
@@ -332,6 +339,20 @@ static NSString* actionLabel(int act) {
     }
 }
 
+static NSString* actionMicroHint(int act) {
+    switch (act) {
+        case VPAD_ACT_GP_A:  return @"JMP";
+        case VPAD_ACT_GP_B:  return @"GRB";
+        case VPAD_ACT_GP_X:  return @"ATK";
+        case VPAD_ACT_GP_Y:  return @"HVY";
+        case VPAD_ACT_GP_LT: return @"JUTSU";
+        case VPAD_ACT_GP_RT: return @"BLK";
+        case VPAD_ACT_GP_LB: return @"SHU";
+        case VPAD_ACT_GP_RB: return @"DSH";
+        default:             return nil;
+    }
+}
+
 static SDL_Scancode actionToScancode(int act) {
     switch (act) {
         case VPAD_ACT_KEY_SPACE: return SDL_SCANCODE_SPACE;
@@ -354,12 +375,12 @@ static SDL_Scancode actionToScancode(int act) {
 
 static UIColor* hueColor(int hue, CGFloat alpha) {
     switch (hue % 6) {
-        case 0: return [UIColor colorWithRed:1.00 green:0.54 blue:0.14 alpha:alpha]; // shinobi orange
-        case 1: return [UIColor colorWithRed:0.18 green:0.80 blue:1.00 alpha:alpha]; // chakra cyan
-        case 2: return [UIColor colorWithRed:0.98 green:0.28 blue:0.34 alpha:alpha]; // sharingan crimson
-        case 3: return [UIColor colorWithRed:0.22 green:0.88 blue:0.50 alpha:alpha]; // leaf emerald
-        case 4: return [UIColor colorWithRed:1.00 green:0.82 blue:0.22 alpha:alpha]; // kunai gold
-        default:return [UIColor colorWithRed:0.74 green:0.78 blue:0.86 alpha:alpha]; // clean silver-slate
+        case 0: return [UIColor colorWithRed:1.00 green:0.55 blue:0.15 alpha:alpha]; // shinobi orange
+        case 1: return [UIColor colorWithRed:0.20 green:0.82 blue:1.00 alpha:alpha]; // chakra cyan
+        case 2: return [UIColor colorWithRed:0.98 green:0.28 blue:0.35 alpha:alpha]; // sharingan crimson
+        case 3: return [UIColor colorWithRed:0.22 green:0.90 blue:0.52 alpha:alpha]; // leaf emerald
+        case 4: return [UIColor colorWithRed:1.00 green:0.83 blue:0.24 alpha:alpha]; // kunai gold
+        default:return [UIColor colorWithRed:0.78 green:0.82 blue:0.90 alpha:alpha]; // brushed silver-slate
     }
 }
 
@@ -402,6 +423,8 @@ static void parseProfileDictLocked(int slotIdx, NSDictionary* dict) {
         p.autoCenterStick = [dict[@"autoCenterStick"] boolValue];
     if ([dict[@"hapticsEnabled"] respondsToSelector:@selector(boolValue)])
         p.hapticsEnabled = [dict[@"hapticsEnabled"] boolValue];
+    if ([dict[@"cameraSwipeEnabled"] respondsToSelector:@selector(boolValue)])
+        p.cameraSwipeEnabled = [dict[@"cameraSwipeEnabled"] boolValue];
     if ([dict[@"masterOpacity"] respondsToSelector:@selector(doubleValue)])
         p.masterOpacity = std::clamp((CGFloat)[dict[@"masterOpacity"] doubleValue], (CGFloat)0.15, (CGFloat)1.0);
     if ([dict[@"stickDeadzone"] respondsToSelector:@selector(doubleValue)])
@@ -463,6 +486,7 @@ static NSDictionary* serializeProfileLocked(const VPadProfile& p) {
         @"dynamicRightStick": @(p.dynamicRightStick),
         @"autoCenterStick": @(p.autoCenterStick),
         @"hapticsEnabled": @(p.hapticsEnabled),
+        @"cameraSwipeEnabled": @(p.cameraSwipeEnabled),
         @"masterOpacity": @(p.masterOpacity),
         @"stickDeadzone": @(p.stickDeadzone),
         @"items": itemsOut
@@ -506,10 +530,9 @@ static void loadAllLocked() {
     }
     NSDictionary* root = (NSDictionary*)obj;
 
-    // Auto-migrate older v2 layouts to the redesigned v3 Shinobi layouts
     int ver = [root[@"version"] respondsToSelector:@selector(intValue)] ? [root[@"version"] intValue] : 0;
     if (ver < kVPadConfigVersion) {
-        fprintf(stderr, "[ios_vpad] Migrating vpad_profiles.json v%d -> v%d (Shinobi Touch Redesign)\n",
+        fprintf(stderr, "[ios_vpad] Migrating vpad_profiles.json v%d -> v%d (Shinobi Pro Touch v11.5)\n",
                 ver, kVPadConfigVersion);
         saveAllLocked();
         return;
@@ -571,6 +594,7 @@ static void ensureSDLVirtualJoystick(bool allowInitSubsys = true) {
 
 static Sint16 g_lastAxisVal[6] = {0, 0, 0, 0, -32768, -32768};
 static bool g_lastBtnVal[15] = {false};
+static Uint8 g_lastHatVal = SDL_HAT_CENTERED;
 
 static void vpadSetAxis(int axis, float normVal) {
     ensureSDLVirtualJoystick();
@@ -609,6 +633,8 @@ static void vpadSetButton(int btnIndex, bool pressed) {
 static void vpadSetHat(Uint8 hatMask) {
     ensureSDLVirtualJoystick();
     if (!g_sdlVirtJoy) return;
+    if (g_lastHatVal == hatMask) return;
+    g_lastHatVal = hatMask;
     SDL_SetJoystickVirtualHat(g_sdlVirtJoy, 0, hatMask);
 }
 
@@ -671,10 +697,90 @@ static bool hasPhysicalGameController() {
     return false;
 }
 
+// Track every logical SDL3 audio device opened by SDK/App so backgrounding silences audio immediately
+static pthread_mutex_t g_sdlAudioMtx = PTHREAD_MUTEX_INITIALIZER;
+static SDL_AudioDeviceID g_sdlAudioDevs[32] = {0};
+static int g_sdlAudioDevCount = 0;
+static bool g_sdlAudioPausedForBg = false;
+
+static void narutoVpadPauseAllSdlAudio(bool pause) {
+    SDL_AudioDeviceID snap[32];
+    int n = 0;
+    pthread_mutex_lock(&g_sdlAudioMtx);
+    if (g_sdlAudioPausedForBg == pause) {
+        pthread_mutex_unlock(&g_sdlAudioMtx);
+        return;
+    }
+    g_sdlAudioPausedForBg = pause;
+    n = g_sdlAudioDevCount;
+    for (int i = 0; i < n; ++i) snap[i] = g_sdlAudioDevs[i];
+    pthread_mutex_unlock(&g_sdlAudioMtx);
+
+    int touched = 0;
+    for (int i = 0; i < n; ++i) {
+        if (snap[i] == 0) continue;
+        if (pause) {
+            if (SDL_PauseAudioDevice(snap[i])) ++touched;
+        } else {
+            if (SDL_ResumeAudioDevice(snap[i])) ++touched;
+        }
+    }
+    int physCount = 0;
+    SDL_AudioDeviceID* phys = SDL_GetAudioPlaybackDevices(&physCount);
+    if (phys) {
+        for (int i = 0; i < physCount; ++i) {
+            if (pause) SDL_PauseAudioDevice(phys[i]);
+            else SDL_ResumeAudioDevice(phys[i]);
+        }
+        SDL_free(phys);
+    }
+    fprintf(stderr, "[ios_audio] SDL audio %s (tracked=%d, touched=%d, phys=%d)\n",
+            pause ? "PAUSED" : "RESUMED", n, touched, physCount);
+}
+
 } // namespace
 
+extern "C" __attribute__((visibility("default"), used))
+void naruto_ios_register_sdl_audio_dev(uint32_t devId) {
+    if (devId == 0) return;
+    SDL_AudioDeviceID id = static_cast<SDL_AudioDeviceID>(devId);
+    bool shouldPauseNow = false;
+    pthread_mutex_lock(&g_sdlAudioMtx);
+    bool exists = false;
+    for (int i = 0; i < g_sdlAudioDevCount; ++i) {
+        if (g_sdlAudioDevs[i] == id) { exists = true; break; }
+    }
+    if (!exists && g_sdlAudioDevCount < 32) {
+        g_sdlAudioDevs[g_sdlAudioDevCount++] = id;
+    }
+    shouldPauseNow = g_sdlAudioPausedForBg;
+    pthread_mutex_unlock(&g_sdlAudioMtx);
+    if (shouldPauseNow) {
+        SDL_PauseAudioDevice(id);
+    }
+}
+
+extern "C" __attribute__((visibility("default"), used))
+void naruto_ios_unregister_sdl_audio_dev(uint32_t devId) {
+    if (devId == 0) return;
+    SDL_AudioDeviceID id = static_cast<SDL_AudioDeviceID>(devId);
+    pthread_mutex_lock(&g_sdlAudioMtx);
+    for (int i = 0; i < g_sdlAudioDevCount; ++i) {
+        if (g_sdlAudioDevs[i] == id) {
+            g_sdlAudioDevs[i] = g_sdlAudioDevs[--g_sdlAudioDevCount];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_sdlAudioMtx);
+}
+
+extern "C" __attribute__((visibility("default"), used))
+void naruto_ios_pause_sdl_audio(bool pause) {
+    narutoVpadPauseAllSdlAudio(pause);
+}
+
 // ============================================================================
-// Passthrough Container + Glassmorphic Tactile Controls
+// Passthrough Container + Edit Grid + Touch-Swipe Camera Pad
 // ============================================================================
 
 @interface NarutoPassThroughView : UIView
@@ -710,11 +816,150 @@ static bool hasPhysicalGameController() {
 }
 @end
 
+// Soft alignment grid visible ONLY while editing in Studio mode (zero runtime overhead)
+@interface NarutoEditGridView : UIView
+- (void)rebuildGrid;
+@end
+
+@implementation NarutoEditGridView {
+    CAShapeLayer* _gridLayer;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.userInteractionEnabled = NO;
+        self.backgroundColor = [UIColor clearColor];
+        self.hidden = YES;
+        _gridLayer = [CAShapeLayer layer];
+        _gridLayer.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
+        _gridLayer.fillColor = [UIColor clearColor].CGColor;
+        _gridLayer.lineWidth = 0.75;
+        [self.layer addSublayer:_gridLayer];
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (!self.hidden) [self rebuildGrid];
+}
+- (void)rebuildGrid {
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    if (w < 10.0 || h < 10.0) return;
+    UIBezierPath* p = [UIBezierPath bezierPath];
+    for (int i = 1; i < 10; ++i) {
+        CGFloat x = w * (i / 10.0);
+        [p moveToPoint:CGPointMake(x, 0)];
+        [p addLineToPoint:CGPointMake(x, h)];
+    }
+    for (int j = 1; j < 6; ++j) {
+        CGFloat y = h * (j / 6.0);
+        [p moveToPoint:CGPointMake(0, y)];
+        [p addLineToPoint:CGPointMake(w, y)];
+    }
+    _gridLayer.frame = self.bounds;
+    _gridLayer.path = p.CGPath;
+}
+@end
+
+// Invisible Right-Half Camera Touchpad: drag anywhere on empty right screen to orbit camera in Konoha!
+// Sits BELOW all buttons & sticks so controls always win hitTest first.
+@interface NarutoCameraPadView : UIView
+- (void)resetCameraPad;
+@end
+
+@implementation NarutoCameraPadView {
+    UITouch* _activeTouch;
+    CGPoint _anchorPt;
+    BOOL _engaged;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.multipleTouchEnabled = NO;
+        self.exclusiveTouch = NO;
+    }
+    return self;
+}
+- (BOOL)isSwipeAllowed {
+    VPadLockGuard lock(g_vpadMtx);
+    const VPadProfile& p = activeProfileLocked();
+    return p.enabled && !p.editMode && p.cameraSwipeEnabled;
+}
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent*)event {
+    (void)event;
+    if (![self isSwipeAllowed]) return NO;
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    if (w <= 1.0 || h <= 1.0) return NO;
+    // Strictly keep inside safe open right-center region (avoiding top HP bars & bottom FPS HUD)
+    return (point.x >= w * 0.42 && point.x <= w * 0.96 &&
+            point.y >= h * 0.24 && point.y <= h * 0.80);
+}
+- (void)resetCameraPad {
+    if (_engaged) {
+        vpadSetAxis(2, 0.0f);
+        vpadSetAxis(3, 0.0f);
+    }
+    _activeTouch = nil;
+    _engaged = NO;
+}
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)event;
+    if (![self isSwipeAllowed] || _activeTouch) return;
+    UITouch* t = [touches anyObject];
+    if (!t) return;
+    _activeTouch = t;
+    _anchorPt = [t locationInView:self];
+    _engaged = NO;
+}
+- (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)event;
+    if (!_activeTouch || ![touches containsObject:_activeTouch]) return;
+    CGPoint cur = [_activeTouch locationInView:self];
+    CGFloat dx = cur.x - _anchorPt.x;
+    CGFloat dy = cur.y - _anchorPt.y;
+    CGFloat dist = std::hypot(dx, dy);
+    if (!_engaged) {
+        if (dist < 6.0) return;
+        _engaged = YES;
+    }
+    // Smooth virtual joystick drag with gentle anchor follow so continuous 360° camera rotation feels natural
+    constexpr CGFloat kCamRadius = 48.0;
+    if (dist > kCamRadius * 1.35) {
+        CGFloat pull = (dist - kCamRadius) / dist;
+        _anchorPt.x += dx * pull;
+        _anchorPt.y += dy * pull;
+        dx = cur.x - _anchorPt.x;
+        dy = cur.y - _anchorPt.y;
+        dist = std::hypot(dx, dy);
+    }
+    float nx = std::clamp((float)(dx / kCamRadius), -1.0f, 1.0f);
+    float ny = std::clamp((float)(dy / kCamRadius), -1.0f, 1.0f);
+    vpadSetAxis(2, nx);
+    vpadSetAxis(3, ny);
+}
+- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)event;
+    if (!_activeTouch || [touches containsObject:_activeTouch]) [self resetCameraPad];
+}
+- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)event;
+    [self resetCameraPad];
+}
+@end
+
+// ============================================================================
+// Sculpted Glassmorphic Button (Dual-Line Micro Labels, Hybrid Tap/Hold, Thumb-Roll)
+// ============================================================================
+
 @interface NarutoCustomButton : UIButton <UIGestureRecognizerDelegate>
 @property (nonatomic, assign) int controlId;
 @property (nonatomic, strong) UIImpactFeedbackGenerator* haptics;
 @property (nonatomic, copy) void (^onSelectForEdit)(int ctlId);
 @property (nonatomic, copy) void (^onMovedForEdit)(int ctlId, CGPoint newCenter);
+@property (nonatomic, copy) void (^onJutsuStateChanged)(BOOL active);
 - (void)applyVisualConfig:(const VPadItemConfig&)cfg selected:(BOOL)sel editing:(BOOL)editing;
 - (void)pressDownFromSlide;
 - (void)releaseUpFromSlide;
@@ -722,34 +967,47 @@ static bool hasPhysicalGameController() {
 @end
 
 @implementation NarutoCustomButton {
+    CAGradientLayer* _glassLayer;
+    CAShapeLayer* _innerRimLayer;
     CGPoint _panStartCenter;
     UITouch* _activeTouch;
     __weak NarutoCustomButton* _slideActiveTarget;
+    NSTimeInterval _pressStartTime;
     BOOL _latchedOn;
+    BOOL _latchedBeforePress;
     BOOL _physicallyHeld;
 }
 
 - (instancetype)initWithControlId:(int)ctlId {
-    self = [super initWithFrame:CGRectMake(0, 0, 52, 52)];
+    self = [super initWithFrame:CGRectMake(0, 0, 54, 54)];
     if (self) {
         _controlId = ctlId;
         _latchedOn = NO;
+        _latchedBeforePress = NO;
         _physicallyHeld = NO;
         self.exclusiveTouch = NO;
         self.multipleTouchEnabled = NO;
         self.clipsToBounds = NO;
-
-        CGFloat fsize = isFaceButtonId(ctlId) ? 16.0 : ((ctlId == VPAD_CTL_START || ctlId == VPAD_CTL_BACK) ? 9.5 : 11.5);
-        self.titleLabel.font = [UIFont systemFontOfSize:fsize weight:UIFontWeightBold];
+        self.titleLabel.numberOfLines = isFaceButtonId(ctlId) ? 2 : 1;
+        self.titleLabel.textAlignment = NSTextAlignmentCenter;
         self.titleLabel.adjustsFontSizeToFitWidth = YES;
-        self.titleLabel.minimumScaleFactor = 0.65;
-        self.titleLabel.layer.shadowColor = [UIColor blackColor].CGColor;
-        self.titleLabel.layer.shadowOffset = CGSizeMake(0, 1);
-        self.titleLabel.layer.shadowRadius = 2.0;
-        self.titleLabel.layer.shadowOpacity = 0.85;
+        self.titleLabel.minimumScaleFactor = 0.68;
+
+        // Static frosted top-to-bottom glass sheen (cached flat texture, zero per-frame blur!)
+        _glassLayer = [CAGradientLayer layer];
+        _glassLayer.startPoint = CGPointMake(0.5, 0.0);
+        _glassLayer.endPoint = CGPointMake(0.5, 1.0);
+        _glassLayer.masksToBounds = YES;
+        [self.layer insertSublayer:_glassLayer atIndex:0];
+
+        // Crisp 1px inner bevel ring for sculpted AAA console-pad depth
+        _innerRimLayer = [CAShapeLayer layer];
+        _innerRimLayer.fillColor = [UIColor clearColor].CGColor;
+        _innerRimLayer.lineWidth = 1.0;
+        [self.layer insertSublayer:_innerRimLayer above:_glassLayer];
 
         if (@available(iOS 10.0, *)) {
-            UIImpactFeedbackStyle style = (ctlId == VPAD_CTL_LT || ctlId == VPAD_CTL_RT)
+            UIImpactFeedbackStyle style = isTriggerButtonId(ctlId)
                 ? UIImpactFeedbackStyleMedium : UIImpactFeedbackStyleLight;
             _haptics = [[UIImpactFeedbackGenerator alloc] initWithStyle:style];
             [_haptics prepare];
@@ -763,12 +1021,26 @@ static bool hasPhysicalGameController() {
     return self;
 }
 
-// Generous invisible touch cushion (+6pt on face/trigger buttons) so fast thumb taps never miss
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _glassLayer.frame = self.bounds;
+    _glassLayer.cornerRadius = self.layer.cornerRadius;
+    CGRect insetRect = CGRectInset(self.bounds, 2.2, 2.2);
+    CGFloat innerRadius = std::max((CGFloat)0.0, self.layer.cornerRadius - 2.2);
+    _innerRimLayer.frame = self.bounds;
+    _innerRimLayer.path = [UIBezierPath bezierPathWithRoundedRect:insetRect cornerRadius:innerRadius].CGPath;
+    [CATransaction commit];
+}
+
+// Generous invisible touch cushion (+7pt on face/triggers) so rapid combat inputs never drop
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent*)event {
+    (void)event;
     if ([self isEditing]) {
         return CGRectContainsPoint(self.bounds, point);
     }
-    CGFloat pad = (isFaceButtonId(_controlId) || _controlId == VPAD_CTL_LT || _controlId == VPAD_CTL_RT) ? -6.0 : -4.0;
+    CGFloat pad = (isFaceButtonId(_controlId) || isTriggerButtonId(_controlId)) ? -7.0 : -5.0;
     return CGRectContainsPoint(CGRectInset(self.bounds, pad, pad), point);
 }
 
@@ -787,19 +1059,70 @@ static bool hasPhysicalGameController() {
     return activeProfileLocked().hapticsEnabled;
 }
 
-- (NSString*)displayTitleFor:(const VPadItemConfig&)cfg {
+- (void)updateAttributedTitleFor:(const VPadItemConfig&)cfg active:(BOOL)activeHighlight accent:(UIColor*)accent {
     NSString* base = actionLabel(cfg.action);
+    NSString* hint = actionMicroHint(cfg.action);
+
+    if (isFaceButtonId(_controlId) && hint != nil && !cfg.toggleMode) {
+        NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
+        ps.alignment = NSTextAlignmentCenter;
+        ps.lineSpacing = -1.5;
+
+        UIColor* mainCol = activeHighlight ? [UIColor whiteColor] : [UIColor colorWithWhite:0.98 alpha:0.96];
+        UIColor* subCol  = activeHighlight ? [UIColor colorWithWhite:1.0 alpha:0.92] : [accent colorWithAlphaComponent:0.88];
+
+        NSMutableAttributedString* attr = [[NSMutableAttributedString alloc]
+            initWithString:[NSString stringWithFormat:@"%@\n%@", base, hint]];
+        NSRange rMain = NSMakeRange(0, base.length);
+        NSRange rSub  = NSMakeRange(base.length + 1, hint.length);
+        [attr addAttributes:@{
+            NSFontAttributeName: [UIFont systemFontOfSize:16.5 weight:UIFontWeightHeavy],
+            NSForegroundColorAttributeName: mainCol,
+            NSParagraphStyleAttributeName: ps
+        } range:rMain];
+        [attr addAttributes:@{
+            NSFontAttributeName: [UIFont systemFontOfSize:7.2 weight:UIFontWeightBold],
+            NSForegroundColorAttributeName: subCol,
+            NSParagraphStyleAttributeName: ps,
+            NSKernAttributeName: @(0.6)
+        } range:rSub];
+        [self setAttributedTitle:attr forState:UIControlStateNormal];
+        return;
+    }
+
+    NSString* label = base;
+    CGFloat fsize = 11.5;
     if (cfg.action == VPAD_ACT_GP_LT) {
-        if (cfg.toggleMode) return _latchedOn ? @"JUTSU ●" : @"LT·JUTSU";
-        return @"LT·JUTSU";
+        label = _latchedOn ? @"JUTSU ●" : @"LT · JUTSU";
+        fsize = 11.2;
+    } else if (cfg.action == VPAD_ACT_GP_RT) {
+        label = _physicallyHeld ? @"BLOCK ●" : @"RT · BLK";
+        fsize = 11.2;
+    } else if (cfg.action == VPAD_ACT_GP_LB) {
+        label = @"LB · SHU";
+        fsize = 9.8;
+    } else if (cfg.action == VPAD_ACT_GP_RB) {
+        label = @"RB · DSH";
+        fsize = 9.8;
+    } else if (cfg.action == VPAD_ACT_GP_START) {
+        label = @"☰ START";
+        fsize = 8.8;
+    } else if (cfg.action == VPAD_ACT_GP_BACK) {
+        label = @"⊞ MAP";
+        fsize = 8.8;
+    } else if (cfg.toggleMode) {
+        label = [base stringByAppendingString:(_latchedOn ? @" ●" : @" [T]")];
     }
-    if (cfg.action == VPAD_ACT_GP_RT) {
-        return @"RT·BLK";
-    }
-    if (cfg.toggleMode) {
-        return [base stringByAppendingString:(_latchedOn ? @" ●" : @" [T]")];
-    }
-    return base;
+
+    UIColor* txtCol = activeHighlight
+        ? [UIColor whiteColor]
+        : (isTriggerButtonId(_controlId) ? [UIColor colorWithWhite:0.97 alpha:0.95] : [accent colorWithAlphaComponent:0.95]);
+    NSAttributedString* attr = [[NSAttributedString alloc] initWithString:label attributes:@{
+        NSFontAttributeName: [UIFont systemFontOfSize:fsize weight:UIFontWeightBold],
+        NSForegroundColorAttributeName: txtCol,
+        NSKernAttributeName: @(0.35)
+    }];
+    [self setAttributedTitle:attr forState:UIControlStateNormal];
 }
 
 - (void)applyVisualConfig:(const VPadItemConfig&)cfg selected:(BOOL)sel editing:(BOOL)editing {
@@ -808,32 +1131,36 @@ static bool hasPhysicalGameController() {
 
     CGFloat minDim = std::min(self.bounds.size.width, self.bounds.size.height);
     CGFloat radius = (cfg.shape == 0) ? (minDim * 0.5) : 10.0;
-    self.layer.cornerRadius = radius;
-    self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:radius].CGPath;
-
-    [self setTitle:[self displayTitleFor:cfg] forState:UIControlStateNormal];
 
     BOOL activeHighlight = _physicallyHeld || _latchedOn;
     UIColor* accent = hueColor(cfg.accentHue, 1.0);
 
-    // Smoked-glass core + colored neon rim (brightens cleanly when pressed or latched)
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.layer.cornerRadius = radius;
+    _glassLayer.cornerRadius = radius;
+
     if (activeHighlight) {
-        self.backgroundColor = [accent colorWithAlphaComponent:0.62];
-        [self setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        _glassLayer.colors = @[
+            (id)[accent colorWithAlphaComponent:0.86].CGColor,
+            (id)[accent colorWithAlphaComponent:0.52].CGColor
+        ];
+        _innerRimLayer.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.55].CGColor;
+        self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:radius].CGPath;
         self.layer.shadowColor = accent.CGColor;
         self.layer.shadowOffset = CGSizeZero;
-        self.layer.shadowRadius = _latchedOn ? 10.0 : 7.0;
-        self.layer.shadowOpacity = 0.85;
+        self.layer.shadowRadius = _latchedOn ? 9.0 : 6.0;
+        self.layer.shadowOpacity = 0.80;
     } else {
         BOOL isSubtle = (_controlId == VPAD_CTL_START || _controlId == VPAD_CTL_BACK ||
                          _controlId == VPAD_CTL_LB || _controlId == VPAD_CTL_RB);
-        self.backgroundColor = [UIColor colorWithWhite:0.06 alpha:(isSubtle ? 0.50 : 0.58)];
-        [self setTitleColor:(isFaceButtonId(_controlId) ? [UIColor colorWithWhite:0.98 alpha:0.96] : [accent colorWithAlphaComponent:0.95])
-                   forState:UIControlStateNormal];
-        self.layer.shadowColor = [UIColor blackColor].CGColor;
-        self.layer.shadowOffset = CGSizeMake(0, 1);
-        self.layer.shadowRadius = 3.0;
-        self.layer.shadowOpacity = 0.40;
+        _glassLayer.colors = @[
+            (id)[UIColor colorWithWhite:0.16 alpha:(isSubtle ? 0.56 : 0.68)].CGColor,
+            (id)[UIColor colorWithWhite:0.04 alpha:(isSubtle ? 0.62 : 0.74)].CGColor
+        ];
+        _innerRimLayer.strokeColor = [UIColor colorWithWhite:1.0 alpha:(isFaceButtonId(_controlId) ? 0.16 : 0.11)].CGColor;
+        // Zero per-frame blur shadow when idle!
+        self.layer.shadowOpacity = 0.0;
     }
 
     if (editing && sel) {
@@ -846,15 +1173,25 @@ static bool hasPhysicalGameController() {
         self.layer.borderColor = [UIColor whiteColor].CGColor;
         self.layer.borderWidth = 2.0;
     } else {
-        self.layer.borderColor = [accent colorWithAlphaComponent:(isFaceButtonId(_controlId) ? 0.80 : 0.60)].CGColor;
-        self.layer.borderWidth = isFaceButtonId(_controlId) ? 1.8 : 1.4;
+        CGFloat rimAlpha = isFaceButtonId(_controlId) ? 0.85 : (isTriggerButtonId(_controlId) ? 0.78 : 0.50);
+        self.layer.borderColor = [accent colorWithAlphaComponent:rimAlpha].CGColor;
+        self.layer.borderWidth = (isFaceButtonId(_controlId) || isTriggerButtonId(_controlId)) ? 1.8 : 1.3;
     }
+    [CATransaction commit];
+
+    [self updateAttributedTitleFor:cfg active:activeHighlight accent:accent];
 
     CGAffineTransform targetTransform = (_physicallyHeld && !editing)
-        ? CGAffineTransformMakeScale(0.90, 0.90)
+        ? CGAffineTransformMakeScale(0.91, 0.91)
         : CGAffineTransformIdentity;
     if (!CGAffineTransformEqualToTransform(self.transform, targetTransform)) {
         self.transform = targetTransform;
+    }
+}
+
+- (void)notifyJutsuIfNeeded:(const VPadItemConfig&)cfg active:(BOOL)active {
+    if (cfg.action == VPAD_ACT_GP_LT && self.onJutsuStateChanged) {
+        self.onJutsuStateChanged(active);
     }
 }
 
@@ -866,16 +1203,17 @@ static bool hasPhysicalGameController() {
     _activeTouch = nil;
     _physicallyHeld = NO;
     _latchedOn = NO;
+    _latchedBeforePress = NO;
     self.transform = CGAffineTransformIdentity;
     VPadItemConfig cfg = [self currentCfgCopy];
     vpadApplyAction(cfg.action, false);
+    [self notifyJutsuIfNeeded:cfg active:NO];
     [self applyVisualConfig:cfg selected:NO editing:[self isEditing]];
 }
 
 - (void)pressDownFromSlide {
     VPadItemConfig cfg = [self currentCfgCopy];
-    if (cfg.toggleMode) return;
-    if (_physicallyHeld) return;
+    if (cfg.toggleMode || _physicallyHeld) return;
     if ([self hapticsEnabled] && _haptics) { [_haptics impactOccurred]; [_haptics prepare]; }
     _physicallyHeld = YES;
     vpadApplyAction(cfg.action, true);
@@ -892,6 +1230,11 @@ static bool hasPhysicalGameController() {
     [self applyVisualConfig:cfg selected:NO editing:NO];
 }
 
+// Smart Hybrid Tap/Hold when toggleMode=ON:
+// - If already latched ON -> pressing immediately releases it (clean Jutsu cast!).
+// - If OFF -> pressing immediately sends DOWN; on lift:
+//   * Quick tap (< 240ms) -> stays LATCHED ON (hand-seal mode for 2 thumbs!).
+//   * Long hold (>= 240ms) -> releases immediately on lift (classic hold behavior!).
 - (void)pressDown {
     VPadItemConfig cfg = [self currentCfgCopy];
     if ([self hapticsEnabled] && _haptics) {
@@ -899,11 +1242,21 @@ static bool hasPhysicalGameController() {
         [_haptics prepare];
     }
     _physicallyHeld = YES;
+    _pressStartTime = [[NSProcessInfo processInfo] systemUptime];
     if (cfg.toggleMode) {
-        _latchedOn = !_latchedOn;
-        vpadApplyAction(cfg.action, _latchedOn ? true : false);
+        _latchedBeforePress = _latchedOn;
+        if (_latchedBeforePress) {
+            _latchedOn = NO;
+            vpadApplyAction(cfg.action, false);
+            [self notifyJutsuIfNeeded:cfg active:NO];
+        } else {
+            _latchedOn = YES;
+            vpadApplyAction(cfg.action, true);
+            [self notifyJutsuIfNeeded:cfg active:YES];
+        }
     } else {
         vpadApplyAction(cfg.action, true);
+        [self notifyJutsuIfNeeded:cfg active:YES];
     }
     [self applyVisualConfig:cfg selected:NO editing:NO];
 }
@@ -911,8 +1264,17 @@ static bool hasPhysicalGameController() {
 - (void)releaseUp {
     VPadItemConfig cfg = [self currentCfgCopy];
     _physicallyHeld = NO;
-    if (!cfg.toggleMode) {
+    if (cfg.toggleMode) {
+        NSTimeInterval heldDur = [[NSProcessInfo processInfo] systemUptime] - _pressStartTime;
+        if (!_latchedBeforePress && heldDur >= 0.24) {
+            // Player held trigger intentionally -> release on lift like normal hold
+            _latchedOn = NO;
+            vpadApplyAction(cfg.action, false);
+            [self notifyJutsuIfNeeded:cfg active:NO];
+        }
+    } else {
         vpadApplyAction(cfg.action, false);
+        [self notifyJutsuIfNeeded:cfg active:NO];
     }
     [self applyVisualConfig:cfg selected:NO editing:NO];
 }
@@ -925,8 +1287,8 @@ static bool hasPhysicalGameController() {
         NarutoCustomButton* btn = (NarutoCustomButton*)sub;
         if (!isFaceButtonId(btn.controlId)) continue;
         if (btn != self && btn->_activeTouch != nil) continue;
-        CGFloat hw = btn.bounds.size.width * 0.5 + 4.0;
-        CGFloat hh = btn.bounds.size.height * 0.5 + 4.0;
+        CGFloat hw = btn.bounds.size.width * 0.5 + 5.0;
+        CGFloat hh = btn.bounds.size.height * 0.5 + 5.0;
         CGRect hitFrame = CGRectMake(btn.center.x - hw, btn.center.y - hh, hw * 2.0, hh * 2.0);
         if (CGRectContainsPoint(hitFrame, pt)) {
             return btn;
@@ -936,6 +1298,7 @@ static bool hasPhysicalGameController() {
 }
 
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)event;
     if ([self isEditing]) {
         if (self.onSelectForEdit) self.onSelectForEdit(_controlId);
         _panStartCenter = self.center;
@@ -950,6 +1313,7 @@ static bool hasPhysicalGameController() {
 
 // Smooth thumb-roll combo sliding across A / B / X / Y in gameplay mode
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)event;
     if ([self isEditing] || !_activeTouch || !isFaceButtonId(_controlId)) return;
     if (![touches containsObject:_activeTouch]) return;
     VPadItemConfig selfCfg = [self currentCfgCopy];
@@ -966,6 +1330,7 @@ static bool hasPhysicalGameController() {
 }
 
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)event;
     if ([self isEditing]) return;
     if (!_activeTouch || [touches containsObject:_activeTouch]) {
         _activeTouch = nil;
@@ -981,6 +1346,7 @@ static bool hasPhysicalGameController() {
 }
 
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)event;
     if ([self isEditing]) return;
     if (!_activeTouch || [touches containsObject:_activeTouch]) {
         _activeTouch = nil;
@@ -1020,22 +1386,32 @@ static bool hasPhysicalGameController() {
 
 @end
 
+// ============================================================================
+// High-Precision Stick (Cardinal Ticks, Directional Neon Arc, Jutsu Chakra Glow)
+// ============================================================================
+
 @interface NarutoCustomStick : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic, assign) int controlId;
 @property (nonatomic, assign) int axisX;
 @property (nonatomic, assign) int axisY;
 @property (nonatomic, assign) int clickButton;
 @property (nonatomic, assign) BOOL isLeftStick;
+@property (nonatomic, assign) BOOL jutsuGlowActive;
 @property (nonatomic, strong) UIImpactFeedbackGenerator* haptics;
 @property (nonatomic, copy) void (^onSelectForEdit)(int ctlId);
 @property (nonatomic, copy) void (^onMovedForEdit)(int ctlId, CGPoint newCenter);
 - (void)applyVisualConfig:(const VPadItemConfig&)cfg selected:(BOOL)sel editing:(BOOL)editing;
+- (void)setJutsuHighlight:(BOOL)active;
 - (void)resetStick;
 @end
 
 @implementation NarutoCustomStick {
+    CAShapeLayer* _ticksLayer;
+    CAShapeLayer* _dirArcLayer;
     UIView* _knobView;
-    UIView* _innerDot;
+    CAGradientLayer* _knobGrad;
+    UIView* _knobInnerRing;
+    UIView* _centerDot;
     UITouch* _activeTouch;
     CGPoint _originCenter;
     CGPoint _panStartCenter;
@@ -1048,30 +1424,61 @@ static bool hasPhysicalGameController() {
                             axisY:(int)axY
                       clickButton:(int)btn
                       isLeftStick:(BOOL)isLeft {
-    self = [super initWithFrame:CGRectMake(0, 0, 122, 122)];
+    self = [super initWithFrame:CGRectMake(0, 0, 124, 124)];
     if (self) {
         _controlId = ctlId;
         _axisX = axX;
         _axisY = axY;
         _clickButton = btn;
         _isLeftStick = isLeft;
-        _maxRadius = 42.0;
+        _jutsuGlowActive = NO;
+        _maxRadius = 44.0;
         self.exclusiveTouch = NO;
         self.multipleTouchEnabled = NO;
         self.clipsToBounds = NO;
         self.layer.borderWidth = 1.5;
 
-        _innerDot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 6, 6)];
-        _innerDot.layer.cornerRadius = 3.0;
-        _innerDot.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.25];
-        _innerDot.userInteractionEnabled = NO;
-        [self addSubview:_innerDot];
+        // 4 subtle cardinal ticks (N/E/S/W) for accurate movement & Jutsu hand-seal angles
+        _ticksLayer = [CAShapeLayer layer];
+        _ticksLayer.fillColor = [UIColor clearColor].CGColor;
+        _ticksLayer.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
+        _ticksLayer.lineWidth = 1.4;
+        _ticksLayer.lineCap = kCALineCapRound;
+        [self.layer addSublayer:_ticksLayer];
 
-        _knobView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 46, 46)];
-        _knobView.center = CGPointMake(61, 61);
+        // Dynamic glowing direction arc along outer rim (hidden when idle)
+        _dirArcLayer = [CAShapeLayer layer];
+        _dirArcLayer.fillColor = [UIColor clearColor].CGColor;
+        _dirArcLayer.lineWidth = 3.0;
+        _dirArcLayer.lineCap = kCALineCapRound;
+        _dirArcLayer.opacity = 0.0;
+        [self.layer addSublayer:_dirArcLayer];
+
+        _centerDot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 5, 5)];
+        _centerDot.layer.cornerRadius = 2.5;
+        _centerDot.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.24];
+        _centerDot.userInteractionEnabled = NO;
+        [self addSubview:_centerDot];
+
+        _knobView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 48, 48)];
+        _knobView.center = CGPointMake(62, 62);
         _knobView.layer.borderWidth = 1.8;
         _knobView.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.85].CGColor;
         _knobView.userInteractionEnabled = NO;
+
+        _knobGrad = [CAGradientLayer layer];
+        _knobGrad.startPoint = CGPointMake(0.5, 0.0);
+        _knobGrad.endPoint = CGPointMake(0.5, 1.0);
+        _knobGrad.masksToBounds = YES;
+        [_knobView.layer insertSublayer:_knobGrad atIndex:0];
+
+        _knobInnerRing = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 26, 26)];
+        _knobInnerRing.backgroundColor = [UIColor clearColor];
+        _knobInnerRing.layer.borderWidth = 1.0;
+        _knobInnerRing.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+        _knobInnerRing.userInteractionEnabled = NO;
+        [_knobView addSubview:_knobInnerRing];
+
         [self addSubview:_knobView];
 
         if (@available(iOS 10.0, *)) {
@@ -1087,9 +1494,8 @@ static bool hasPhysicalGameController() {
     return self;
 }
 
-// Forgiving capture zone: static sticks stay anchored with +14pt cushion;
-// dynamic sticks float smoothly within their half of the screen
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent*)event {
+    (void)event;
     if ([self isEditing]) {
         return CGRectContainsPoint(self.bounds, point);
     }
@@ -1099,27 +1505,57 @@ static bool hasPhysicalGameController() {
                          self.bounds.origin.y - 16.0,
                          self.bounds.size.width + 44.0,
                          self.bounds.size.height + 44.0)
-            : CGRectMake(self.bounds.origin.x - 16.0,
-                         self.bounds.origin.y - 16.0,
-                         self.bounds.size.width + 32.0,
-                         self.bounds.size.height + 36.0);
+            : CGRectMake(self.bounds.origin.x - 14.0,
+                         self.bounds.origin.y - 14.0,
+                         self.bounds.size.width + 28.0,
+                         self.bounds.size.height + 32.0);
         return CGRectContainsPoint(expanded, point);
     }
-    return CGRectContainsPoint(CGRectInset(self.bounds, -14.0, -14.0), point);
+    return CGRectContainsPoint(CGRectInset(self.bounds, -16.0, -16.0), point);
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGFloat s = std::min(self.bounds.size.width, self.bounds.size.height);
-    _maxRadius = s * 0.36;
-    CGFloat ks = s * 0.38;
-    _innerDot.center = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    CGFloat s = std::min(w, h);
+    CGFloat cx = w * 0.5;
+    CGFloat cy = h * 0.5;
+    _maxRadius = s * 0.37;
+    CGFloat ks = s * 0.39;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+
+    // Cardinal tick marks around inner edge
+    CGFloat rOuter = s * 0.47;
+    CGFloat rInner = s * 0.41;
+    UIBezierPath* ticks = [UIBezierPath bezierPath];
+    for (int k = 0; k < 4; ++k) {
+        CGFloat ang = k * (M_PI * 0.5);
+        CGFloat ca = std::cos(ang), sa = std::sin(ang);
+        [ticks moveToPoint:CGPointMake(cx + ca * rInner, cy + sa * rInner)];
+        [ticks addLineToPoint:CGPointMake(cx + ca * rOuter, cy + sa * rOuter)];
+    }
+    _ticksLayer.frame = self.bounds;
+    _ticksLayer.path = ticks.CGPath;
+    _dirArcLayer.frame = self.bounds;
+
+    _centerDot.center = CGPointMake(cx, cy);
     _knobView.bounds = CGRectMake(0, 0, ks, ks);
     _knobView.layer.cornerRadius = ks * 0.5;
+    _knobGrad.frame = _knobView.bounds;
+    _knobGrad.cornerRadius = ks * 0.5;
+    CGFloat innerS = ks * 0.56;
+    _knobInnerRing.bounds = CGRectMake(0, 0, innerS, innerS);
+    _knobInnerRing.center = CGPointMake(ks * 0.5, ks * 0.5);
+    _knobInnerRing.layer.cornerRadius = innerS * 0.5;
     _knobView.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:_knobView.bounds].CGPath;
+
     if (!_activeTouch) {
-        _knobView.center = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
+        _knobView.center = CGPointMake(cx, cy);
     }
+    [CATransaction commit];
 }
 
 - (VPadItemConfig)currentCfgCopy {
@@ -1127,32 +1563,63 @@ static bool hasPhysicalGameController() {
     return activeProfileLocked().items[_controlId];
 }
 
+- (void)setJutsuHighlight:(BOOL)active {
+    if (_jutsuGlowActive == active) return;
+    _jutsuGlowActive = active;
+    VPadItemConfig cfg = [self currentCfgCopy];
+    [self applyVisualConfig:cfg selected:NO editing:[self isEditing]];
+}
+
 - (void)applyVisualConfig:(const VPadItemConfig&)cfg selected:(BOOL)sel editing:(BOOL)editing {
     self.hidden = (!editing && cfg.hidden);
     self.alpha = cfg.hidden ? 0.25 : cfg.itemAlpha;
     CGFloat s = std::min(self.bounds.size.width, self.bounds.size.height);
-    self.layer.cornerRadius = (cfg.shape == 0) ? (s * 0.5) : 18.0;
 
-    UIColor* accent = hueColor(cfg.accentHue, 1.0);
-    self.backgroundColor = [UIColor colorWithWhite:0.05 alpha:(_activeTouch ? 0.38 : 0.26)];
-    _knobView.backgroundColor = _activeTouch
-        ? [accent colorWithAlphaComponent:0.75]
-        : [UIColor colorWithWhite:0.14 alpha:0.74];
-    _knobView.layer.borderColor = _activeTouch
-        ? [UIColor whiteColor].CGColor
-        : [accent colorWithAlphaComponent:0.88].CGColor;
-    _knobView.layer.shadowColor = _activeTouch ? accent.CGColor : [UIColor blackColor].CGColor;
-    _knobView.layer.shadowOffset = CGSizeZero;
-    _knobView.layer.shadowRadius = _activeTouch ? 8.0 : 3.0;
-    _knobView.layer.shadowOpacity = _activeTouch ? 0.80 : 0.45;
+    // When Jutsu (LT) is active, both sticks glow in chakra-cyan so hand seals feel super intuitive!
+    UIColor* accent = _jutsuGlowActive ? hueColor(1, 1.0) : hueColor(cfg.accentHue, 1.0);
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.layer.cornerRadius = (cfg.shape == 0) ? (s * 0.5) : 18.0;
+    self.backgroundColor = _jutsuGlowActive
+        ? [accent colorWithAlphaComponent:(_activeTouch ? 0.24 : 0.14)]
+        : [UIColor colorWithWhite:0.05 alpha:(_activeTouch ? 0.42 : 0.28)];
+
+    if (_activeTouch) {
+        _knobGrad.colors = @[
+            (id)[accent colorWithAlphaComponent:0.90].CGColor,
+            (id)[accent colorWithAlphaComponent:0.55].CGColor
+        ];
+        _knobView.layer.borderColor = [UIColor whiteColor].CGColor;
+        _knobView.layer.shadowColor = accent.CGColor;
+        _knobView.layer.shadowOffset = CGSizeZero;
+        _knobView.layer.shadowRadius = 7.0;
+        _knobView.layer.shadowOpacity = 0.78;
+    } else {
+        _knobGrad.colors = @[
+            (id)[UIColor colorWithWhite:0.24 alpha:0.80].CGColor,
+            (id)[UIColor colorWithWhite:0.08 alpha:0.82].CGColor
+        ];
+        _knobView.layer.borderColor = [accent colorWithAlphaComponent:(_jutsuGlowActive ? 0.96 : 0.82)].CGColor;
+        _knobView.layer.shadowOpacity = 0.0;
+    }
+
+    _dirArcLayer.strokeColor = [accent colorWithAlphaComponent:0.95].CGColor;
+    _ticksLayer.strokeColor = _jutsuGlowActive
+        ? [accent colorWithAlphaComponent:0.65].CGColor
+        : [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
 
     if (editing && sel) {
         self.layer.borderColor = [UIColor whiteColor].CGColor;
         self.layer.borderWidth = 2.5;
+    } else if (_jutsuGlowActive) {
+        self.layer.borderColor = [accent colorWithAlphaComponent:0.92].CGColor;
+        self.layer.borderWidth = 2.2;
     } else {
-        self.layer.borderColor = [accent colorWithAlphaComponent:(_activeTouch ? 0.75 : 0.42)].CGColor;
-        self.layer.borderWidth = 1.4;
+        self.layer.borderColor = [accent colorWithAlphaComponent:(_activeTouch ? 0.78 : 0.46)].CGColor;
+        self.layer.borderWidth = 1.5;
     }
+    [CATransaction commit];
 }
 
 - (BOOL)isEditing {
@@ -1181,7 +1648,27 @@ static bool hasPhysicalGameController() {
     return (float)activeProfileLocked().stickDeadzone;
 }
 
-// Smooth radial deadzone + rescaling for precision walking & crisp Jutsu hand seals
+- (void)updateDirectionArcAngle:(CGFloat)angle magnitude:(float)mag {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (mag < 0.14f) {
+        _dirArcLayer.opacity = 0.0;
+    } else {
+        CGFloat s = std::min(self.bounds.size.width, self.bounds.size.height);
+        CGPoint c = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
+        CGFloat halfSpan = 0.48 + 0.22 * mag;
+        UIBezierPath* arc = [UIBezierPath bezierPathWithArcCenter:c
+                                                           radius:(s * 0.5 - 1.5)
+                                                       startAngle:(angle - halfSpan)
+                                                         endAngle:(angle + halfSpan)
+                                                        clockwise:YES];
+        _dirArcLayer.path = arc.CGPath;
+        _dirArcLayer.opacity = std::min(1.0f, 0.45f + 0.55f * mag);
+    }
+    [CATransaction commit];
+}
+
+// Smooth radial deadzone + precision curve for walking, sprinting & exact Jutsu hand seals
 - (void)updateStickFromPoint:(CGPoint)pt {
     CGPoint c = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
     CGFloat dx = pt.x - c.x;
@@ -1200,10 +1687,12 @@ static bool hasPhysicalGameController() {
     float outY = 0.0f;
     if (mag > dz && mag > 0.0001f) {
         float scaled = std::clamp((mag - dz) / std::max(0.05f, 1.0f - dz), 0.0f, 1.0f);
-        // Slight progressive curve for accurate walking & smooth camera rotation
-        float curved = std::pow(scaled, 1.15f);
+        float curved = std::pow(scaled, 1.12f);
         outX = (float)(dx / dist) * curved;
         outY = (float)(dy / dist) * curved;
+        [self updateDirectionArcAngle:std::atan2(dy, dx) magnitude:scaled];
+    } else {
+        [self updateDirectionArcAngle:0.0 magnitude:0.0f];
     }
     vpadSetAxis(_axisX, outX);
     vpadSetAxis(_axisY, outY);
@@ -1211,6 +1700,7 @@ static bool hasPhysicalGameController() {
 
 - (void)resetStick {
     _activeTouch = nil;
+    [self updateDirectionArcAngle:0.0 magnitude:0.0f];
     if ([self shouldAutoCenter]) {
         _knobView.center = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
         vpadSetAxis(_axisX, 0.0f);
@@ -1224,6 +1714,7 @@ static bool hasPhysicalGameController() {
 }
 
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)event;
     if ([self isEditing]) {
         if (self.onSelectForEdit) self.onSelectForEdit(_controlId);
         _panStartCenter = self.center;
@@ -1249,11 +1740,11 @@ static bool hasPhysicalGameController() {
         CGFloat sw = self.superview.bounds.size.width;
         CGFloat sh = self.superview.bounds.size.height;
         if (_isLeftStick) {
-            supLoc.x = safeClamp(supLoc.x, hw + 4, sw * 0.42);
+            supLoc.x = safeClamp(supLoc.x, hw + 4, sw * 0.40);
         } else {
-            supLoc.x = safeClamp(supLoc.x, sw * 0.52, sw - hw - 4);
+            supLoc.x = safeClamp(supLoc.x, sw * 0.56, sw - hw - 4);
         }
-        supLoc.y = safeClamp(supLoc.y, sh * 0.38, sh - hh - 4);
+        supLoc.y = safeClamp(supLoc.y, sh * 0.40, sh - hh - 4);
         self.center = supLoc;
         loc = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
     }
@@ -1263,6 +1754,7 @@ static bool hasPhysicalGameController() {
 }
 
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)event;
     if ([self isEditing] || !_activeTouch) return;
     if ([touches containsObject:_activeTouch]) {
         [self updateStickFromPoint:[_activeTouch locationInView:self]];
@@ -1270,6 +1762,7 @@ static bool hasPhysicalGameController() {
 }
 
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)event;
     if ([self isEditing]) return;
     if (!_activeTouch || [touches containsObject:_activeTouch]) {
         if ([self isDynamicStick]) self.center = _originCenter;
@@ -1278,6 +1771,7 @@ static bool hasPhysicalGameController() {
 }
 
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)event;
     if ([self isEditing]) return;
     if ([self isDynamicStick]) self.center = _originCenter;
     [self resetStick];
@@ -1313,7 +1807,10 @@ static bool hasPhysicalGameController() {
 
 @end
 
-// Crisp Cross-Shaped Glassmorphic D-Pad (no boxy dark square!)
+// ============================================================================
+// Compact Sculpted Cross D-Pad (Zero Box Clutter)
+// ============================================================================
+
 @interface NarutoCustomDpad : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic, assign) int controlId;
 @property (nonatomic, strong) UIImpactFeedbackGenerator* haptics;
@@ -1332,7 +1829,7 @@ static bool hasPhysicalGameController() {
 }
 
 - (instancetype)initWithControlId:(int)ctlId {
-    self = [super initWithFrame:CGRectMake(0, 0, 84, 84)];
+    self = [super initWithFrame:CGRectMake(0, 0, 76, 76)];
     if (self) {
         _controlId = ctlId;
         _currentHat = SDL_HAT_CENTERED;
@@ -1347,9 +1844,9 @@ static bool hasPhysicalGameController() {
 
         const char* arrows[4] = {"▲", "▼", "◄", "►"};
         for (int i = 0; i < 4; ++i) {
-            UILabel* l = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 22, 22)];
+            UILabel* l = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 20, 20)];
             l.textAlignment = NSTextAlignmentCenter;
-            l.font = [UIFont systemFontOfSize:9.5 weight:UIFontWeightBold];
+            l.font = [UIFont systemFontOfSize:9.0 weight:UIFontWeightBold];
             l.textColor = [UIColor colorWithWhite:1.0 alpha:0.65];
             l.text = @(arrows[i]);
             l.userInteractionEnabled = NO;
@@ -1371,6 +1868,7 @@ static bool hasPhysicalGameController() {
 }
 
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent*)event {
+    (void)event;
     if ([self isEditing]) return CGRectContainsPoint(self.bounds, point);
     return CGRectContainsPoint(CGRectInset(self.bounds, -6.0, -6.0), point);
 }
@@ -1384,7 +1882,6 @@ static bool hasPhysicalGameController() {
     CGFloat cy = h * 0.5;
     CGFloat halfA = arm * 0.5;
 
-    // Clean rounded '+' cross path
     UIBezierPath* p = [UIBezierPath bezierPath];
     [p moveToPoint:CGPointMake(cx - halfA, 2.0)];
     [p addLineToPoint:CGPointMake(cx + halfA, 2.0)];
@@ -1420,8 +1917,8 @@ static bool hasPhysicalGameController() {
 }
 
 - (void)updateDirectionVisuals {
-    UIColor* activeCol = hueColor(0, 1.0); // shinobi orange highlight on pressed arrow
-    UIColor* idleCol = [UIColor colorWithWhite:1.0 alpha:0.55];
+    UIColor* activeCol = hueColor(0, 1.0);
+    UIColor* idleCol = [UIColor colorWithWhite:1.0 alpha:0.60];
     BOOL flags[4] = {
         (_currentHat & SDL_HAT_UP) != 0,
         (_currentHat & SDL_HAT_DOWN) != 0,
@@ -1431,7 +1928,7 @@ static bool hasPhysicalGameController() {
     for (int i = 0; i < 4; ++i) {
         UILabel* l = (UILabel*)_dirDots[i];
         l.textColor = flags[i] ? activeCol : idleCol;
-        l.transform = flags[i] ? CGAffineTransformMakeScale(1.35, 1.35) : CGAffineTransformIdentity;
+        l.transform = flags[i] ? CGAffineTransformMakeScale(1.32, 1.32) : CGAffineTransformIdentity;
     }
 }
 
@@ -1439,12 +1936,12 @@ static bool hasPhysicalGameController() {
     self.hidden = (!editing && cfg.hidden);
     self.alpha = cfg.hidden ? 0.25 : cfg.itemAlpha;
     UIColor* accent = hueColor(cfg.accentHue, 1.0);
-    _crossLayer.fillColor = [UIColor colorWithWhite:0.06 alpha:0.54].CGColor;
+    _crossLayer.fillColor = [UIColor colorWithWhite:0.06 alpha:0.62].CGColor;
     if (editing && sel) {
         _crossLayer.strokeColor = [UIColor whiteColor].CGColor;
         _crossLayer.lineWidth = 2.4;
     } else {
-        _crossLayer.strokeColor = [accent colorWithAlphaComponent:0.52].CGColor;
+        _crossLayer.strokeColor = [accent colorWithAlphaComponent:0.55].CGColor;
         _crossLayer.lineWidth = 1.4;
     }
     [self updateDirectionVisuals];
@@ -1494,6 +1991,7 @@ static bool hasPhysicalGameController() {
 }
 
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)event;
     if ([self isEditing]) {
         if (self.onSelectForEdit) self.onSelectForEdit(_controlId);
         _panStartCenter = self.center;
@@ -1507,6 +2005,7 @@ static bool hasPhysicalGameController() {
 }
 
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)event;
     if ([self isEditing] || !_activeTouch) return;
     if ([touches containsObject:_activeTouch]) {
         [self updateHatFromPoint:[_activeTouch locationInView:self]];
@@ -1514,11 +2013,13 @@ static bool hasPhysicalGameController() {
 }
 
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)event;
     if ([self isEditing]) return;
     if (!_activeTouch || [touches containsObject:_activeTouch]) [self resetHat];
 }
 
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)event;
     if ([self isEditing]) return;
     [self resetHat];
 }
@@ -1551,12 +2052,15 @@ static bool hasPhysicalGameController() {
 @end
 
 // ============================================================================
-// Studio Customizer + Quick Top-Right Switcher (Preset / Pad / Edit)
+// Studio Customizer + Unified Top-Right Toolbar (2T | PAD | EDIT)
 // ============================================================================
 
 @interface NarutoVPadStudioController : NSObject
 @property (nonatomic, strong) UIView* containerView;
 @property (nonatomic, strong) UIView* controlsLayer;
+@property (nonatomic, strong) NarutoEditGridView* editGridView;
+@property (nonatomic, strong) NarutoCameraPadView* cameraPadView;
+@property (nonatomic, strong) UIView* topToolbar;
 @property (nonatomic, strong) UIView* studioPanel;
 @property (nonatomic, strong) UIButton* quickPresetBtn;
 @property (nonatomic, strong) UIButton* toggleBtn;
@@ -1574,6 +2078,7 @@ static bool hasPhysicalGameController() {
 @property (nonatomic, strong) UIButton* lockCtlBtn;
 @property (nonatomic, strong) UIButton* snapBtn;
 @property (nonatomic, strong) UIButton* dynStickBtn;
+@property (nonatomic, strong) UIButton* camSwipeBtn;
 @property (nonatomic, strong) UIButton* hapticBtn;
 @property (nonatomic, strong) UISlider* scaleSlider;
 @property (nonatomic, strong) UISlider* itemAlphaSlider;
@@ -1618,6 +2123,16 @@ static bool hasPhysicalGameController() {
                    name:UIApplicationWillResignActiveNotification object:nil];
         [nc addObserver:self selector:@selector(onAppResignOrBackground:)
                    name:UIApplicationDidEnterBackgroundNotification object:nil];
+        [nc addObserver:self selector:@selector(onAppBecomeActive:)
+                   name:UIApplicationDidBecomeActiveNotification object:nil];
+        if (@available(iOS 13.0, *)) {
+            [nc addObserver:self selector:@selector(onAppResignOrBackground:)
+                       name:UISceneWillDeactivateNotification object:nil];
+            [nc addObserver:self selector:@selector(onAppResignOrBackground:)
+                       name:UISceneDidEnterBackgroundNotification object:nil];
+            [nc addObserver:self selector:@selector(onAppBecomeActive:)
+                       name:UISceneDidActivateNotification object:nil];
+        }
     }
     return self;
 }
@@ -1632,20 +2147,30 @@ static bool hasPhysicalGameController() {
 
 - (void)onAppResignOrBackground:(NSNotification*)note {
     (void)note;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    narutoVpadPauseAllSdlAudio(true);
+    if ([NSThread isMainThread]) {
         [self releaseAllControls];
-    });
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self releaseAllControls];
+        });
+    }
+}
+
+- (void)onAppBecomeActive:(NSNotification*)note {
+    (void)note;
+    narutoVpadPauseAllSdlAudio(false);
 }
 
 - (UIButton*)makePill:(NSString*)title frame:(CGRect)r color:(UIColor*)col action:(SEL)sel compact:(BOOL)compact {
     UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
     b.frame = r;
-    b.backgroundColor = [UIColor colorWithWhite:0.08 alpha:(compact ? 0.62 : 0.90)];
+    b.backgroundColor = compact ? [UIColor clearColor] : [UIColor colorWithWhite:0.10 alpha:0.92];
     b.layer.cornerRadius = compact ? (r.size.height * 0.5) : 7.0;
-    b.layer.borderWidth = 1.0;
-    b.layer.borderColor = [col colorWithAlphaComponent:(compact ? 0.35 : 0.55)].CGColor;
+    b.layer.borderWidth = compact ? 0.0 : 1.0;
+    b.layer.borderColor = [col colorWithAlphaComponent:0.55].CGColor;
     [b setTitleColor:col forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:(compact ? 9.5 : 10.5) weight:UIFontWeightBold];
+    b.titleLabel.font = [UIFont systemFontOfSize:(compact ? 9.5 : 10.2) weight:UIFontWeightBold];
     b.titleLabel.adjustsFontSizeToFitWidth = YES;
     b.titleLabel.minimumScaleFactor = 0.7;
     [b setTitle:title forState:UIControlStateNormal];
@@ -1658,6 +2183,7 @@ static bool hasPhysicalGameController() {
     rootContainer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     rootContainer.backgroundColor = [UIColor clearColor];
     rootContainer.layer.zPosition = 5000.0; // Above game CAMetalLayer, cleanly below ios_perf_hud (9999)
+    rootContainer.layer.allowsGroupOpacity = NO;
     __weak typeof(self) weakLayoutSelf = self;
     rootContainer.onLayoutChanged = ^{
         __strong typeof(self) s = weakLayoutSelf;
@@ -1665,10 +2191,20 @@ static bool hasPhysicalGameController() {
     };
     self.containerView = rootContainer;
 
+    self.editGridView = [[NarutoEditGridView alloc] initWithFrame:self.containerView.bounds];
+    self.editGridView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.containerView addSubview:self.editGridView];
+
     self.controlsLayer = [[NarutoPassThroughView alloc] initWithFrame:self.containerView.bounds];
     self.controlsLayer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.controlsLayer.backgroundColor = [UIColor clearColor];
+    self.controlsLayer.layer.allowsGroupOpacity = NO;
     [self.containerView addSubview:self.controlsLayer];
+
+    // Background touch-swipe camera pad (index 0 in controlsLayer, strictly under all buttons & sticks)
+    self.cameraPadView = [[NarutoCameraPadView alloc] initWithFrame:self.controlsLayer.bounds];
+    self.cameraPadView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.controlsLayer addSubview:self.cameraPadView];
 
     __weak typeof(self) weakSelf = self;
     void (^selectCb)(int) = ^(int ctl) {
@@ -1695,6 +2231,16 @@ static bool hasPhysicalGameController() {
             if (s2) [s2 syncControlsToSelected];
         });
     };
+    void (^jutsuCb)(BOOL) = ^(BOOL active) {
+        __strong typeof(self) s = weakSelf;
+        if (!s) return;
+        if ([s->_views[VPAD_CTL_LSTICK] isKindOfClass:[NarutoCustomStick class]]) {
+            [(NarutoCustomStick*)s->_views[VPAD_CTL_LSTICK] setJutsuHighlight:active];
+        }
+        if ([s->_views[VPAD_CTL_RSTICK] isKindOfClass:[NarutoCustomStick class]]) {
+            [(NarutoCustomStick*)s->_views[VPAD_CTL_RSTICK] setJutsuHighlight:active];
+        }
+    };
 
     NarutoCustomStick* lstick = [[NarutoCustomStick alloc] initWithControlId:VPAD_CTL_LSTICK
                                                                      axisX:0 axisY:1
@@ -1702,7 +2248,7 @@ static bool hasPhysicalGameController() {
     lstick.onSelectForEdit = selectCb;
     lstick.onMovedForEdit = moveCb;
     _views[VPAD_CTL_LSTICK] = lstick;
-    _baseSizes[VPAD_CTL_LSTICK] = CGSizeMake(122, 122);
+    _baseSizes[VPAD_CTL_LSTICK] = CGSizeMake(124, 124);
     [self.controlsLayer addSubview:lstick];
 
     NarutoCustomStick* rstick = [[NarutoCustomStick alloc] initWithControlId:VPAD_CTL_RSTICK
@@ -1711,46 +2257,55 @@ static bool hasPhysicalGameController() {
     rstick.onSelectForEdit = selectCb;
     rstick.onMovedForEdit = moveCb;
     _views[VPAD_CTL_RSTICK] = rstick;
-    _baseSizes[VPAD_CTL_RSTICK] = CGSizeMake(96, 96);
+    _baseSizes[VPAD_CTL_RSTICK] = CGSizeMake(90, 90);
     [self.controlsLayer addSubview:rstick];
 
     NarutoCustomDpad* dpad = [[NarutoCustomDpad alloc] initWithControlId:VPAD_CTL_DPAD];
     dpad.onSelectForEdit = selectCb;
     dpad.onMovedForEdit = moveCb;
     _views[VPAD_CTL_DPAD] = dpad;
-    _baseSizes[VPAD_CTL_DPAD] = CGSizeMake(84, 84);
+    _baseSizes[VPAD_CTL_DPAD] = CGSizeMake(76, 76);
     [self.controlsLayer addSubview:dpad];
 
     CGSize defBtnSizes[VPAD_CTL_COUNT];
-    for (int i = 0; i < VPAD_CTL_COUNT; ++i) defBtnSizes[i] = CGSizeMake(52, 52);
-    defBtnSizes[VPAD_CTL_LB]    = CGSizeMake(54, 28);
-    defBtnSizes[VPAD_CTL_RB]    = CGSizeMake(54, 28);
-    defBtnSizes[VPAD_CTL_LT]    = CGSizeMake(66, 36);
-    defBtnSizes[VPAD_CTL_RT]    = CGSizeMake(66, 36);
+    for (int i = 0; i < VPAD_CTL_COUNT; ++i) defBtnSizes[i] = CGSizeMake(54, 54);
+    defBtnSizes[VPAD_CTL_LB]    = CGSizeMake(58, 28);
+    defBtnSizes[VPAD_CTL_RB]    = CGSizeMake(58, 28);
+    defBtnSizes[VPAD_CTL_LT]    = CGSizeMake(76, 38);
+    defBtnSizes[VPAD_CTL_RT]    = CGSizeMake(72, 38);
     defBtnSizes[VPAD_CTL_L3]    = CGSizeMake(40, 24);
     defBtnSizes[VPAD_CTL_R3]    = CGSizeMake(40, 24);
-    defBtnSizes[VPAD_CTL_START] = CGSizeMake(48, 20);
-    defBtnSizes[VPAD_CTL_BACK]  = CGSizeMake(48, 20);
+    defBtnSizes[VPAD_CTL_START] = CGSizeMake(56, 22);
+    defBtnSizes[VPAD_CTL_BACK]  = CGSizeMake(52, 22);
 
     for (int i = VPAD_CTL_A; i < VPAD_CTL_COUNT; ++i) {
         NarutoCustomButton* b = [[NarutoCustomButton alloc] initWithControlId:i];
         b.onSelectForEdit = selectCb;
         b.onMovedForEdit = moveCb;
+        b.onJutsuStateChanged = jutsuCb;
         _views[i] = b;
         _baseSizes[i] = defBtnSizes[i];
         [self.controlsLayer addSubview:b];
     }
 
-    // Ultra-slim top-right corner triggers (stay cleanly above Sasuke's HP bar)
-    self.quickPresetBtn = [self makePill:@"2T" frame:CGRectMake(0, 0, 34, 20)
-                                   color:hueColor(1, 0.95) action:@selector(onQuickCyclePreset) compact:YES];
-    self.toggleBtn      = [self makePill:@"PAD" frame:CGRectMake(0, 0, 40, 20)
-                                   color:[UIColor colorWithWhite:0.92 alpha:0.9] action:@selector(onTogglePad) compact:YES];
-    self.studioBtn      = [self makePill:@"EDIT" frame:CGRectMake(0, 0, 44, 20)
-                                   color:hueColor(0, 0.95) action:@selector(onToggleStudio) compact:YES];
-    [self.containerView addSubview:self.quickPresetBtn];
-    [self.containerView addSubview:self.toggleBtn];
-    [self.containerView addSubview:self.studioBtn];
+    // Unified sleek top-right floating capsule toolbar (2T | PAD | EDIT)
+    self.topToolbar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 126, 22)];
+    self.topToolbar.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.68];
+    self.topToolbar.layer.cornerRadius = 11.0;
+    self.topToolbar.layer.borderWidth = 1.0;
+    self.topToolbar.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+    self.topToolbar.exclusiveTouch = YES;
+
+    self.quickPresetBtn = [self makePill:@"2T"   frame:CGRectMake(2,  1, 36, 20)
+                                   color:hueColor(1, 0.96) action:@selector(onQuickCyclePreset) compact:YES];
+    self.toggleBtn      = [self makePill:@"PAD"  frame:CGRectMake(40, 1, 40, 20)
+                                   color:[UIColor colorWithWhite:0.94 alpha:0.95] action:@selector(onTogglePad) compact:YES];
+    self.studioBtn      = [self makePill:@"EDIT" frame:CGRectMake(82, 1, 42, 20)
+                                   color:hueColor(0, 0.96) action:@selector(onToggleStudio) compact:YES];
+    [self.topToolbar addSubview:self.quickPresetBtn];
+    [self.topToolbar addSubview:self.toggleBtn];
+    [self.topToolbar addSubview:self.studioBtn];
+    [self.containerView addSubview:self.topToolbar];
 
     // Full multi-row Studio Customizer bar
     CGFloat pw = 620, ph = 112;
@@ -1762,15 +2317,15 @@ static bool hasPhysicalGameController() {
     self.studioPanel.hidden = YES;
 
     // Row 1 (y = 8)
-    self.slotBtn      = [self makePill:@"Slot 1" frame:CGRectMake(8, 8, 68, 26)
+    self.slotBtn      = [self makePill:@"Slot 1"    frame:CGRectMake(8,   8, 68, 26)
                                  color:[UIColor cyanColor] action:@selector(onCycleSlot) compact:NO];
-    self.ctlPickerBtn = [self makePill:@"Ctl: LT" frame:CGRectMake(80, 8, 76, 26)
+    self.ctlPickerBtn = [self makePill:@"Ctl: LT"   frame:CGRectMake(80,  8, 76, 26)
                                  color:[UIColor yellowColor] action:@selector(onCycleControl) compact:NO];
-    self.bindBtn      = [self makePill:@"Bind: LT" frame:CGRectMake(160, 8, 88, 26)
+    self.bindBtn      = [self makePill:@"Bind: LT"  frame:CGRectMake(160, 8, 88, 26)
                                  color:[UIColor orangeColor] action:@selector(onCycleAction) compact:NO];
     self.shapeBtn     = [self makePill:@"Shape:Rnd" frame:CGRectMake(252, 8, 82, 26)
                                  color:[UIColor whiteColor] action:@selector(onCycleShape) compact:NO];
-    self.colorBtn     = [self makePill:@"Color" frame:CGRectMake(338, 8, 64, 26)
+    self.colorBtn     = [self makePill:@"Color"     frame:CGRectMake(338, 8, 64, 26)
                                  color:[UIColor greenColor] action:@selector(onCycleColor) compact:NO];
     self.infoLbl = [[UILabel alloc] initWithFrame:CGRectMake(408, 8, 204, 26)];
     self.infoLbl.textColor = [UIColor colorWithWhite:0.85 alpha:1.0];
@@ -1778,20 +2333,22 @@ static bool hasPhysicalGameController() {
     self.infoLbl.textAlignment = NSTextAlignmentRight;
     self.infoLbl.text = @"Drag item • Tap to edit";
 
-    // Row 2 (y = 40)
-    self.toggleModeBtn = [self makePill:@"Toggle:ON" frame:CGRectMake(8, 40, 90, 26)
+    // Row 2 (y = 40) — 8 pills cleanly spaced across 620pt
+    self.toggleModeBtn = [self makePill:@"Hyb:ON"   frame:CGRectMake(8,   40, 74, 26)
                                   color:[UIColor whiteColor] action:@selector(onToggleMode) compact:NO];
-    self.hideCtlBtn    = [self makePill:@"Show:YES" frame:CGRectMake(104, 40, 82, 26)
+    self.hideCtlBtn    = [self makePill:@"Show:YES" frame:CGRectMake(87,  40, 72, 26)
                                   color:[UIColor whiteColor] action:@selector(onToggleHideCtl) compact:NO];
-    self.lockCtlBtn    = [self makePill:@"Lock:NO" frame:CGRectMake(192, 40, 82, 26)
+    self.lockCtlBtn    = [self makePill:@"Lock:NO"  frame:CGRectMake(164, 40, 68, 26)
                                   color:[UIColor whiteColor] action:@selector(onToggleLockCtl) compact:NO];
-    self.snapBtn       = [self makePill:@"Grid:ON" frame:CGRectMake(280, 40, 82, 26)
+    self.snapBtn       = [self makePill:@"Grid:ON"  frame:CGRectMake(237, 40, 66, 26)
                                   color:[UIColor cyanColor] action:@selector(onToggleSnap) compact:NO];
-    self.dynStickBtn   = [self makePill:@"Stk:STAT" frame:CGRectMake(368, 40, 82, 26)
+    self.dynStickBtn   = [self makePill:@"Stk:STAT" frame:CGRectMake(308, 40, 76, 26)
                                   color:[UIColor cyanColor] action:@selector(onToggleDynStick) compact:NO];
-    self.hapticBtn     = [self makePill:@"Vib:ON" frame:CGRectMake(456, 40, 74, 26)
+    self.camSwipeBtn   = [self makePill:@"Cam:SWP"  frame:CGRectMake(389, 40, 76, 26)
+                                  color:[UIColor cyanColor] action:@selector(onToggleCamSwipe) compact:NO];
+    self.hapticBtn     = [self makePill:@"Vib:ON"   frame:CGRectMake(470, 40, 64, 26)
                                   color:[UIColor greenColor] action:@selector(onToggleHaptic) compact:NO];
-    UIButton* resetBtn = [self makePill:@"Reset" frame:CGRectMake(536, 40, 76, 26)
+    UIButton* resetBtn = [self makePill:@"Reset"    frame:CGRectMake(539, 40, 73, 26)
                                   color:[UIColor colorWithRed:1.0 green:0.45 blue:0.45 alpha:1.0]
                                  action:@selector(onResetSlot) compact:NO];
 
@@ -1826,7 +2383,7 @@ static bool hasPhysicalGameController() {
     for (UIView* sub in @[
         self.slotBtn, self.ctlPickerBtn, self.bindBtn, self.shapeBtn, self.colorBtn, self.infoLbl,
         self.toggleModeBtn, self.hideCtlBtn, self.lockCtlBtn,
-        self.snapBtn, self.dynStickBtn, self.hapticBtn, resetBtn,
+        self.snapBtn, self.dynStickBtn, self.camSwipeBtn, self.hapticBtn, resetBtn,
         lSz, self.scaleSlider, lIA, self.itemAlphaSlider, lMA, self.masterAlphaSlider,
         lDZ, self.deadzoneSlider, saveBtn
     ]) {
@@ -1839,6 +2396,7 @@ static bool hasPhysicalGameController() {
 }
 
 - (void)releaseAllControls {
+    [self.cameraPadView resetCameraPad];
     for (int i = 0; i < VPAD_CTL_COUNT; ++i) {
         if ([_views[i] isKindOfClass:[NarutoCustomButton class]]) {
             [(NarutoCustomButton*)_views[i] forceRelease];
@@ -1874,17 +2432,22 @@ static bool hasPhysicalGameController() {
 
     [self.shapeBtn setTitle:(ic.shape == 0 ? @"Shape:Rnd" : @"Shape:Box") forState:UIControlStateNormal];
     [self.colorBtn setTitleColor:hueColor(ic.accentHue, 1.0) forState:UIControlStateNormal];
-    [self.toggleModeBtn setTitle:(ic.toggleMode ? @"Toggle:ON" : @"Toggle:OFF") forState:UIControlStateNormal];
+    [self.toggleModeBtn setTitle:(ic.toggleMode ? @"Hyb:ON" : @"Hyb:OFF") forState:UIControlStateNormal];
     [self.toggleModeBtn setTitleColor:(ic.toggleMode ? [UIColor greenColor] : [UIColor whiteColor])
                             forState:UIControlStateNormal];
     [self.hideCtlBtn setTitle:(ic.hidden ? @"Show:NO" : @"Show:YES") forState:UIControlStateNormal];
     [self.lockCtlBtn setTitle:(ic.locked ? @"Lock:YES" : @"Lock:NO") forState:UIControlStateNormal];
     [self.snapBtn setTitle:(p.snapToGrid ? @"Grid:ON" : @"Grid:OFF") forState:UIControlStateNormal];
+
     NSString* stkLabel = @"Stk:STAT";
     if (p.dynamicLeftStick && p.dynamicRightStick) stkLabel = @"Stk:DYN";
     else if (p.dynamicLeftStick) stkLabel = @"Stk:L-DYN";
     else if (p.dynamicRightStick) stkLabel = @"Stk:R-DYN";
     [self.dynStickBtn setTitle:stkLabel forState:UIControlStateNormal];
+
+    [self.camSwipeBtn setTitle:(p.cameraSwipeEnabled ? @"Cam:SWP" : @"Cam:OFF") forState:UIControlStateNormal];
+    [self.camSwipeBtn setTitleColor:(p.cameraSwipeEnabled ? [UIColor cyanColor] : [UIColor colorWithWhite:0.75 alpha:1.0])
+                           forState:UIControlStateNormal];
     [self.hapticBtn setTitle:(p.hapticsEnabled ? @"Vib:ON" : @"Vib:OFF") forState:UIControlStateNormal];
 
     self.scaleSlider.value = (float)ic.scale;
@@ -2038,6 +2601,7 @@ static bool hasPhysicalGameController() {
         activeProfileLocked().snapToGrid = !activeProfileLocked().snapToGrid;
     }
     [self syncControlsToSelected];
+    [self refreshAll];
 }
 
 - (void)onToggleDynStick {
@@ -2045,18 +2609,24 @@ static bool hasPhysicalGameController() {
         VPadLockGuard lock(g_vpadMtx);
         VPadProfile& p = activeProfileLocked();
         if (!p.dynamicLeftStick && !p.dynamicRightStick) {
-            // STAT -> L-DYN
             p.dynamicLeftStick = true;
             p.dynamicRightStick = false;
         } else if (p.dynamicLeftStick && !p.dynamicRightStick) {
-            // L-DYN -> BOTH DYN
             p.dynamicLeftStick = true;
             p.dynamicRightStick = true;
         } else {
-            // BOTH DYN (or R-DYN) -> STAT
             p.dynamicLeftStick = false;
             p.dynamicRightStick = false;
         }
+    }
+    [self syncControlsToSelected];
+}
+
+- (void)onToggleCamSwipe {
+    [self.cameraPadView resetCameraPad];
+    {
+        VPadLockGuard lock(g_vpadMtx);
+        activeProfileLocked().cameraSwipeEnabled = !activeProfileLocked().cameraSwipeEnabled;
     }
     [self syncControlsToSelected];
 }
@@ -2138,9 +2708,7 @@ static bool hasPhysicalGameController() {
     CGFloat topY = std::max((CGFloat)6.0, safe.top + 4.0);
     CGFloat rightX = w - std::max((CGFloat)10.0, safe.right + 6.0);
 
-    self.studioBtn.center      = CGPointMake(rightX - 22.0, topY + 10.0);
-    self.toggleBtn.center      = CGPointMake(rightX - 68.0, topY + 10.0);
-    self.quickPresetBtn.center = CGPointMake(rightX - 110.0, topY + 10.0);
+    self.topToolbar.center = CGPointMake(rightX - 63.0, topY + 11.0);
 
     CGFloat panelScale = (w < 636.0) ? std::max((CGFloat)0.55, (w - 16.0) / 620.0) : 1.0;
     self.studioPanel.transform = CGAffineTransformMakeScale(panelScale, panelScale);
@@ -2148,16 +2716,21 @@ static bool hasPhysicalGameController() {
 
     bool enabled = true;
     bool editing = false;
-    CGFloat masterOp = 0.62;
+    bool showGrid = false;
+    CGFloat masterOp = 0.68;
     VPadItemConfig snapCfg[VPAD_CTL_COUNT];
     {
         VPadLockGuard lock(g_vpadMtx);
         const VPadProfile& p = activeProfileLocked();
         enabled = p.enabled;
         editing = p.editMode;
+        showGrid = p.editMode && p.snapToGrid;
         masterOp = p.masterOpacity;
         for (int i = 0; i < VPAD_CTL_COUNT; ++i) snapCfg[i] = p.items[i];
     }
+
+    self.editGridView.hidden = !showGrid;
+    if (showGrid) [self.editGridView rebuildGrid];
 
     bool hideForPhys = (!editing && hasPhysicalGameController());
     self.controlsLayer.hidden = (!enabled || hideForPhys);
@@ -2209,7 +2782,21 @@ static bool hasPhysicalGameController() {
     if (self.containerView.superview != targetWin) {
         [self.containerView removeFromSuperview];
         self.containerView.frame = targetWin.bounds;
-        [targetWin addSubview:self.containerView];
+        UIView* perfOverlay = nil;
+        Class perfCls = NSClassFromString(@"NarutoPerfPassthroughView");
+        if (perfCls) {
+            for (UIView* sub in targetWin.subviews) {
+                if ([sub isKindOfClass:perfCls]) {
+                    perfOverlay = sub;
+                    break;
+                }
+            }
+        }
+        if (perfOverlay) {
+            [targetWin insertSubview:self.containerView belowSubview:perfOverlay];
+        } else {
+            [targetWin addSubview:self.containerView];
+        }
     }
     ensureSDLVirtualJoystick(false);
     [self refreshAll];
