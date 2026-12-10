@@ -488,6 +488,7 @@ def package_ipa(moltenvk_fw):
         'UIRequiredDeviceCapabilities': ['arm64', 'metal'],
         'UIFileSharingEnabled': True,
         'LSSupportsOpeningDocumentsInPlace': True,
+        'LSApplicationCategoryType': 'public.app-category.games',
         'LSSupportsGameMode': True,
         'CADisableMinimumFrameDurationOnPhone': True,
         'UIApplicationSupportsIndirectInputEvents': True,
@@ -679,7 +680,7 @@ def main():
     h_sdk = hashlib.sha256()
     h_sdk.update((ROOT / 'ios_patcher.py').read_bytes())
     h_sdk.update(best_cpu.encode())
-    h_sdk.update(b'perf_v12_6_a19_clean')
+    h_sdk.update(b'perf_v12_7_maxopt')
     h_sdk.update(b'fast_dev' if args.fast_dev else (b'full_lto' if use_full_lto else b'thin_lto'))
     h_sdk.update(b'perf_off' if perf_off else b'perf_on')
     h_sdk.update(ENV.get('DEVELOPER_DIR', '').encode())

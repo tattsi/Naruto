@@ -105,6 +105,7 @@ PLUME_IOS_UIKIT_IMPL = r'''
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <pthread.h>
 #include <time.h>
@@ -514,16 +515,23 @@ void* g_iosGpuWaitIdleCtx = nullptr;
 thread_local int g_iosGpuEnterDepth = 0;
 
 static void narutoIOSResumeAudioSequenced(void) {
+    if (g_iosGpuPaused.load(std::memory_order_acquire)) {
+        return;
+    }
     Class avCls = NSClassFromString(@"AVAudioSession");
     SEL sharedSel = NSSelectorFromString(@"sharedInstance");
     if (avCls && [avCls respondsToSelector:sharedSel]) {
         id session = ((id (*)(id, SEL))objc_msgSend)(avCls, sharedSel);
         if (session) {
+            const char* catEnv = std::getenv("SDL_AUDIO_CATEGORY");
+            NSString* catName = (catEnv && std::strcmp(catEnv, "playback") == 0)
+                ? @"AVAudioSessionCategoryPlayback"
+                : @"AVAudioSessionCategorySoloAmbient";
             NSError* err = nil;
             SEL setCatSel = NSSelectorFromString(@"setCategory:error:");
             if ([session respondsToSelector:setCatSel]) {
                 ((BOOL (*)(id, SEL, NSString*, NSError**))objc_msgSend)(
-                    session, setCatSel, @"AVAudioSessionCategoryPlayback", &err);
+                    session, setCatSel, catName, &err);
             }
             err = nil;
             SEL setActiveSel = NSSelectorFromString(@"setActive:error:");
@@ -534,6 +542,9 @@ static void narutoIOSResumeAudioSequenced(void) {
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
+        if (g_iosGpuPaused.load(std::memory_order_acquire)) {
+            return;
+        }
         using SdlAudioPauseFn = void (*)(bool);
         static SdlAudioPauseFn sdlPauseFn = nullptr;
         if (!sdlPauseFn) {
@@ -560,8 +571,10 @@ static void narutoIOSControlAudioForBackground(bool pause) {
     }
 }
 
-static void narutoIOSPauseGpu(const char* reason, bool drainDevice) {
-    narutoIOSControlAudioForBackground(true);
+static void narutoIOSPauseGpu(const char* reason, bool drainDevice, bool pauseAudio) {
+    if (pauseAudio) {
+        narutoIOSControlAudioForBackground(true);
+    }
     pthread_mutex_lock(&g_iosGpuMtx);
     const bool wasPaused = g_iosGpuPaused.exchange(true, std::memory_order_seq_cst);
     g_iosGpuPauseEpoch.fetch_add(1, std::memory_order_seq_cst);
@@ -629,14 +642,14 @@ static void narutoIOSEnsureLifecycleObservers(void) {
                      queue:nil
                 usingBlock:^(NSNotification* note) {
         (void)note;
-        narutoIOSPauseGpu("WillResignActive", false);
+        narutoIOSPauseGpu("WillResignActive", false, false);
     }];
     [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
                     object:nil
                      queue:nil
                 usingBlock:^(NSNotification* note) {
         (void)note;
-        narutoIOSPauseGpu("DidEnterBackground", true);
+        narutoIOSPauseGpu("DidEnterBackground", true, true);
     }];
     [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                     object:nil
@@ -651,14 +664,14 @@ static void narutoIOSEnsureLifecycleObservers(void) {
                          queue:nil
                     usingBlock:^(NSNotification* note) {
             (void)note;
-            narutoIOSPauseGpu("SceneWillDeactivate", true);
+            narutoIOSPauseGpu("SceneWillDeactivate", true, false);
         }];
         [nc addObserverForName:UISceneDidEnterBackgroundNotification
                         object:nil
                          queue:nil
                     usingBlock:^(NSNotification* note) {
             (void)note;
-            narutoIOSPauseGpu("SceneDidEnterBackground", true);
+            narutoIOSPauseGpu("SceneDidEnterBackground", true, true);
         }];
         [nc addObserverForName:UISceneDidActivateNotification
                         object:nil
@@ -678,12 +691,16 @@ static void narutoIOSEnsureLifecycleObservers(void) {
         g_iosThermalState.store(st, std::memory_order_relaxed);
         fprintf(stderr, "[ios_thermal] thermalState -> %d\n", st);
     }];
-    [nc addObserverForName:NSClassFromString(@"AVAudioSessionInterruptionNotification")
+    [nc addObserverForName:@"AVAudioSessionInterruptionNotification"
                     object:nil
                      queue:nil
                 usingBlock:^(NSNotification* note) {
         NSNumber* typeNum = note.userInfo[@"AVAudioSessionInterruptionTypeKey"];
-        if (typeNum && [typeNum integerValue] == 0) {
+        if (!typeNum) return;
+        NSInteger itype = [typeNum integerValue];
+        if (itype == 1) {
+            narutoIOSControlAudioForBackground(true);
+        } else if (itype == 0 && !g_iosGpuPaused.load(std::memory_order_acquire)) {
             narutoIOSResumeAudioSequenced();
         }
     }];
@@ -701,16 +718,12 @@ extern "C" void naruto_ios_gpu_register_idle_fn(void (*fn)(void*), void* ctx) {
 
 extern "C" void naruto_ios_gpu_enter(void) {
     if (g_iosGpuEnterDepth++ > 0) return;
-    if (__builtin_expect(!g_iosLifecycleInstalled.load(std::memory_order_relaxed), 0)) {
+    if (__builtin_expect(!g_iosLifecycleInstalled.load(std::memory_order_acquire), 0)) {
         narutoIOSEnsureLifecycleObservers();
     }
-    if (__builtin_expect(!g_iosGpuPaused.load(std::memory_order_relaxed), 1)) {
-        g_iosGpuActiveOps.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-
-    g_iosGpuActiveOps.fetch_add(1, std::memory_order_acq_rel);
-    if (!g_iosGpuPaused.load(std::memory_order_acquire)) {
+    // Race-free lockless Dekker fast-path on ARM64: publish active op BEFORE checking pause state.
+    g_iosGpuActiveOps.fetch_add(1, std::memory_order_seq_cst);
+    if (__builtin_expect(!g_iosGpuPaused.load(std::memory_order_seq_cst), 1)) {
         return;
     }
 
@@ -738,12 +751,9 @@ extern "C" void naruto_ios_gpu_leave(void) {
         g_iosGpuEnterDepth = 0;
         return;
     }
-    if (__builtin_expect(!g_iosGpuWaiterActive.load(std::memory_order_relaxed), 1)) {
-        g_iosGpuActiveOps.fetch_sub(1, std::memory_order_relaxed);
-        return;
-    }
-    const int prev = g_iosGpuActiveOps.fetch_sub(1, std::memory_order_acq_rel);
-    if (prev <= 1 && g_iosGpuWaiterActive.load(std::memory_order_acquire)) {
+    // Decrement BEFORE inspecting waiter flag so pause waiter can never miss the final wakeup.
+    const int prev = g_iosGpuActiveOps.fetch_sub(1, std::memory_order_seq_cst);
+    if (__builtin_expect(prev <= 1 && g_iosGpuWaiterActive.load(std::memory_order_seq_cst), 0)) {
         pthread_mutex_lock(&g_iosGpuMtx);
         pthread_cond_broadcast(&g_iosGpuIdleCond);
         pthread_mutex_unlock(&g_iosGpuMtx);
@@ -1543,7 +1553,7 @@ def patch_plume(pc: Path, plume: Path):
             '\n#endif\n'
         )
 
-    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V20')
+    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V21')
 
 
 def patch_volk_ios(plume: Path):
@@ -3039,20 +3049,28 @@ def patch_ios_msaa_off_and_pacing(pc: Path, sdk: Path):
 
     frame_cpp = pc / 'app/src/gpu/d3d/frame.cpp'
     def trim_swap_spin(text: str) -> str:
+        text = re.sub(r'^/\* NARUTO_IOS_A19_IOS_NO_SWAP_SPIN_V\d+ \*/\n', '', text)
         old_spin = (
             'while (platform::Ticks() < target) {\n'
             '      platform::Pause();\n'
             '    }'
         )
-        if old_spin in text:
-            text = text.replace(
-                old_spin,
-                '#if !(defined(__APPLE__) && TARGET_OS_IPHONE)\n'
-                '    ' + old_spin + '\n'
-                '#endif'
-            )
-        return text
-    patch_file(frame_cpp, trim_swap_spin, tag='IOS_NO_SWAP_SPIN_V1', quiet_miss=True)
+        if old_spin not in text:
+            return text
+        hdr = '' if 'TargetConditionals.h' in text else (
+            '#if defined(__APPLE__)\n'
+            '#include <TargetConditionals.h>\n'
+            '#endif\n'
+        )
+        if '#if !(defined(__APPLE__) && TARGET_OS_IPHONE)\n    ' + old_spin in text:
+            return hdr + text
+        return hdr + text.replace(
+            old_spin,
+            '#if !(defined(__APPLE__) && TARGET_OS_IPHONE)\n'
+            '    ' + old_spin + '\n'
+            '#endif'
+        )
+    patch_file(frame_cpp, trim_swap_spin, tag='IOS_NO_SWAP_SPIN_V2', quiet_miss=True)
 
     comp_cpp = pc / 'app/src/gpu/backend/vulkan/completion.cpp'
     def boost_completion_qos(text: str) -> str:
@@ -3070,7 +3088,7 @@ def patch_ios_msaa_off_and_pacing(pc: Path, sdk: Path):
     patch_file(comp_cpp, boost_completion_qos, tag='IOS_COMPLETION_QOS_V1', quiet_miss=True)
 
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v12.7 MAXOPT (MSAA1_UNLOCK + AUDIO_FIX + CLEAN_VPAD + HOTPATH_OPT))...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v12.7 MAXOPT FIXED (MSAA1_UNLOCK + AUDIO_FIX + CLEAN_VPAD + HOTPATH_OPT))...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)
