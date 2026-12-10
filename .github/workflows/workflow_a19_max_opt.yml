@@ -8,11 +8,15 @@ on:
         type: boolean
         default: false
       use_xcode26:
-        description: 'Сборка на Xcode 26 (новее Clang + -mcpu=apple-a19/a18; первый прогон соберёт новый кэш)'
+        description: 'Сборка на Xcode 26 (новее Clang + -mcpu=apple-a19/a18)'
+        type: boolean
+        default: true
+      full_lto:
+        description: 'Максимум на 100%: полный -flto=full (дольше линковка, чуть выше пиковый CPU)'
         type: boolean
         default: false
       fast_dev:
-        description: 'Быстрая отладочная линковка без ThinLTO'
+        description: 'Быстрая отладочная линковка без LTO (для теста правок UI/пада)'
         type: boolean
         default: false
 
@@ -80,9 +84,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-ios/sdk-ios-install
-          key: ${{ runner.os }}-naruto-sdk-ios-v2-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ hashFiles('ios_patcher.py', 'build_ios.py') }}
+          key: ${{ runner.os }}-naruto-sdk-ios-v4-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-${{ hashFiles('ios_patcher.py', 'build_ios.py') }}
           restore-keys: |
-            ${{ runner.os }}-naruto-sdk-ios-v2-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-
+            ${{ runner.os }}-naruto-sdk-ios-v4-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-
 
       - name: Restore Shader Store Cache
         id: shader_cache
@@ -99,21 +103,24 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-ios/ccache
-          key: ${{ runner.os }}-naruto-ccache-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ github.run_id }}
+          key: ${{ runner.os }}-naruto-ccache-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-${{ github.run_id }}
           restore-keys: |
-            ${{ runner.os }}-naruto-ccache-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-
-            ${{ runner.os }}-naruto-ccache-${{ inputs.fast_dev }}-
+            ${{ runner.os }}-naruto-ccache-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-
+            ${{ runner.os }}-naruto-ccache-${{ steps.xcode.outputs.tag }}-
             ${{ runner.os }}-naruto-ccache-
 
       - name: Build optimized A19 IPA
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           AUDIT_ONLY: ${{ inputs.audit_only }}
+          USE_XCODE26: ${{ inputs.use_xcode26 }}
+          FULL_LTO: ${{ inputs.full_lto }}
           FAST_DEV: ${{ inputs.fast_dev }}
         run: |
           set -o pipefail
           python3 -m py_compile build_ios.py ios_patcher.py
           flag=$(printf '%s' "$AUDIT_ONLY" | tr '[:upper:]' '[:lower:]')
+          flto=$(printf '%s' "$FULL_LTO" | tr '[:upper:]' '[:lower:]')
           fast=$(printf '%s' "$FAST_DEV" | tr '[:upper:]' '[:lower:]')
           if [ "$flag" = "true" ]; then
             python3 -u build_ios.py --audit-only
@@ -122,6 +129,8 @@ jobs:
             extra=""
             if [ "$fast" = "true" ]; then
               extra="--fast-dev"
+            elif [ "$flto" = "true" ]; then
+              extra="--full-lto"
             fi
             python3 -u build_ios.py $extra 2>&1 | tee build.log || {
               python3 - <<'PY' | tee short_error.txt
@@ -191,7 +200,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: build-ios/sdk-ios-install
-          key: ${{ runner.os }}-naruto-sdk-ios-v2-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ hashFiles('ios_patcher.py', 'build_ios.py') }}
+          key: ${{ runner.os }}-naruto-sdk-ios-v4-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-${{ hashFiles('ios_patcher.py', 'build_ios.py') }}
 
       - name: Save Shader Store Cache
         if: always() && steps.shader_cache.outputs.cache-hit != 'true' && steps.check_host.outputs.has_shaders == 'true'
@@ -205,7 +214,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: build-ios/ccache
-          key: ${{ runner.os }}-naruto-ccache-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ github.run_id }}
+          key: ${{ runner.os }}-naruto-ccache-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-${{ github.run_id }}
 
       - name: Upload Audit Report
         if: ${{ inputs.audit_only }}
