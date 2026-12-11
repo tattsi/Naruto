@@ -172,7 +172,7 @@ def apply_patches(repo, patches):
 
 
 def run_audit():
-    """Выгрузка контракта gpu::Engine, фабрики бэкендов, CMake и шейдер-пайплайна для нативного Metal."""
+    """Быстрая 30-секундная выгрузка горячего пути Vulkan-бэкенда (draw.inc, resolve.inc, present.inc, backend.cpp и т.д.) без компиляции."""
     AUDIT_OUT.parent.mkdir(parents=True, exist_ok=True)
     out = []
 
@@ -188,42 +188,33 @@ def run_audit():
         if max_lines is not None and len(lines) > max_lines:
             out.append(f'... <truncated {len(lines) - max_lines} lines>')
 
-    # 1. Дерево файлов app/src/gpu и tools/native-renderer
-    for rel_dir in ('app/src/gpu', 'tools/native-renderer'):
-        base = PC / rel_dir
-        out.append(f'\n===== TREE: {rel_dir} =====')
-        if base.is_dir():
-            for p in sorted(base.rglob('*')):
-                if p.is_file():
-                    out.append(p.relative_to(PC).as_posix())
-        else:
-            out.append('<MISSING>')
-
-    # 2. Весь базовый интерфейс бэкенда (не vulkan/d3d12)
-    backend_dir = PC / 'app/src/gpu/backend'
-    if backend_dir.is_dir():
-        for p in sorted(backend_dir.iterdir()):
-            if p.is_file() and p.suffix in ('.h', '.hpp', '.cpp', '.cc'):
-                dump_file(f'BACKEND {p.name}', p)
-
-    # 3. Шейдерный пакет, настройки, форматы, UI, CMake и скрипты шейдер-кэша
-    for rel in (
-        'app/CMakeLists.txt',
-        'app/src/gpu/settings.h',
-        'app/src/gpu/settings.cpp',
-        'app/src/gpu/shaders/package.h',
-        'app/src/gpu/shaders/package.cpp',
-        'app/src/gpu/shaders/pipelines.h',
-        'app/src/gpu/common/platform.h',
-        'app/src/gpu/common/platform_posix.cpp',
-        'app/src/gpu/d3d/present.cpp',
-        'app/src/gpu/backend/vulkan/formats.h',
-        'app/src/gpu/backend/vulkan/completion.h',
-        'app/src/gpu/backend/vulkan/ui.inc',
-        'tools/native-renderer/shader-cache.cmake',
-        'tools/native-renderer/build-shader-cache.py',
+    # 1. Полный дамп горячего пути Vulkan-бэкенда (без обрезки!)
+    vk_dir = PC / 'app/src/gpu/backend/vulkan'
+    for name in (
+        'draw.inc',
+        'resolve.inc',
+        'present.inc',
+        'output.inc',
+        'ui.inc',
+        'graphics.h',
+        'draw_cache.h',
+        'backend.cpp',
     ):
-        dump_file(f'PC {rel}', PC / rel)
+        dump_file(f'VULKAN {name}', vk_dir / name, max_lines=None)
+
+    # 2. Скрипт расширения Plume Vulkan и ключевые macOS-патчи под MoltenVK
+    dump_file('PC app/cmake/extend-plume-vulkan.py', PC / 'app/cmake/extend-plume-vulkan.py', max_lines=None)
+    mac_patches = MACOS_PORT / 'macos/patches/pc'
+    if mac_patches.is_dir():
+        for patch_file in sorted(mac_patches.glob('*.patch')):
+            # Пропускаем патч достижений (120 KB), оставляем всё, что касается рендера/FPS/MoltenVK
+            if 'achievement' in patch_file.name.lower():
+                continue
+            dump_file(f'MACOS_PATCH {patch_file.name}', patch_file, max_lines=None)
+
+    # 3. Также проверяем, как d3d/pass.cpp и d3d/frame.cpp зовут Clear / Resolve / CloseFrame
+    dump_file('PC app/src/gpu/d3d/pass.cpp', PC / 'app/src/gpu/d3d/pass.cpp', max_lines=None)
+    dump_file('PC app/src/gpu/d3d/frame.cpp (tail)', PC / 'app/src/gpu/d3d/frame.cpp', max_lines=800)
 
     AUDIT_OUT.write_text('\n'.join(out) + '\n', encoding='utf-8')
     print(f'[AUDIT] Written {AUDIT_OUT} ({AUDIT_OUT.stat().st_size / 1024:.1f} KB)', flush=True)

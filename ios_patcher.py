@@ -3756,9 +3756,9 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
         ('graphics.h',   'VK_TBDR_GRAPHICS_V2'),
         ('resolve.inc',  'VK_TBDR_RESOLVE_V3'),
         ('present.inc',  'VK_TBDR_PRESENT_V4'),
-        ('output.inc',   'VK_TBDR_OUTPUT_V4'),
-        ('draw.inc',     'VK_TBDR_DRAW_V4'),
-        ('backend.cpp',  'VK_TBDR_UMA_BACKEND_V4'),
+        ('output.inc',   'VK_TBDR_OUTPUT_V5'),
+        ('draw.inc',     'VK_TBDR_DRAW_V5'),
+        ('backend.cpp',  'VK_TBDR_UMA_BACKEND_V5'),
     )
     raw_map: dict[str, str] = {}
     already_patched = 0
@@ -4277,10 +4277,77 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
         '  if (back.pending) back.present_seq = ++s.next_present_seq;',
         'output.inc::Present_seq_stamp',
     )
-    staged['output.inc'] = (vk / 'output.inc', 'VK_TBDR_OUTPUT_V4', t)
+    staged['output.inc'] = (vk / 'output.inc', 'VK_TBDR_OUTPUT_V5', t)
 
     # --- 6. draw.inc (EnsureDrawCache + Deferred LOAD_OP_CLEAR + stack VkImageView[2] + Thermal AF + Retain Dedup) ---
     t = raw_map['draw.inc']
+    t = _sub_exact(
+        t,
+        '    auto color = s.surfaces.find(r.color_key), depth = s.surfaces.find(r.depth_key);\n'
+        '    const bool has_color = color != s.surfaces.end();\n'
+        '    const bool has_depth = (r.depth_enable || r.stencil_enable) && depth != s.surfaces.end();',
+        '    auto color = s.surfaces.find(r.color_key), depth = s.surfaces.find(r.depth_key);\n'
+        '    const bool has_color = color != s.surfaces.end();\n'
+        '    bool has_depth = (r.depth_enable || r.stencil_enable) && depth != s.surfaces.end();\n'
+        '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+        '    if (!has_depth && has_color && r.depth_key && depth != s.surfaces.end() &&\n'
+        '        depth->second.desc.format == SurfaceFormat::DepthStencil &&\n'
+        '        depth->second.desc.samples == color->second.desc.samples &&\n'
+        '        depth->second.desc.width >= color->second.desc.width &&\n'
+        '        depth->second.desc.height >= color->second.desc.height) {\n'
+        '      has_depth = true;\n'
+        '    }\n'
+        '#endif',
+        'draw.inc::PrefetchPipelines_sticky_depth',
+    )
+    t = _sub_exact(
+        t,
+        '  if (r.depth_enable || r.stencil_enable) {\n'
+        '    auto it = s.surfaces.find(r.depth_key);\n'
+        '    if (it == s.surfaces.end() || it->second.desc.format != SurfaceFormat::DepthStencil) return fail("native-draw-depth-surface");\n'
+        '    depth = &it->second;\n'
+        '    if (color && (depth->desc.samples != color->desc.samples || depth->desc.width < color->desc.width ||\n'
+        '                  depth->desc.height < color->desc.height)) return fail("native-draw-depth-surface");\n'
+        '  }',
+        '  if (r.depth_enable || r.stencil_enable) {\n'
+        '    auto it = s.surfaces.find(r.depth_key);\n'
+        '    if (it == s.surfaces.end() || it->second.desc.format != SurfaceFormat::DepthStencil) return fail("native-draw-depth-surface");\n'
+        '    depth = &it->second;\n'
+        '    if (color && (depth->desc.samples != color->desc.samples || depth->desc.width < color->desc.width ||\n'
+        '                  depth->desc.height < color->desc.height)) return fail("native-draw-depth-surface");\n'
+        '  }\n'
+        '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+        '  // TBDR RenderPass Merger: keep depth attached when depth/stencil test is disabled (pipeline has test=0, write=0)\n'
+        '  // and keep active color attached during depth-only draws (pipeline has w[17]=1 -> colorWriteMask=0, VS-only).\n'
+        '  if (!depth && color) {\n'
+        '    if (r.depth_key) {\n'
+        '      auto it = s.surfaces.find(r.depth_key);\n'
+        '      if (it != s.surfaces.end() && it->second.desc.format == SurfaceFormat::DepthStencil &&\n'
+        '          it->second.desc.samples == color->desc.samples &&\n'
+        '          it->second.desc.width >= color->desc.width && it->second.desc.height >= color->desc.height) {\n'
+        '        depth = &it->second;\n'
+        '        ++s.edp_kept_d;\n'
+        '      }\n'
+        '    }\n'
+        '    if (!depth && s.batch.draw_pass_active && s.batch.draw_color == color->Image() &&\n'
+        '        s.batch.draw_depth_surf && s.batch.draw_depth_surf->desc.samples == color->desc.samples &&\n'
+        '        s.batch.draw_depth_surf->desc.width >= color->desc.width &&\n'
+        '        s.batch.draw_depth_surf->desc.height >= color->desc.height) {\n'
+        '      depth = s.batch.draw_depth_surf;\n'
+        '      ++s.edp_kept_d;\n'
+        '    }\n'
+        '  }\n'
+        '  if (!color && r.depth_only && depth && s.batch.draw_pass_active &&\n'
+        '      s.batch.draw_depth == depth->Image() && s.batch.draw_color_surf &&\n'
+        '      s.batch.draw_color_surf->desc.samples == depth->desc.samples &&\n'
+        '      s.batch.draw_color_surf->desc.width == depth->desc.width &&\n'
+        '      s.batch.draw_color_surf->desc.height == depth->desc.height) {\n'
+        '    color = s.batch.draw_color_surf;\n'
+        '    ++s.edp_kept_c;\n'
+        '  }\n'
+        '#endif',
+        'draw.inc::Sticky_depth_and_color_rp_merge',
+    )
     t = _sub_exact(
         t,
         '  if (!s.batch.graphics) {\n'
@@ -4336,8 +4403,10 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
         '  const bool clear_c = color && color->pending_clear_color;\n'
         '  const bool clear_d = depth && depth->pending_clear_depth;\n'
         '  const bool clear_s = depth && depth->pending_clear_stencil;\n'
-        '  if (s.batch.draw_pass_active && (s.batch.draw_color != color_image || s.batch.draw_depth != depth_image || clear_c || clear_d || clear_s))\n'
-        '    s.EndDrawPass();\n'
+        '  if (s.batch.draw_pass_active && (s.batch.draw_color != color_image || s.batch.draw_depth != depth_image || clear_c || clear_d || clear_s)) {\n'
+        '    const bool rt_diff = (s.batch.draw_color != color_image || s.batch.draw_depth != depth_image);\n'
+        '    s.EndDrawPass(rt_diff ? 1 : 2);\n'
+        '  }\n'
         '  auto* p = static_cast<GraphicsPipeline*>(pipeline.get());\n'
         '  if (!s.batch.draw_pass_active) {\n'
         '    VkImageView attachments[2]{};\n'
@@ -4380,10 +4449,12 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
         '    vkCmdBeginRenderPass(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);\n'
         '    if (clear_c) color->pending_clear_color = false;\n'
         '    if (clear_d) depth->pending_clear_depth = false;\n'
-        '    if (clear_s) depth->pending_clear_stencil = false;',
+        '    if (clear_s) depth->pending_clear_stencil = false;\n'
+        '    s.batch.draw_color_surf = color;\n'
+        '    s.batch.draw_depth_surf = depth;',
         'draw.inc::DrawIndexed_rp',
     )
-    staged['draw.inc'] = (vk / 'draw.inc', 'VK_TBDR_DRAW_V4', t)
+    staged['draw.inc'] = (vk / 'draw.inc', 'VK_TBDR_DRAW_V5', t)
 
     # --- 7. backend.cpp ---
     t = raw_map['backend.cpp']
@@ -4423,6 +4494,100 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
         '  }\n'
         '  VkCommandBuffer DrawCommands() const { return static_cast<plume::VulkanCommandList*>(batch.list.get())->vk; }',
         'backend.cpp::EnsureDrawCache',
+    )
+    t = _sub_exact(
+        t,
+        '  void EndDrawPass() {\n'
+        '    if (!batch.draw_pass_active) return;\n'
+        '    vkCmdEndRenderPass(DrawCommands());\n'
+        '    batch.draw_pass_active = false;\n'
+        '    batch.draw_bindings_valid = false;\n'
+        '  }\n'
+        '  // Transfers, clears, auxiliary passes and submission leave the draw pass.\n'
+        '  VkCommandBuffer Commands() { EndDrawPass(); return DrawCommands(); }\n'
+        '  void DrawTransition(VkImage image, VkImageAspectFlags aspect, SyncState& state, const Use& use) {\n'
+        '    SyncState next = state;\n'
+        '    VkPipelineStageFlags stages{}; VkAccessFlags access{};\n'
+        '    if (Synchronize(next, use, state.layout != use.layout, stages, access)) EndDrawPass();\n'
+        '    Transition(DrawCommands(), image, aspect, state, use);\n'
+        '  }\n'
+        '  void DrawTransition(VkBuffer buffer, SyncState& state, const Use& use) {\n'
+        '    SyncState next = state;\n'
+        '    VkPipelineStageFlags stages{}; VkAccessFlags access{};\n'
+        '    if (Synchronize(next, use, false, stages, access)) EndDrawPass();\n'
+        '    Transition(DrawCommands(), buffer, state, use);\n'
+        '  }',
+        '  uint32_t edp_frames = 0;\n'
+        '  uint64_t edp_total = 0, edp_sw_rt = 0, edp_sw_clr = 0, edp_clr = 0, edp_res = 0;\n'
+        '  uint64_t edp_tex_up = 0, edp_tex_tr = 0, edp_buf_tr = 0, edp_other = 0, edp_kept_d = 0, edp_kept_c = 0;\n'
+        '  void EndDrawPass(int why = 0) {\n'
+        '    if (!batch.draw_pass_active) return;\n'
+        '    ++edp_total;\n'
+        '    switch (why) {\n'
+        '      case 1: ++edp_sw_rt; break;\n'
+        '      case 2: ++edp_sw_clr; break;\n'
+        '      case 3: ++edp_clr; break;\n'
+        '      case 4: ++edp_res; break;\n'
+        '      case 5: ++edp_tex_up; break;\n'
+        '      case 6: ++edp_tex_tr; break;\n'
+        '      case 7: ++edp_buf_tr; break;\n'
+        '      default: ++edp_other; break;\n'
+        '    }\n'
+        '    vkCmdEndRenderPass(DrawCommands());\n'
+        '    batch.draw_pass_active = false;\n'
+        '    batch.draw_bindings_valid = false;\n'
+        '    batch.draw_color_surf = nullptr;\n'
+        '    batch.draw_depth_surf = nullptr;\n'
+        '  }\n'
+        '  // Transfers, clears, auxiliary passes and submission leave the draw pass.\n'
+        '  VkCommandBuffer Commands(int why = 0) { EndDrawPass(why); return DrawCommands(); }\n'
+        '  void DrawTransition(VkImage image, VkImageAspectFlags aspect, SyncState& state, const Use& use) {\n'
+        '    SyncState next = state;\n'
+        '    VkPipelineStageFlags stages{}; VkAccessFlags access{};\n'
+        '    if (Synchronize(next, use, state.layout != use.layout, stages, access)) EndDrawPass(6);\n'
+        '    Transition(DrawCommands(), image, aspect, state, use);\n'
+        '  }\n'
+        '  void DrawTransition(VkBuffer buffer, SyncState& state, const Use& use) {\n'
+        '    SyncState next = state;\n'
+        '    VkPipelineStageFlags stages{}; VkAccessFlags access{};\n'
+        '    if (Synchronize(next, use, false, stages, access)) EndDrawPass(7);\n'
+        '    Transition(DrawCommands(), buffer, state, use);\n'
+        '  }',
+        'backend.cpp::EndDrawPass_edp_prof',
+    )
+    t = _sub_exact(
+        t,
+        '  struct Batch {',
+        '  struct Surface;\n'
+        '  struct Batch {',
+        'backend.cpp::Forward_decl_Surface',
+    )
+    t = _sub_exact(
+        t,
+        '    bool draw_pass_active = false;\n'
+        '    VkImage draw_color{}, draw_depth{};',
+        '    bool draw_pass_active = false;\n'
+        '    VkImage draw_color{}, draw_depth{};\n'
+        '    Surface* draw_color_surf = nullptr;\n'
+        '    Surface* draw_depth_surf = nullptr;',
+        'backend.cpp::Batch_surf_ptrs',
+    )
+    t = _sub_exact(
+        t,
+        '  state_->surfaces.erase(it);',
+        '  if (state_->batch.draw_color_surf == &it->second || state_->batch.draw_depth_surf == &it->second) {\n'
+        '    state_->EndDrawPass(0);\n'
+        '  }\n'
+        '  state_->surfaces.erase(it);',
+        'backend.cpp::DestroySurface_clear_surf_ptrs',
+    )
+    t = _sub_exact(
+        t,
+        '  const VkCommandBuffer commands = state_->Commands();\n'
+        '  Transition(commands, s.image->image, VK_IMAGE_ASPECT_COLOR_BIT, s.state, kCopyDest, true);',
+        '  const VkCommandBuffer commands = state_->Commands(5);\n'
+        '  Transition(commands, s.image->image, VK_IMAGE_ASPECT_COLOR_BIT, s.state, kCopyDest, true);',
+        'backend.cpp::UploadSampled_edp_tag',
     )
     t = _sub_exact(
         t,
@@ -4530,11 +4695,24 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
         '      const char* v = std::getenv("NARUTO_IOS_THERMAL_AF");\n'
         '      enabled = (v && v[0] == \'0\') ? 0 : 1;\n'
         '    }\n'
-        '    if (!enabled) { thermal_aniso_cap = 16.0f; return; }\n'
-        '    using ThermalFn = int (*)(void);\n'
-        '    static ThermalFn fn = reinterpret_cast<ThermalFn>(dlsym(RTLD_DEFAULT, "naruto_ios_get_thermal_state"));\n'
-        '    const int st = fn ? fn() : 0;\n'
-        '    thermal_aniso_cap = (st <= 0) ? 16.0f : (st == 1) ? 4.0f : (st == 2) ? 2.0f : 1.0f;\n'
+        '    if (!enabled) {\n'
+        '      thermal_aniso_cap = 16.0f;\n'
+        '    } else {\n'
+        '      using ThermalFn = int (*)(void);\n'
+        '      static ThermalFn fn = reinterpret_cast<ThermalFn>(dlsym(RTLD_DEFAULT, "naruto_ios_get_thermal_state"));\n'
+        '      const int st = fn ? fn() : 0;\n'
+        '      thermal_aniso_cap = (st <= 0) ? 16.0f : (st == 1) ? 4.0f : (st == 2) ? 2.0f : 1.0f;\n'
+        '    }\n'
+        '    if (++edp_frames >= 120u) {\n'
+        '      const double inv = 1.0 / double(edp_frames);\n'
+        '      std::fprintf(stderr, "[ios_edp] rp_end=%.1f | sw_rt=%.1f sw_clr=%.1f clr=%.1f res=%.1f tex_up=%.1f tex_tr=%.1f buf_tr=%.1f other=%.1f | kept_d=%.1f kept_c=%.1f\\n",\n'
+        '                   double(edp_total) * inv, double(edp_sw_rt) * inv, double(edp_sw_clr) * inv,\n'
+        '                   double(edp_clr) * inv, double(edp_res) * inv, double(edp_tex_up) * inv,\n'
+        '                   double(edp_tex_tr) * inv, double(edp_buf_tr) * inv, double(edp_other) * inv,\n'
+        '                   double(edp_kept_d) * inv, double(edp_kept_c) * inv);\n'
+        '      edp_frames = 0; edp_total = edp_sw_rt = edp_sw_clr = edp_clr = edp_res = 0;\n'
+        '      edp_tex_up = edp_tex_tr = edp_buf_tr = edp_other = edp_kept_d = edp_kept_c = 0;\n'
+        '    }\n'
         '  }\n'
         '#endif',
         'backend.cpp::Gamma_and_thermal_state',
@@ -4578,7 +4756,7 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
         '    if (!ClearRect(state_->render_mode.scale, request, surface->desc.width, surface->desc.height, rect)) continue;\n'
         '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
         '    if (rect.left == 0 && rect.top == 0 && rect.right == int32_t(surface->desc.width) && rect.bottom == int32_t(surface->desc.height)) {\n'
-        '      if (state_->batch.draw_pass_active && state_->batch.draw_color == surface->Image()) state_->EndDrawPass();\n'
+        '      if (state_->batch.draw_pass_active && state_->batch.draw_color == surface->Image()) state_->EndDrawPass(3);\n'
         '      surface->pending_clear_color = true;\n'
         '      for (unsigned ci = 0; ci < 4; ++ci) surface->clear_color_val[ci] = request.color[ci];\n'
         '      continue;\n'
@@ -4598,7 +4776,7 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
         '    if (ClearRect(state_->render_mode.scale, request, depth->desc.width, depth->desc.height, rect)) {\n'
         '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
         '      if (rect.left == 0 && rect.top == 0 && rect.right == int32_t(depth->desc.width) && rect.bottom == int32_t(depth->desc.height)) {\n'
-        '        if (state_->batch.draw_pass_active && state_->batch.draw_depth == depth->Image()) state_->EndDrawPass();\n'
+        '        if (state_->batch.draw_pass_active && state_->batch.draw_depth == depth->Image()) state_->EndDrawPass(3);\n'
         '        if (request.clear_depth) { depth->pending_clear_depth = true; depth->clear_depth_val = request.depth; }\n'
         '        if (request.clear_stencil) { depth->pending_clear_stencil = true; depth->clear_stencil_val = request.stencil; }\n'
         '      } else {\n'
@@ -4627,7 +4805,7 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
         '  const VkCommandBuffer commands = state_->Commands();\n'
         '  const char* method = "copy-region";',
         '  if (source.HasPendingClear()) state_->FlushPendingClear(source);\n'
-        '  const VkCommandBuffer commands = state_->Commands();\n'
+        '  const VkCommandBuffer commands = state_->Commands(4);\n'
         '  const char* method = "copy-region";',
         'backend.cpp::ResolveSurface_flush',
     )
@@ -4850,7 +5028,7 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
         '  std::vector<BackImage> back_images;',
         'backend.cpp::BackImage_present_seq',
     )
-    staged['backend.cpp'] = (vk / 'backend.cpp', 'VK_TBDR_UMA_BACKEND_V4', hdr + t)
+    staged['backend.cpp'] = (vk / 'backend.cpp', 'VK_TBDR_UMA_BACKEND_V5', hdr + t)
 
     # All 7 succeeded in memory — commit atomically and post-verify every marker!
     for fn, (dst, tag, content) in staged.items():
@@ -4862,7 +5040,7 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
         print(f'[PATCH][OK] {dst.name} ({tag}) [ATOMIC]', flush=True)
 
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v12.14 MAX-CEILING (ZERO_ALLOC_AUX + GAMMA_CACHE + THERMAL_AF + TLS_PROF + TBDR_CLEAR + UMA_3SLOT_RING + FIFO_PRESENT + FULL_LTO + 60HZ))...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v12.15 RP-MERGE+VPAD8 (STICKY_DEPTH + STICKY_COLOR + EDP_PROF + CLEAN_VPAD8 + FULL_LTO + 60HZ))...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)

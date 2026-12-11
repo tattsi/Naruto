@@ -20,7 +20,7 @@
 
 namespace {
 
-constexpr int kVPadConfigVersion = 7;
+constexpr int kVPadConfigVersion = 9;
 
 enum VPadControlId {
     VPAD_CTL_LSTICK = 0,
@@ -100,6 +100,7 @@ struct VPadProfile {
     bool autoCenterStick = true;
     bool hapticsEnabled = true;
     bool cameraSwipeEnabled = true;
+    CGFloat cameraSensitivity = 1.50;
     CGFloat masterOpacity = 0.72;
     CGFloat stickDeadzone = 0.07;
     VPadItemConfig items[VPAD_CTL_COUNT];
@@ -185,31 +186,33 @@ static VPadItemConfig defaultItemFor(int idx) {
     VPadItemConfig c{};
     c.scale = 1.0;
     c.itemAlpha = 1.0;
-    c.hidden = false;
+    c.hidden = (idx == VPAD_CTL_L3 || idx == VPAD_CTL_R3); // Hide rarely used L3/R3 by default (toggle in EDIT)
     c.locked = false;
-    c.toggleMode = (idx == VPAD_CTL_LT); // LT hybrid tap/hold makes 2-thumb Jutsu seals effortless
+    c.toggleMode = (idx == VPAD_CTL_LT); // LT hybrid tap/hold for effortless 2-thumb Jutsu seals
     c.shape = defaultShapeFor(idx);
     c.accentHue = defaultHueFor(idx);
     c.action = defaultActionFor(idx);
 
+    // Clean Edge Console Layout (iPhone 17 874x402pt): center 100% open, shoulders tucked at outer edges,
+    // classic symmetric Xbox diamond Y / X B / A, compact R-Stick tucked beside diamond.
     switch (idx) {
-        case VPAD_CTL_LSTICK: c.nx = 0.125; c.ny = 0.735; c.scale = 1.00; break;
-        case VPAD_CTL_DPAD:   c.nx = 0.090; c.ny = 0.430; c.scale = 1.00; break;
-        case VPAD_CTL_LT:     c.nx = 0.245; c.ny = 0.465; c.scale = 1.00; break;
-        case VPAD_CTL_LB:     c.nx = 0.305; c.ny = 0.320; c.scale = 1.00; break;
+        case VPAD_CTL_LB:     c.nx = 0.072; c.ny = 0.280; c.scale = 1.00; break;
+        case VPAD_CTL_LT:     c.nx = 0.165; c.ny = 0.280; c.scale = 1.00; break;
+        case VPAD_CTL_DPAD:   c.nx = 0.075; c.ny = 0.460; c.scale = 1.00; break;
+        case VPAD_CTL_LSTICK: c.nx = 0.125; c.ny = 0.750; c.scale = 1.00; break;
 
-        case VPAD_CTL_X:      c.nx = 0.805; c.ny = 0.725; c.scale = 1.00; break;
-        case VPAD_CTL_A:      c.nx = 0.895; c.ny = 0.825; c.scale = 1.00; break;
-        case VPAD_CTL_Y:      c.nx = 0.855; c.ny = 0.545; c.scale = 1.00; break;
-        case VPAD_CTL_B:      c.nx = 0.942; c.ny = 0.655; c.scale = 1.00; break;
-        case VPAD_CTL_RT:     c.nx = 0.745; c.ny = 0.465; c.scale = 1.00; break;
-        case VPAD_CTL_RB:     c.nx = 0.695; c.ny = 0.320; c.scale = 1.00; break;
-        case VPAD_CTL_RSTICK: c.nx = 0.680; c.ny = 0.785; c.scale = 1.00; break;
+        case VPAD_CTL_RT:     c.nx = 0.822; c.ny = 0.390; c.scale = 1.00; break;
+        case VPAD_CTL_RB:     c.nx = 0.918; c.ny = 0.390; c.scale = 1.00; break;
+        case VPAD_CTL_Y:      c.nx = 0.862; c.ny = 0.555; c.scale = 1.00; break;
+        case VPAD_CTL_X:      c.nx = 0.796; c.ny = 0.685; c.scale = 1.00; break;
+        case VPAD_CTL_B:      c.nx = 0.928; c.ny = 0.685; c.scale = 1.00; break;
+        case VPAD_CTL_A:      c.nx = 0.862; c.ny = 0.815; c.scale = 1.00; break;
+        case VPAD_CTL_RSTICK: c.nx = 0.692; c.ny = 0.815; c.scale = 1.00; break;
 
-        case VPAD_CTL_L3:     c.nx = 0.255; c.ny = 0.915; c.scale = 1.00; break;
-        case VPAD_CTL_R3:     c.nx = 0.775; c.ny = 0.925; c.scale = 1.00; break;
-        case VPAD_CTL_BACK:   c.nx = 0.452; c.ny = 0.068; c.scale = 1.00; break;
-        case VPAD_CTL_START:  c.nx = 0.548; c.ny = 0.068; c.scale = 1.00; break;
+        case VPAD_CTL_L3:     c.nx = 0.235; c.ny = 0.905; c.scale = 1.00; break;
+        case VPAD_CTL_R3:     c.nx = 0.765; c.ny = 0.905; c.scale = 1.00; break;
+        case VPAD_CTL_BACK:   c.nx = 0.422; c.ny = 0.055; c.scale = 1.00; break;
+        case VPAD_CTL_START:  c.nx = 0.578; c.ny = 0.055; c.scale = 1.00; break;
         default:              c.nx = 0.500; c.ny = 0.500; break;
     }
     return c;
@@ -227,6 +230,7 @@ static void resetProfileLocked() {
     p.autoCenterStick = true;
     p.hapticsEnabled = true;
     p.cameraSwipeEnabled = true;
+    p.cameraSensitivity = 1.50;
     p.masterOpacity = 0.72;
     p.stickDeadzone = 0.07;
     for (int i = 0; i < VPAD_CTL_COUNT; ++i) {
@@ -371,6 +375,8 @@ static void parseProfileDictLocked(NSDictionary* dict) {
         p.hapticsEnabled = [dict[@"hapticsEnabled"] boolValue];
     if ([dict[@"cameraSwipeEnabled"] respondsToSelector:@selector(boolValue)])
         p.cameraSwipeEnabled = [dict[@"cameraSwipeEnabled"] boolValue];
+    if ([dict[@"cameraSensitivity"] respondsToSelector:@selector(doubleValue)])
+        p.cameraSensitivity = std::clamp((CGFloat)[dict[@"cameraSensitivity"] doubleValue], (CGFloat)0.5, (CGFloat)3.5);
     if ([dict[@"masterOpacity"] respondsToSelector:@selector(doubleValue)])
         p.masterOpacity = std::clamp((CGFloat)[dict[@"masterOpacity"] doubleValue], (CGFloat)0.15, (CGFloat)1.0);
     if ([dict[@"stickDeadzone"] respondsToSelector:@selector(doubleValue)])
@@ -433,6 +439,7 @@ static NSDictionary* serializeProfileLocked(const VPadProfile& p) {
         @"autoCenterStick": @(p.autoCenterStick),
         @"hapticsEnabled": @(p.hapticsEnabled),
         @"cameraSwipeEnabled": @(p.cameraSwipeEnabled),
+        @"cameraSensitivity": @(p.cameraSensitivity),
         @"masterOpacity": @(p.masterOpacity),
         @"stickDeadzone": @(p.stickDeadzone),
         @"items": itemsOut
@@ -971,9 +978,12 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 @implementation NarutoCameraPadView {
     UITouch* _camTouch;
     CGPoint _lastPt;
-    NSTimer* _decayTimer;
-    float _velX;
-    float _velY;
+    NSTimer* _tickTimer;
+    CFTimeInterval _lastTickTime;
+    float _accDx;
+    float _accDy;
+    float _outX;
+    float _outY;
 }
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -993,15 +1003,17 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         allow = p.enabled && !p.editMode && p.cameraSwipeEnabled;
     }
     if (!allow) return NO;
-    return (point.x >= self.bounds.size.width * 0.45) && CGRectContainsPoint(self.bounds, point);
+    return (point.x >= self.bounds.size.width * 0.40) && CGRectContainsPoint(self.bounds, point);
 }
 - (void)resetCameraPad {
     _camTouch = nil;
-    _velX = 0.0f;
-    _velY = 0.0f;
-    if (_decayTimer) {
-        [_decayTimer invalidate];
-        _decayTimer = nil;
+    _accDx = 0.0f;
+    _accDy = 0.0f;
+    _outX = 0.0f;
+    _outY = 0.0f;
+    if (_tickTimer) {
+        [_tickTimer invalidate];
+        _tickTimer = nil;
     }
     vpadSetAxis(2, 0.0f);
     vpadSetAxis(3, 0.0f);
@@ -1013,48 +1025,71 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     if (!t) return;
     _camTouch = t;
     _lastPt = [t locationInView:self];
-    if (_decayTimer) {
-        [_decayTimer invalidate];
-        _decayTimer = nil;
+    _accDx = 0.0f;
+    _accDy = 0.0f;
+    _outX = 0.0f;
+    _outY = 0.0f;
+    _lastTickTime = CACurrentMediaTime();
+    if (!_tickTimer) {
+        _tickTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
+                                                      target:self
+                                                    selector:@selector(onCameraTick:)
+                                                    userInfo:nil
+                                                     repeats:YES];
+        [[NSRunLoop mainRunLoop] addTimer:_tickTimer forMode:NSRunLoopCommonModes];
     }
 }
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     (void)event;
     if (!_camTouch || ![touches containsObject:_camTouch]) return;
     CGPoint cur = [_camTouch locationInView:self];
-    CGFloat dx = cur.x - _lastPt.x;
-    CGFloat dy = cur.y - _lastPt.y;
+    _accDx += static_cast<float>(cur.x - _lastPt.x);
+    _accDy += static_cast<float>(cur.y - _lastPt.y);
     _lastPt = cur;
-    constexpr float kSens = 0.065f;
-    _velX = std::clamp(static_cast<float>(dx) * kSens, -1.0f, 1.0f);
-    _velY = std::clamp(static_cast<float>(dy) * kSens, -1.0f, 1.0f);
-    vpadSetAxis(2, _velX);
-    vpadSetAxis(3, _velY);
-    if (!_decayTimer) {
-        _decayTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
-                                                       target:self
-                                                     selector:@selector(onDecayTick:)
-                                                     userInfo:nil
-                                                      repeats:YES];
-    }
 }
-- (void)onDecayTick:(NSTimer*)timer {
+- (void)onCameraTick:(NSTimer*)timer {
     (void)timer;
-    _velX *= 0.65f;
-    _velY *= 0.65f;
-    if (std::fabs(_velX) < 0.03f && std::fabs(_velY) < 0.03f) {
-        _velX = 0.0f;
-        _velY = 0.0f;
-        vpadSetAxis(2, 0.0f);
-        vpadSetAxis(3, 0.0f);
-        if (!_camTouch && _decayTimer) {
-            [_decayTimer invalidate];
-            _decayTimer = nil;
-        }
+    if (!_camTouch) {
+        [self resetCameraPad];
         return;
     }
-    vpadSetAxis(2, _velX);
-    vpadSetAxis(3, _velY);
+    CFTimeInterval now = CACurrentMediaTime();
+    float dt = static_cast<float>(now - _lastTickTime);
+    _lastTickTime = now;
+    float normDt = std::clamp(dt, 0.004f, 0.050f) * 60.0f;  // 1.0 at 60Hz
+
+    float dx = _accDx / normDt;
+    float dy = (_accDy * 0.85f) / normDt;
+    _accDx = 0.0f;
+    _accDy = 0.0f;
+
+    float mag = std::hypot(dx, dy);
+    if (mag > 0.25f) {
+        float userSens = 1.50f;
+        {
+            VPadLockGuard lock(g_vpadMtx);
+            userSens = static_cast<float>(activeProfileLocked().cameraSensitivity);
+        }
+        // Compensate Xbox 360 right-stick deadzone (~0.26) so slow & fast swipes both respond crisply.
+        constexpr float kGameDeadzoneFloor = 0.28f;
+        constexpr float kBaseGain = 0.115f;
+        float scaled = std::clamp(mag * kBaseGain * userSens, 0.0f, 1.0f);
+        float outMag = kGameDeadzoneFloor + (1.0f - kGameDeadzoneFloor) * scaled;
+        float targetX = (dx / mag) * outMag;
+        float targetY = (dy / mag) * outMag;
+        _outX = _outX * 0.22f + targetX * 0.78f;
+        _outY = _outY * 0.22f + targetY * 0.78f;
+    } else {
+        // Finger resting still on screen: stop cleanly within 1 frame.
+        _outX *= 0.25f;
+        _outY *= 0.25f;
+        if (std::hypot(_outX, _outY) < 0.22f) {
+            _outX = 0.0f;
+            _outY = 0.0f;
+        }
+    }
+    vpadSetAxis(2, std::clamp(_outX, -1.0f, 1.0f));
+    vpadSetAxis(3, std::clamp(_outY, -1.0f, 1.0f));
 }
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     (void)event;
@@ -1850,22 +1885,22 @@ void naruto_ios_pause_sdl_audio(bool pause) {
             loadAllLocked();
         }
         _selectedCtl = VPAD_CTL_LT;
-        // Naruto: Rise of a Ninja ergonomic size hierarchy (pt)
-        _baseSizes[VPAD_CTL_LSTICK] = CGSizeMake(134, 134);
-        _baseSizes[VPAD_CTL_RSTICK] = CGSizeMake(98,  98);
-        _baseSizes[VPAD_CTL_DPAD]   = CGSizeMake(84,  84);
-        _baseSizes[VPAD_CTL_X]      = CGSizeMake(68,  68); // Main Attack (biggest)
-        _baseSizes[VPAD_CTL_A]      = CGSizeMake(64,  64); // Jump (big)
-        _baseSizes[VPAD_CTL_Y]      = CGSizeMake(58,  58); // Heavy Attack
-        _baseSizes[VPAD_CTL_B]      = CGSizeMake(58,  58); // Grab / Interact
-        _baseSizes[VPAD_CTL_LT]     = CGSizeMake(76,  42); // Chakra / Jutsu
-        _baseSizes[VPAD_CTL_RT]     = CGSizeMake(76,  42); // Sprint / Dash / Sub
-        _baseSizes[VPAD_CTL_LB]     = CGSizeMake(66,  36); // Block / Guard
-        _baseSizes[VPAD_CTL_RB]     = CGSizeMake(66,  36); // Shuriken
-        _baseSizes[VPAD_CTL_L3]     = CGSizeMake(40,  26);
-        _baseSizes[VPAD_CTL_R3]     = CGSizeMake(40,  26);
-        _baseSizes[VPAD_CTL_START]  = CGSizeMake(54,  24);
-        _baseSizes[VPAD_CTL_BACK]   = CGSizeMake(54,  24);
+        // Clean ergonomic size hierarchy (pt) for iPhone 17 landscape
+        _baseSizes[VPAD_CTL_LSTICK] = CGSizeMake(120, 120);
+        _baseSizes[VPAD_CTL_RSTICK] = CGSizeMake(78,  78);
+        _baseSizes[VPAD_CTL_DPAD]   = CGSizeMake(68,  68);
+        _baseSizes[VPAD_CTL_X]      = CGSizeMake(58,  58); // Main Attack
+        _baseSizes[VPAD_CTL_A]      = CGSizeMake(58,  58); // Jump
+        _baseSizes[VPAD_CTL_Y]      = CGSizeMake(54,  54); // Heavy Attack
+        _baseSizes[VPAD_CTL_B]      = CGSizeMake(54,  54); // Grab / Interact
+        _baseSizes[VPAD_CTL_LT]     = CGSizeMake(64,  32); // Chakra / Jutsu
+        _baseSizes[VPAD_CTL_RT]     = CGSizeMake(64,  32); // Sprint / Dash / Sub
+        _baseSizes[VPAD_CTL_LB]     = CGSizeMake(58,  30); // Block / Guard
+        _baseSizes[VPAD_CTL_RB]     = CGSizeMake(58,  30); // Shuriken
+        _baseSizes[VPAD_CTL_L3]     = CGSizeMake(36,  22);
+        _baseSizes[VPAD_CTL_R3]     = CGSizeMake(36,  22);
+        _baseSizes[VPAD_CTL_START]  = CGSizeMake(48,  20);
+        _baseSizes[VPAD_CTL_BACK]   = CGSizeMake(44,  20);
 
         [self buildUI];
 
@@ -2128,7 +2163,9 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     else if (p.dynamicRightStick) stkLabel = @"Stk:R-DYN";
     [self.dynStickBtn setTitle:stkLabel forState:UIControlStateNormal];
 
-    [self.camSwipeBtn setTitle:(p.cameraSwipeEnabled ? @"Cam:SWP" : @"Cam:OFF") forState:UIControlStateNormal];
+    [self.camSwipeBtn setTitle:(p.cameraSwipeEnabled
+        ? [NSString stringWithFormat:@"Cam:%.1fx", p.cameraSensitivity] : @"Cam:OFF")
+                      forState:UIControlStateNormal];
     [self.camSwipeBtn setTitleColor:(p.cameraSwipeEnabled ? [UIColor cyanColor] : [UIColor colorWithWhite:0.75 alpha:1.0])
                            forState:UIControlStateNormal];
     [self.hapticBtn setTitle:(p.hapticsEnabled ? @"Vib:ON" : @"Vib:OFF") forState:UIControlStateNormal];
@@ -2281,7 +2318,21 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     [self.cameraPadView resetCameraPad];
     {
         VPadLockGuard lock(g_vpadMtx);
-        activeProfileLocked().cameraSwipeEnabled = !activeProfileLocked().cameraSwipeEnabled;
+        VPadProfile& p = activeProfileLocked();
+        if (!p.cameraSwipeEnabled) {
+            p.cameraSwipeEnabled = true;
+            p.cameraSensitivity = 1.0;
+        } else if (p.cameraSensitivity < 1.35) {
+            p.cameraSensitivity = 1.5;
+        } else if (p.cameraSensitivity < 1.85) {
+            p.cameraSensitivity = 2.0;
+        } else if (p.cameraSensitivity < 2.35) {
+            p.cameraSensitivity = 2.5;
+        } else if (p.cameraSensitivity < 2.85) {
+            p.cameraSensitivity = 3.0;
+        } else {
+            p.cameraSwipeEnabled = false;
+        }
     }
     [self syncControlsToSelected];
 }

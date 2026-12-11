@@ -1,4 +1,4 @@
-// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v12.14 MAX-CEILING).
+// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v12.15 RP-MERGE+VPAD8).
 // Self-contained, ARC-enabled, zero CAMetalLayer swizzle, zero background timer when FPS is OFF.
 // Resolution & FPS cap are controlled natively via the game's own DISPLAY / QUALITY settings.
 #import <Foundation/Foundation.h>
