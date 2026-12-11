@@ -120,15 +120,24 @@ def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: P
             best_msl_ver = msl_num
             break
 
-    # Probe -O3 support on metal compiler (falls back cleanly to -O2 if unsupported)
+    # Probe -O3 and -fno-fast-math (strict IEEE depth/shadow precision prevents shadow acne/banding on Apple10)
     opt_flag = '-O2'
     r_o3 = subprocess.run(
         ['xcrun', '-sdk', 'iphoneos', 'metal', f'-std={best_std}', '-mios-version-min=18.0',
-         '-O3', '-ffast-math', '-c', str(probe_src), '-o', str(probe_air)],
+         '-O3', '-c', str(probe_src), '-o', str(probe_air)],
         capture_output=True, text=True,
     )
     if r_o3.returncode == 0:
         opt_flag = '-O3'
+
+    math_flags: list[str] = []
+    r_nfm = subprocess.run(
+        ['xcrun', '-sdk', 'iphoneos', 'metal', f'-std={best_std}', '-mios-version-min=18.0',
+         opt_flag, '-fno-fast-math', '-c', str(probe_src), '-o', str(probe_air)],
+        capture_output=True, text=True,
+    )
+    if r_nfm.returncode == 0:
+        math_flags.append('-fno-fast-math')
 
     probe_src.unlink(missing_ok=True)
     probe_air.unlink(missing_ok=True)
@@ -138,7 +147,7 @@ def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: P
         f'-std={best_std}',
         '-mios-version-min=18.0',
         opt_flag,
-        '-ffast-math',
+        *math_flags,
         '-Wno-unused-variable',
     ]
 
@@ -163,7 +172,7 @@ def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: P
                 best_msl_ver = cand_ver
                 break
 
-    print(f'[METAL][OPT] Selected -std={best_std} (sc_msl={best_msl_ver}) {opt_flag} -ffast-math | sc_extra={extra_sc_flags}', flush=True)
+    print(f'[METAL][OPT] Selected -std={best_std} (sc_msl={best_msl_ver}) {opt_flag} math={math_flags or ["strict-default"]} | sc_extra={extra_sc_flags}', flush=True)
     return metal_cmd, best_msl_ver, extra_sc_flags, metal_ver
 
 

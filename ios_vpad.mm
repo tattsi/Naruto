@@ -31,7 +31,7 @@ static void vpadSetLiveToggle(const char* sym, int val) {
     if (auto fn = reinterpret_cast<SetFn>(dlsym(RTLD_DEFAULT, sym))) fn(val);
 }
 
-constexpr int kVPadConfigVersion = 11;
+constexpr int kVPadConfigVersion = 12;
 
 enum VPadControlId {
     VPAD_CTL_LSTICK = 0,
@@ -212,16 +212,16 @@ static VPadItemConfig defaultItemFor(int idx) {
     switch (idx) {
         case VPAD_CTL_LB:     c.nx = 0.076; c.ny = 0.355; c.scale = 1.00; break;
         case VPAD_CTL_LT:     c.nx = 0.180; c.ny = 0.355; c.scale = 1.00; break;
-        case VPAD_CTL_LSTICK: c.nx = 0.112; c.ny = 0.735; c.scale = 1.00; break;
-        case VPAD_CTL_DPAD:   c.nx = 0.260; c.ny = 0.785; c.scale = 1.00; break;
+        case VPAD_CTL_LSTICK: c.nx = 0.104; c.ny = 0.735; c.scale = 1.00; break;
+        case VPAD_CTL_DPAD:   c.nx = 0.248; c.ny = 0.725; c.scale = 1.00; break;
 
-        case VPAD_CTL_RT:     c.nx = 0.795; c.ny = 0.310; c.scale = 1.00; break;
-        case VPAD_CTL_RB:     c.nx = 0.910; c.ny = 0.310; c.scale = 1.00; break;
-        case VPAD_CTL_Y:      c.nx = 0.847; c.ny = 0.495; c.scale = 1.00; break;
-        case VPAD_CTL_X:      c.nx = 0.768; c.ny = 0.655; c.scale = 1.00; break;
-        case VPAD_CTL_B:      c.nx = 0.926; c.ny = 0.655; c.scale = 1.00; break;
-        case VPAD_CTL_A:      c.nx = 0.847; c.ny = 0.815; c.scale = 1.00; break;
-        case VPAD_CTL_RSTICK: c.nx = 0.635; c.ny = 0.755; c.scale = 1.00; break;
+        case VPAD_CTL_RT:     c.nx = 0.815; c.ny = 0.320; c.scale = 1.00; break;
+        case VPAD_CTL_RB:     c.nx = 0.918; c.ny = 0.320; c.scale = 1.00; break;
+        case VPAD_CTL_Y:      c.nx = 0.868; c.ny = 0.505; c.scale = 1.00; break;
+        case VPAD_CTL_X:      c.nx = 0.798; c.ny = 0.650; c.scale = 1.00; break;
+        case VPAD_CTL_B:      c.nx = 0.938; c.ny = 0.650; c.scale = 1.00; break;
+        case VPAD_CTL_A:      c.nx = 0.868; c.ny = 0.795; c.scale = 1.00; break;
+        case VPAD_CTL_RSTICK: c.nx = 0.688; c.ny = 0.755; c.scale = 1.00; break;
 
         case VPAD_CTL_L3:     c.nx = 0.360; c.ny = 0.895; c.scale = 1.00; break;
         case VPAD_CTL_R3:     c.nx = 0.640; c.ny = 0.895; c.scale = 1.00; break;
@@ -703,7 +703,7 @@ static void ensureSDLVirtualJoystick(bool force = false) {
     desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
     desc.naxes = 6;
     desc.nbuttons = 15;
-    desc.nhats = 1;
+    desc.nhats = 0;  // Single clean SDL3 D-Pad button channel (b11..b14), eliminates duplicate hat/button bugs
     desc.button_mask = 0x7FFF;
     desc.axis_mask = 0x3F;
     desc.name = "NarutoRise iOS Custom Pad";
@@ -718,7 +718,6 @@ static void ensureSDLVirtualJoystick(bool force = false) {
             g_sdlVirtReady = true;
             SDL_SetJoystickVirtualAxis(g_sdlVirtJoy, 4, -32768);
             SDL_SetJoystickVirtualAxis(g_sdlVirtJoy, 5, -32768);
-            SDL_SetJoystickVirtualHat(g_sdlVirtJoy, 0, SDL_HAT_CENTERED);
         }
     }
 }
@@ -762,11 +761,7 @@ static void vpadSetButton(int btnIndex, bool pressed) {
 }
 
 static void vpadSetHat(Uint8 hatMask) {
-    ensureSDLVirtualJoystick();
-    if (!g_sdlVirtJoy) return;
-    if (g_lastHatVal == hatMask) return;
-    g_lastHatVal = hatMask;
-    SDL_SetJoystickVirtualHat(g_sdlVirtJoy, 0, hatMask);
+    (void)hatMask; // D-Pad driven solely via buttons 11..14 (desc.nhats = 0)
 }
 
 static void vpadSendKey(SDL_Scancode sc, bool pressed) {
@@ -1400,6 +1395,15 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     return self;
 }
 
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent*)event {
+    (void)event;
+    if (_editing) return CGRectContainsPoint(self.bounds, point);
+    CGFloat r = std::min(self.bounds.size.width, self.bounds.size.height) * 0.5 + 4.0;
+    CGFloat dx = point.x - self.bounds.size.width * 0.5;
+    CGFloat dy = point.y - self.bounds.size.height * 0.5;
+    return (dx * dx + dy * dy) <= (r * r);
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect b = self.bounds;
@@ -1631,6 +1635,15 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     return self;
 }
 
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent*)event {
+    (void)event;
+    if (_editing) return CGRectContainsPoint(self.bounds, point);
+    CGFloat r = std::min(self.bounds.size.width, self.bounds.size.height) * 0.5 + 6.0;
+    CGFloat dx = point.x - self.bounds.size.width * 0.5;
+    CGFloat dy = point.y - self.bounds.size.height * 0.5;
+    return (dx * dx + dy * dy) <= (r * r);
+}
+
 - (CGPathRef)buildCrossPathInBounds:(CGRect)b {
     CGFloat w = b.size.width;
     CGFloat h = b.size.height;
@@ -1801,16 +1814,21 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     CGFloat cy = self.bounds.size.height * 0.5;
     CGFloat dx = pt.x - cx;
     CGFloat dy = pt.y - cy;
-    CGFloat dz = std::min(cx, cy) * 0.18;
+    CGFloat dz = std::min(cx, cy) * 0.20;
     if (std::hypot(dx, dy) < dz) {
         [self applyHatMask:SDL_HAT_CENTERED];
         return;
     }
+    // Crisp 4-way dominant-axis D-Pad: eliminates accidental double-axis diagonal glitches
     Uint8 mask = SDL_HAT_CENTERED;
-    if (dy < -dz * 0.65) mask |= SDL_HAT_UP;
-    else if (dy > dz * 0.65) mask |= SDL_HAT_DOWN;
-    if (dx < -dz * 0.65) mask |= SDL_HAT_LEFT;
-    else if (dx > dz * 0.65) mask |= SDL_HAT_RIGHT;
+    if (std::fabs(dx) >= std::fabs(dy)) {
+        mask = (dx < 0.0) ? SDL_HAT_LEFT : SDL_HAT_RIGHT;
+    } else {
+        mask = (dy < 0.0) ? SDL_HAT_UP : SDL_HAT_DOWN;
+    }
+    if (mask != _hatMask && mask != SDL_HAT_CENTERED) {
+        [[NarutoGameRumbleBridge shared] tapLight];
+    }
     [self applyHatMask:mask];
 }
 
@@ -1830,7 +1848,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     }
     _activeTouch = t;
     [self updateHatForPoint:[t locationInView:self]];
-    [[NarutoGameRumbleBridge shared] tapLight];
 }
 
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
@@ -1924,17 +1941,17 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         }
         _selectedCtl = VPAD_CTL_LT;
         // Pro Large Ergonomic Size Hierarchy v10 (pt) for iPhone 17 landscape
-        _baseSizes[VPAD_CTL_LSTICK] = CGSizeMake(144, 144);
-        _baseSizes[VPAD_CTL_RSTICK] = CGSizeMake(116, 116);
-        _baseSizes[VPAD_CTL_DPAD]   = CGSizeMake(92,  92);
-        _baseSizes[VPAD_CTL_X]      = CGSizeMake(72,  72); // Main Attack
-        _baseSizes[VPAD_CTL_A]      = CGSizeMake(72,  72); // Jump
-        _baseSizes[VPAD_CTL_Y]      = CGSizeMake(68,  68); // Heavy Attack
-        _baseSizes[VPAD_CTL_B]      = CGSizeMake(68,  68); // Grab / Interact
-        _baseSizes[VPAD_CTL_LT]     = CGSizeMake(82,  42); // Chakra / Jutsu
-        _baseSizes[VPAD_CTL_RT]     = CGSizeMake(82,  42); // Sprint / Dash / Sub
-        _baseSizes[VPAD_CTL_LB]     = CGSizeMake(74,  38); // Block / Guard
-        _baseSizes[VPAD_CTL_RB]     = CGSizeMake(74,  38); // Shuriken
+        _baseSizes[VPAD_CTL_LSTICK] = CGSizeMake(140, 140);
+        _baseSizes[VPAD_CTL_RSTICK] = CGSizeMake(112, 112);
+        _baseSizes[VPAD_CTL_DPAD]   = CGSizeMake(104, 104);
+        _baseSizes[VPAD_CTL_X]      = CGSizeMake(62,  62); // Main Attack
+        _baseSizes[VPAD_CTL_A]      = CGSizeMake(62,  62); // Jump
+        _baseSizes[VPAD_CTL_Y]      = CGSizeMake(58,  58); // Heavy Attack
+        _baseSizes[VPAD_CTL_B]      = CGSizeMake(58,  58); // Grab / Interact
+        _baseSizes[VPAD_CTL_LT]     = CGSizeMake(78,  40); // Chakra / Jutsu
+        _baseSizes[VPAD_CTL_RT]     = CGSizeMake(74,  38); // Sprint / Dash / Sub
+        _baseSizes[VPAD_CTL_LB]     = CGSizeMake(70,  36); // Block / Guard
+        _baseSizes[VPAD_CTL_RB]     = CGSizeMake(68,  36); // Shuriken
         _baseSizes[VPAD_CTL_L3]     = CGSizeMake(48,  28);
         _baseSizes[VPAD_CTL_R3]     = CGSizeMake(48,  28);
         _baseSizes[VPAD_CTL_START]  = CGSizeMake(62,  26);

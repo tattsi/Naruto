@@ -126,9 +126,8 @@ static CGFloat narutoEffectiveMetalScale(CGFloat baseScale) {
             return (CGFloat)v;
         }
     }
-    // Default 2.0x (1748x804 on iPhone 17): razor-sharp UI & 2.25x lighter swapchain blit than 3.0x.
-    // Internal 3D render resolution & MSAA are controlled directly in the game's DISPLAY / QUALITY menus.
-    return (baseScale > 2.0) ? 2.0 : baseScale;
+    // Default 1.8x (1573x724 on iPhone 17): exact 1:1 vertical match to 720p, ~20% lighter Present & UI than 2.0x.
+    return (baseScale > 1.8) ? 1.8 : baseScale;
 }
 
 static void narutoUpdateScaleCacheOnMain(CGRect bounds, CGFloat nativeScale) {
@@ -1553,7 +1552,7 @@ def patch_plume(pc: Path, plume: Path):
             '\n#endif\n'
         )
 
-    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V22')
+    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V23')
 
 
 def patch_volk_ios(plume: Path):
@@ -3465,7 +3464,7 @@ def patch_sdk_thread_qos(pc: Path, sdk: Path):
         '  auto fn = t->fn;\n'
         '  void* arg = t->arg;\n'
         '  delete t;\n'
-        '  pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);\n'
+        '  pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);\n'
         '  return fn(arg);\n'
         '}\n'
         'static inline int naruto_ios_pthread_create(\n'
@@ -3508,7 +3507,8 @@ def patch_sdk_thread_qos(pc: Path, sdk: Path):
         '  if (!name) return false;\n'
         '  return std::strstr(name, "Logger") || std::strstr(name, "Log") ||\n'
         '         std::strstr(name, "VFS")    || std::strstr(name, "vfs") ||\n'
-        '         std::strstr(name, "Cache")  || std::strstr(name, "Saver");\n'
+        '         std::strstr(name, "Cache")  || std::strstr(name, "Saver") ||\n'
+        '         std::strstr(name, "Sentry") || std::strstr(name, "sentry");\n'
         '}\n'
         'static inline int naruto_ios_pthread_setname_np(const char* name) {\n'
         '  if (naruto_ios_is_pipeline_thread_name(name)) {\n'
@@ -3518,7 +3518,7 @@ def patch_sdk_thread_qos(pc: Path, sdk: Path):
         '  } else if (naruto_ios_is_bg_thread_name(name)) {\n'
         '    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);\n'
         '  } else {\n'
-        '    pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);\n'
+        '    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);\n'
         '  }\n'
         '  return pthread_setname_np(name);\n'
         '}\n'
@@ -3562,7 +3562,7 @@ def patch_sdk_thread_qos(pc: Path, sdk: Path):
                             any_ch = True
                     return (''.join(hdrs) + updated) if any_ch else t
 
-                patch_file(p, transform_pthreads, tag='IOS_PTHREAD_QOS_BOOST_V6', quiet_miss=True)
+                patch_file(p, transform_pthreads, tag='IOS_PTHREAD_QOS_BOOST_V7', quiet_miss=True)
 
 
 def patch_sdk_perf_counters_stub(pc: Path, sdk: Path) -> bool:
@@ -5298,6 +5298,133 @@ def patch_ios_menu_polish(pc: Path):
     print(f'[PATCH][MENU] iOS menu polish complete (touched {touched_files} file(s), quit_ids={sorted(discovered_quit_ids)})', flush=True)
 
 
+def patch_ios_skip_sentry_and_clean_advanced(pc: Path):
+    """1) Completely disables the first-launch Sentry crash-reporting consent modal on iOS.
+    2) Removes desktop/redundant rows from Settings (Advanced tab):
+       Show menu on startup, Check for updates, Create desktop shortcut,
+       FPS counter, Shader compilation indicator, Triple buffering, Sentry/Crash reporting.
+    3) Forces Shader compilation indicator OFF by default in GameConfig."""
+    app_src = pc / 'app/src'
+    menu_dir = app_src / 'menu'
+    if not menu_dir.is_dir():
+        return
+
+    # A. Hide Sentry modal selectors in standalone .rcss files
+    for rcss in sorted((pc / 'app').rglob('*.rcss')):
+        if any(part in ('generated', 'third_party', 'thirdparty', '.git') for part in rcss.parts):
+            continue
+        raw = rcss.read_text(encoding='utf-8', errors='replace')
+        if 'NARUTO_IOS_A19_NO_SENTRY_MODAL' in raw:
+            continue
+        rcss.write_text(
+            raw + '\n/* NARUTO_IOS_A19_NO_SENTRY_MODAL */\n'
+                  '#sentry-prompt, #sentry-modal, #crash-report-prompt, #crash-consent, '
+                  '.sentry-prompt, .crash-report-modal, .consent-modal {\n'
+                  '  display: none;\n'
+                  '}\n',
+            encoding='utf-8',
+        )
+
+    # B. Short-circuit Sentry prompt functions & force shader indicator default OFF in C++
+    sentry_fn_re = re.compile(
+        r'(^[ \t]*(?:void|bool)\s+(?:[A-Za-z_]\w*::)?(?:Show|Open|MaybeShow|Needs|ShouldShow|Prompt)[A-Za-z0-9_]*(?:Sentry|CrashReport|Consent)[A-Za-z0-9_]*\s*\([^;{}]*\)\s*(?:const\s*)?\{)',
+        re.MULTILINE,
+    )
+    shader_ind_def_re = re.compile(
+        r'(bool\s+[A-Za-z0-9_]*shader[A-Za-z0-9_]*(?:indicator|overlay|hud|banner|toast|notice|compile|progress)[A-Za-z0-9_]*\s*=\s*)true(\s*;)',
+        re.IGNORECASE,
+    )
+    sentry_asked_def_re = re.compile(
+        r'(bool\s+[A-Za-z0-9_]*(?:sentry|crash)[A-Za-z0-9_]*(?:prompted|asked|decided|seen|acknowledged)[A-Za-z0-9_]*\s*=\s*)false(\s*;)',
+        re.IGNORECASE,
+    )
+    for src in iter_source_files(app_src):
+        raw = src.read_text(encoding='utf-8', errors='replace')
+        if 'NARUTO_IOS_A19_CLEAN_CFG_V1' in raw:
+            continue
+        updated = raw
+        ch = False
+        if sentry_fn_re.search(updated):
+            def _ret_sentry(m: re.Match) -> str:
+                sig = m.group(1)
+                ret_stmt = 'return false;' if sig.lstrip().startswith('bool ') else 'return;'
+                return f'{sig}\n#if defined(__APPLE__) && TARGET_OS_IPHONE\n  {ret_stmt}\n#endif'
+            updated = sentry_fn_re.sub(_ret_sentry, updated)
+            ch = True
+        if shader_ind_def_re.search(updated):
+            updated = shader_ind_def_re.sub(r'\1false\2', updated)
+            ch = True
+        if sentry_asked_def_re.search(updated):
+            updated = sentry_asked_def_re.sub(r'\1true\2', updated)
+            ch = True
+        if ch and updated != raw:
+            hdr = '' if 'TargetConditionals.h' in updated else '#include <TargetConditionals.h>\n'
+            src.write_text('/* NARUTO_IOS_A19_CLEAN_CFG_V1 */\n' + hdr + updated, encoding='utf-8')
+            print(f'[PATCH][CLEAN][OK] {src.relative_to(pc)}', flush=True)
+
+    # C. Filter removed rows out of settings.cpp on iOS (type-safe C++23 for any PanelRow::section type)
+    settings_cpp = menu_dir / 'settings.cpp'
+    if settings_cpp.is_file():
+        def _filter_rows(text: str) -> str:
+            ret_re = re.compile(r'^([ \t]*)return\s+rows\s*;', re.MULTILINE)
+            if not ret_re.search(text):
+                return text
+            hdr = ''
+            if '<string_view>' not in text:
+                hdr += '#include <string_view>\n'
+            if '<type_traits>' not in text:
+                hdr += '#include <type_traits>\n'
+            if 'TargetConditionals.h' not in text:
+                hdr += '#include <TargetConditionals.h>\n'
+            filter_snippet = (
+                '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+                '  {\n'
+                '    auto is_empty_sec = [](const auto& sec) -> bool {\n'
+                '      using T = std::decay_t<decltype(sec)>;\n'
+                '      if constexpr (std::is_pointer_v<T>) return sec == nullptr || sec[0] == \'\\0\';\n'
+                '      else if constexpr (requires { sec.empty(); }) return sec.empty();\n'
+                '      else if constexpr (requires { sec.has_value(); }) return !sec.has_value();\n'
+                '      else return true;\n'
+                '    };\n'
+                '    auto clear_sec = [](auto& sec) {\n'
+                '      using T = std::decay_t<decltype(sec)>;\n'
+                '      if constexpr (std::is_pointer_v<T>) sec = nullptr;\n'
+                '      else if constexpr (requires { sec.clear(); }) sec.clear();\n'
+                '      else if constexpr (requires { sec.reset(); }) sec.reset();\n'
+                '    };\n'
+                '    auto is_removed_ios_row = [](const auto& raw_id) -> bool {\n'
+                '      std::string_view id(raw_id);\n'
+                '      if (id.rfind("ios_", 0) == 0) return false;\n'
+                '      auto has = [&](std::string_view sub) { return id.find(sub) != std::string_view::npos; };\n'
+                '      return has("update") || has("shortcut") || has("desktop") ||\n'
+                '             has("startup") || has("launch_menu") || has("show_menu") || has("menu_on") ||\n'
+                '             has("fps") || has("shader") || has("compil") || has("triple") ||\n'
+                '             has("sentry") || has("crash");\n'
+                '    };\n'
+                '    std::decay_t<decltype(rows)> kept;\n'
+                '    kept.reserve(rows.size());\n'
+                '    std::decay_t<decltype(rows.front().section)> carried_section{};\n'
+                '    for (auto& row : rows) {\n'
+                '      if (is_removed_ios_row(row.id)) {\n'
+                '        if (!is_empty_sec(row.section) && is_empty_sec(carried_section)) carried_section = row.section;\n'
+                '        continue;\n'
+                '      }\n'
+                '      if (!is_empty_sec(carried_section) && is_empty_sec(row.section)) {\n'
+                '        row.section = std::move(carried_section);\n'
+                '        clear_sec(carried_section);\n'
+                '      }\n'
+                '      kept.push_back(std::move(row));\n'
+                '    }\n'
+                '    rows = std::move(kept);\n'
+                '  }\n'
+                '#endif\n'
+                r'\1return rows;'
+            )
+            return hdr + ret_re.sub(filter_snippet, text)
+
+        patch_file(settings_cpp, _filter_rows, tag='IOS_FILTER_SETTINGS_ROWS_V1')
+
+
 def patch_ios_native_settings(pc: Path):
     """Adds live MetalFX, FPS Meter, and Metal Performance HUD toggles directly into
     the game's native RmlUi SETTINGS -> DISPLAY tab (app/src/menu/settings.cpp)."""
@@ -5350,7 +5477,7 @@ def patch_ios_native_settings(pc: Path):
             '        using BoolValT = decltype(Bool(true));\n'
             '        BoolValT fx_val = (fx_mode == 2) ? BoolValT("Auto (Thermal)") : Bool(fx_mode != 0);\n'
             '        PanelRow row{"ios_metalfx", "MetalFX Spatial Upscaling", std::move(fx_val),\n'
-            '            "Apple MetalFX upscaler. Auto suspends on Serious/Critical heat to hold 60 FPS.",\n'
+            '            "Apple MetalFX upscaler. Auto suspends on Fair/Serious heat to hold 60 FPS.",\n'
             '            false, false, {Text("off"), Text("on"), "Auto (Thermal)"}, fx_mode,\n'
             '            [this, ios_set](int value) {\n'
             '              ios_set("naruto_ios_set_metalfx_enabled", value);\n'
@@ -5387,7 +5514,7 @@ def patch_ios_native_settings(pc: Path):
 
 
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v13.7 FINAL NATIVE METAL 3 + PRIV-TEX + ZC-STAGE + FP16-MSAA + THERMAL-METALFX + 1CB/FRAME + RESIDENCYSET + UNRET-CB + ZERO-ARC + AFBC + FP16 + VPAD11 + IOS MENU)...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v14.0 FINAL NATIVE METAL 3 + HYBRID-RING-TEX + MID-KICK + TBDR-DISCARD + 60HZ + SHADOW-STRICT-MATH + P-CORE-QOS + VPAD12 + CLEAN-MENU)...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)
@@ -5416,5 +5543,6 @@ def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
     hook_ios_perf_hud(root, pc)
     hook_ios_metal_backend(root, pc)
     patch_ios_menu_polish(pc)
+    patch_ios_skip_sentry_and_clean_advanced(pc)
     patch_ios_native_settings(pc)
     return {'perf_counters_stubbed': perf_stubbed}

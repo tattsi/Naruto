@@ -57,14 +57,16 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
         FILE *tmpl = fopen(env_path, "w");
         if (tmpl) {
             fputs(
-                "# Optional low-level overrides for Naruto Rise iOS (A19 v13.7 NATIVE METAL 3)\n"
+                "# Optional low-level overrides for Naruto Rise iOS (A19 v14.0 NATIVE METAL 3)\n"
                 "# Resolution, MSAA, FPS limit and VSync are controlled directly inside the game's DISPLAY / QUALITY menus.\n"
                 "# Remove '#' from any line and relaunch in LiveContainer (no IPA rebuild needed):\n"
                 "# NARUTO_IOS_BACKEND=vulkan    # uncomment to fall back to MoltenVK/Vulkan (default: metal)\n"
-                "# NARUTO_IOS_METALFX=2         # 0=OFF, 1=ON, 2=AUTO (Thermal Governor linked, default: 2)\n"
-                "# NARUTO_IOS_PRIVATE_TEX=0     # set 0 to fall back to Shared textures (default: 1 Private)\n"
+                "# NARUTO_IOS_METALFX=2         # 0=OFF, 1=ON, 2=AUTO (suspends on Fair/Serious, default: 2)\n"
+                "# NARUTO_IOS_MIDFRAME_KICK=750 # draw threshold for mid-frame GPU kick (0=off, default: 750)\n"
+                "# NARUTO_IOS_60HZ=1            # set 0 to disable 60Hz Metal present pacing (default: 1)\n"
+                "# NARUTO_IOS_PRIVATE_TEX=0     # set 0 to force all Shared textures (default: 1 Hybrid Ring)\n"
                 "# NARUTO_IOS_FP16_MSAA_RESOLVE=0 # set 0 to fall back to StoreAndMultisampleResolve (default: 1 FP16)\n"
-                "# NARUTO_IOS_METAL_SCALE=2.0   # CAMetalLayer UI scale (default 2.0, native 3.0)\n"
+                "# NARUTO_IOS_METAL_SCALE=1.8   # CAMetalLayer UI scale (default 1.8 = 1573x724, native 3.0)\n"
                 "# NARUTO_IOS_VSYNC=0           # set 0 to force Vulkan IMMEDIATE present mode\n"
                 "# NARUTO_IOS_MASK_SUBOPTIMAL=0 # set 0 to disable steady-state SUBOPTIMAL mask\n"
                 "# MTL_HUD_ENABLED=1\n"
@@ -145,12 +147,16 @@ static void write_a19_default_toml(const char *cfg_path, const char *user_dir,
         "resolution_scale = 1\n"
         "draw_resolution_scale_x = 1\n"
         "draw_resolution_scale_y = 1\n"
-        "msaa_samples = 0\n"
+        "msaa_samples = 1\n"
         "anisotropic_override = 3\n"
         "present_effect = \"bilinear\"\n"
         "swap_post_effect = \"none\"\n"
         "present_dither = false\n"
         "transparency_antialiasing = false\n"
+        "sentry_enabled = false\n"
+        "sentry_prompted = true\n"
+        "crash_reporting = false\n"
+        "shader_compilation_indicator = false\n"
         "log_level = \"error\"\n"
         "log_verbose = false\n",
         user_dir, cache_dir, game_dir);
@@ -256,7 +262,7 @@ static void naruto_ios_a19_bootstrap(void) {
     snprintf(cache_dir, sizeof(cache_dir), "%s/cache", user_dir);
     snprintf(logs_dir, sizeof(logs_dir), "%s/logs", user_dir);
     snprintf(cfg_path, sizeof(cfg_path), "%s/narutorise.toml", user_dir);
-    snprintf(cfg_stamp, sizeof(cfg_stamp), "%s/.a19_toml_v13_0", user_dir);
+    snprintf(cfg_stamp, sizeof(cfg_stamp), "%s/.a19_toml_v14_0", user_dir);
     snprintf(loc_path, sizeof(loc_path), "%s/data_location.json", docs);
     snprintf(toggles_path, sizeof(toggles_path), "%s/ios_toggles.cfg", user_dir);
     snprintf(env_path, sizeof(env_path), "%s/ios_env.txt", user_dir);
@@ -280,7 +286,7 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         setvbuf(stdout, NULL, _IOFBF, 16384);
         setvbuf(stderr, NULL, _IOLBF, 0);
-        fprintf(stderr, "[ios_bootstrap] v13.7-native-metal3 privTex=1 zcStage=1 fp16Msaa=1 metalfx=thermal-auto wide=direct-scanout 1cb/frame\n");
+        fprintf(stderr, "[ios_bootstrap] v14.0-native-metal3 hybridRingTex=1 midKick=750 tbdrDiscard=1 60hz=1 shadowStrictMath=1 fxAuto=fair\n");
     }
 
     /* 5. Одноразовый сброс кеша пайплайнов при смене флагов MoltenVK */
