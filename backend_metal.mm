@@ -12,6 +12,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
 
 #include "gpu/backend/backend.h"
 #include "gpu/backend/lifecycle.h"
@@ -81,6 +82,9 @@ extern "C" void naruto_ios_set_metal_hud_enabled(int enabled);
 extern "C" int naruto_ios_get_fps_meter_enabled(void);
 extern "C" void naruto_ios_set_fps_meter_enabled(int enabled);
 extern "C" int naruto_ios_is_metal_backend_active(void);
+#if defined(NARUTO_IOS_PGO_GENERATE)
+extern "C" int __llvm_profile_write_file(void);
+#endif
 
 // ============================================================================
 // Live iOS Display & HUD Settings (v13.6: Thermal-Linked MetalFX, Direct-Scanout WIDE,
@@ -703,10 +707,15 @@ inline MTLSamplerAddressMode MetalAddressMode(AddressMode mode) {
 }
 
 inline bool ApplyDrawConstants(std::span<const uint8_t> whole, std::span<const uint8_t> delta,
-                               std::array<uint8_t, 4096>& block) {
+                               std::array<uint8_t, 4096>& block, bool& out_changed) {
+  out_changed = false;
   if (whole.size() == block.size()) {
-    std::memcpy(block.data(), whole.data(), block.size());
-    return delta.empty();
+    if (!delta.empty()) return false;
+    if (std::memcmp(block.data(), whole.data(), block.size()) != 0) {
+      std::memcpy(block.data(), whole.data(), block.size());
+      out_changed = true;
+    }
+    return true;
   }
   if (!whole.empty()) return false;
   size_t at = 0;
@@ -714,9 +723,15 @@ inline bool ApplyDrawConstants(std::span<const uint8_t> whole, std::span<const u
     uint16_t first = 0, count = 0;
     std::memcpy(&first, delta.data() + at, 2);
     std::memcpy(&count, delta.data() + at + 2, 2);
-    if (!count || size_t(first) + count > 256 || at + 4 + size_t(count) * 16 > delta.size()) return false;
-    std::memcpy(block.data() + size_t(first) * 16, delta.data() + at + 4, size_t(count) * 16);
-    at += 4 + size_t(count) * 16;
+    const size_t sz = size_t(count) * 16;
+    if (!count || size_t(first) + count > 256 || at + 4 + sz > delta.size()) return false;
+    uint8_t* dst = block.data() + size_t(first) * 16;
+    const uint8_t* src = delta.data() + at + 4;
+    if (std::memcmp(dst, src, sz) != 0) {
+      std::memcpy(dst, src, sz);
+      out_changed = true;
+    }
+    at += 4 + sz;
   }
   return at == delta.size();
 }
@@ -819,7 +834,83 @@ struct ArgGroupKeyHash {
 
 struct ArgGroupSlice {
   __unsafe_unretained id<MTLBuffer> buffer = nil;
-  NSUInteger offsets[4]{0, 0, 0, 0};
+  NSUInteger off0 = 0;
+  NSUInteger off2 = 0;
+  NSUInteger off3 = 0;
+  bool has_cube = false;
+};
+
+struct EncoderImpTable {
+  Class cls = Nil;
+  bool ready = false;
+  using SetObjFn   = void (*)(__unsafe_unretained id, SEL, __unsafe_unretained id);
+  using SetCullFn  = void (*)(__unsafe_unretained id, SEL, MTLCullMode);
+  using SetFrontFn = void (*)(__unsafe_unretained id, SEL, MTLWinding);
+  using SetBiasFn  = void (*)(__unsafe_unretained id, SEL, float, float, float);
+  using SetVpFn    = void (*)(__unsafe_unretained id, SEL, MTLViewport);
+  using SetScFn    = void (*)(__unsafe_unretained id, SEL, MTLScissorRect);
+  using SetBlendFn = void (*)(__unsafe_unretained id, SEL, float, float, float, float);
+  using SetStenFn  = void (*)(__unsafe_unretained id, SEL, uint32_t);
+  using SetBufFn   = void (*)(__unsafe_unretained id, SEL, __unsafe_unretained id, NSUInteger, NSUInteger);
+  using SetOffFn   = void (*)(__unsafe_unretained id, SEL, NSUInteger, NSUInteger);
+  using SetBytesFn = void (*)(__unsafe_unretained id, SEL, const void*, NSUInteger, NSUInteger);
+  using SetBufStFn = void (*)(__unsafe_unretained id, SEL, __unsafe_unretained id, NSUInteger, NSUInteger, NSUInteger);
+  using SetOffStFn = void (*)(__unsafe_unretained id, SEL, NSUInteger, NSUInteger, NSUInteger);
+  using DrawIdxFn  = void (*)(__unsafe_unretained id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType,
+                              __unsafe_unretained id, NSUInteger, NSUInteger, NSInteger, NSUInteger);
+  SetObjFn   setPso = nullptr;
+  SetObjFn   setDss = nullptr;
+  SetCullFn  setCull = nullptr;
+  SetFrontFn setFront = nullptr;
+  SetBiasFn  setBias = nullptr;
+  SetVpFn    setVp = nullptr;
+  SetScFn    setSc = nullptr;
+  SetBlendFn setBlend = nullptr;
+  SetStenFn  setSten = nullptr;
+  SetBufFn   setVBuf = nullptr;
+  SetOffFn   setVOff = nullptr;
+  SetBufFn   setFBuf = nullptr;
+  SetOffFn   setFOff = nullptr;
+  SetBytesFn setVBytes = nullptr;
+  SetBytesFn setFBytes = nullptr;
+  SetBufStFn setVBufStride = nullptr;
+  SetOffStFn setVOffStride = nullptr;
+  DrawIdxFn  drawIdx = nullptr;
+
+  void Bind(__unsafe_unretained id<MTLRenderCommandEncoder> enc) {
+    Class c = object_getClass(enc);
+    if (c == cls && ready) return;
+    cls = c;
+    ready = false;
+    if (!c) return;
+    const IMP fwd = reinterpret_cast<IMP>(&_objc_msgForward);
+    auto grab = [&]<typename Fn>(SEL sel, Fn& dst) -> bool {
+      if (![enc respondsToSelector:sel]) return false;
+      IMP imp = class_getMethodImplementation(c, sel);
+      if (!imp || imp == fwd) return false;
+      dst = reinterpret_cast<Fn>(imp);
+      return true;
+    };
+    ready =
+        grab(@selector(setRenderPipelineState:), setPso) &&
+        grab(@selector(setDepthStencilState:), setDss) &&
+        grab(@selector(setCullMode:), setCull) &&
+        grab(@selector(setFrontFacingWinding:), setFront) &&
+        grab(@selector(setDepthBias:slopeScale:clamp:), setBias) &&
+        grab(@selector(setViewport:), setVp) &&
+        grab(@selector(setScissorRect:), setSc) &&
+        grab(@selector(setBlendColorRed:green:blue:alpha:), setBlend) &&
+        grab(@selector(setStencilReferenceValue:), setSten) &&
+        grab(@selector(setVertexBuffer:offset:atIndex:), setVBuf) &&
+        grab(@selector(setVertexBufferOffset:atIndex:), setVOff) &&
+        grab(@selector(setFragmentBuffer:offset:atIndex:), setFBuf) &&
+        grab(@selector(setFragmentBufferOffset:atIndex:), setFOff) &&
+        grab(@selector(setVertexBytes:length:atIndex:), setVBytes) &&
+        grab(@selector(setFragmentBytes:length:atIndex:), setFBytes) &&
+        grab(@selector(setVertexBuffer:offset:attributeStride:atIndex:), setVBufStride) &&
+        grab(@selector(setVertexBufferOffset:attributeStride:atIndex:), setVOffStride) &&
+        grab(@selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:), drawIdx);
+  }
 };
 
 // Monotonic completion tracker driven directly by MTLCommandBuffer completion handlers.
@@ -1016,9 +1107,15 @@ struct Backend::State {
   bool use_private_tex = true;
   bool use_fp16_msaa_resolve = true;
   bool use_60hz_pacing = true;
+  bool use_lazy_afbc = true;
+  bool use_imp_cache = true;
   uint32_t midframe_kick_draws = 750;
   uint32_t frame_kicks = 0;
   bool supports_bc = false;
+  EncoderImpTable enc_imp;
+  std::unordered_set<uint32_t> swizzled_tex_keys;
+  std::unordered_set<uint32_t> swizzled_sampled_keys;
+  std::unordered_set<uint64_t> logged_resolve_shapes;
   std::vector<uint8_t> bc_decode_scratch;
 
   // Persistent MTLBinaryArchive for compiled A19 GPU machine code
@@ -1040,6 +1137,7 @@ struct Backend::State {
   std::array<MTLResourceID, 32> default_set1_ids{};
   std::array<MTLResourceID, 32> default_set2_ids{};
   std::array<MTLResourceID, 32> default_set3_ids{};
+  id<MTLBuffer> static_fallback_arg_buf = nil;  // [0..255]:set1(3D), [256..511]:set2(Cube), [512..767]:set0(2D), [768..1023]:set3(Smp)
 
   uint64_t next_sequence = 1;
   uint64_t pending_sequence = 0;
@@ -1090,12 +1188,11 @@ struct Backend::State {
     Surface* draw_depth_surf = nullptr;
     std::unordered_set<const void*> used_resources;
     std::unordered_map<ArgGroupKey, ArgGroupSlice, ArgGroupKeyHash> arg_groups;
-    bool has_default_arg_slice = false;
-    ArgGroupSlice default_arg_slice{};
-
-    // Constant block reuse
-    uint64_t vs_version = 0, ps_version = 0;
+    // Constant block reuse (content-aware + depth-only PS skip + shared constant dedup)
+    uint64_t vs_uploaded_gen = 0, ps_uploaded_gen = 0;
     uint64_t vs_constants = 0, ps_constants = 0;
+    std::array<uint8_t, 512> last_shared{};
+    uint64_t last_shared_gpu = 0;
 
     // Redundant state filtering inside active render encoder
     bool bindings_valid = false;
@@ -1109,9 +1206,13 @@ struct Backend::State {
     std::array<float, 4> bound_blend{};
     uint32_t bound_stencil = 0;
     const void* bound_vs_arg_buf = nullptr;
-    NSUInteger bound_vs_arg_off[4]{NSUIntegerMax, NSUIntegerMax, NSUIntegerMax, NSUIntegerMax};
+    NSUInteger bound_vs_off0 = NSUIntegerMax, bound_vs_off3 = NSUIntegerMax;
+    const void* bound_vs_set2_buf = nullptr;
+    NSUInteger bound_vs_set2_off = NSUIntegerMax;
     const void* bound_fs_arg_buf = nullptr;
-    NSUInteger bound_fs_arg_off[4]{NSUIntegerMax, NSUIntegerMax, NSUIntegerMax, NSUIntegerMax};
+    NSUInteger bound_fs_off0 = NSUIntegerMax, bound_fs_off3 = NSUIntegerMax;
+    const void* bound_fs_set2_buf = nullptr;
+    NSUInteger bound_fs_set2_off = NSUIntegerMax;
     uint32_t bound_stream_count = 0;
     std::array<const void*, 8> bound_streams{};
     std::array<NSUInteger, 8> bound_offsets{};
@@ -1215,6 +1316,7 @@ struct Backend::State {
   std::map<uint64_t, std::string> pipeline_origins;
   std::map<uint64_t, uint32_t> pipeline_worlds, pipeline_create_us;
   std::array<uint8_t, 4096> vs_block{}, ps_block{};
+  uint64_t vs_block_gen = 1, ps_block_gen = 1;
 
   // Built-in Metal pass pipelines (Resolve, Clear, Present, UI)
   id<MTLRenderPipelineState> pso_depth_resolve_ms = nil;
@@ -1286,6 +1388,8 @@ struct Backend::State {
   uint32_t prof_frames = 0, prof_rp = 0, prof_draws = 0, prof_resolves = 0, prof_clears = 0;
   uint32_t prof_tex_up = 0, prof_buf_up = 0, prof_kept_d = 0, prof_kept_c = 0;
   uint32_t prof_zc_stage = 0, prof_fp16_res = 0, prof_priv_tex = 0, prof_kicks = 0, prof_discard = 0;
+  uint32_t prof_afbc_promote = 0, prof_vs_skip = 0, prof_ps_skip = 0, prof_sh_skip = 0;
+  uint64_t last_pgo_flush_ns = 0;
   std::atomic<uint32_t> prof_pso_new{0};
   uint64_t total_draws = 0, total_passes = 0;
 
@@ -1356,11 +1460,13 @@ struct Backend::State {
     batch.draw_depth_surf = nullptr;
     batch.bindings_valid = false;
     batch.bound_vs_arg_buf = nullptr;
+    batch.bound_vs_off0 = batch.bound_vs_off3 = NSUIntegerMax;
+    batch.bound_vs_set2_buf = nullptr;
+    batch.bound_vs_set2_off = NSUIntegerMax;
     batch.bound_fs_arg_buf = nullptr;
-    for (unsigned ai = 0; ai < 4; ++ai) {
-      batch.bound_vs_arg_off[ai] = NSUIntegerMax;
-      batch.bound_fs_arg_off[ai] = NSUIntegerMax;
-    }
+    batch.bound_fs_off0 = batch.bound_fs_off3 = NSUIntegerMax;
+    batch.bound_fs_set2_buf = nullptr;
+    batch.bound_fs_set2_off = NSUIntegerMax;
     batch.bound_stream_count = 0;
     batch.used_resources.clear();
   }
@@ -1391,6 +1497,63 @@ struct Backend::State {
       [batch.pre_blit_enc endEncoding];
       batch.pre_blit_enc = nil;
     }
+  }
+
+  // Lazy AFBC promotion: upgrades a texture to MTLTextureUsagePixelFormatView ONCE on its first non-identity swizzle.
+  // All other 90%+ resolve targets and sampled textures remain AFBC lossless-compressed on Apple10!
+  bool PromoteSwizzleCapable(id<MTLTexture> __strong& tex, SwizzleViews& views, uint64_t& last_use,
+                             bool is_resolve, uint32_t key, std::string& evidence) {
+    if (is_resolve) swizzled_tex_keys.insert(key);
+    else swizzled_sampled_keys.insert(key);
+    if (!tex || (tex.usage & MTLTextureUsagePixelFormatView) != 0) return true;
+    @autoreleasepool {
+      MTLTextureDescriptor* d = [MTLTextureDescriptor new];
+      d.textureType = tex.textureType;
+      d.pixelFormat = tex.pixelFormat;
+      d.width = tex.width;
+      d.height = tex.height;
+      d.depth = tex.depth;
+      d.mipmapLevelCount = tex.mipmapLevelCount;
+      d.arrayLength = tex.arrayLength;
+      d.storageMode = tex.storageMode;
+      d.usage = tex.usage | MTLTextureUsagePixelFormatView;
+      id<MTLTexture> clone = [device newTextureWithDescriptor:d];
+      if (!clone) return MetalError(evidence, "native-metal-afbc-promote");
+      id<MTLBlitCommandEncoder> blit = BlitEncoder();
+      const NSUInteger slices = (tex.textureType == MTLTextureTypeCube) ? 6u : tex.arrayLength;
+      for (NSUInteger sl = 0; sl < slices; ++sl) {
+        for (NSUInteger lv = 0; lv < tex.mipmapLevelCount; ++lv) {
+          const NSUInteger lw = std::max<NSUInteger>(tex.width >> lv, 1u);
+          const NSUInteger lh = std::max<NSUInteger>(tex.height >> lv, 1u);
+          [blit copyFromTexture:tex sourceSlice:sl sourceLevel:lv
+                   sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(lw, lh, 1)
+                      toTexture:clone destinationSlice:sl destinationLevel:lv
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+      }
+      EndBlitEncoder();
+      if (is_resolve) {
+        Texture old_t;
+        old_t.texture = tex;
+        old_t.views = std::move(views);
+        old_t.last_use = batch.sequence;
+        retired_textures.push_back(std::move(old_t));
+        ++textures_retired;
+      } else {
+        Sampled old_s;
+        old_s.texture = tex;
+        old_s.views = std::move(views);
+        old_s.last_use = batch.sequence;
+        retired_sampled.push_back(std::move(old_s));
+        ++sampled_retired;
+      }
+      tex = clone;
+      views = SwizzleViews{};
+      TrackResidency(clone);
+      last_use = batch.sequence;
+      ++prof_afbc_promote;
+    }
+    return true;
   }
 
   // Copy-on-Write safety for Zero-Copy StageFront: materializes a borrowed stage texture ONLY
@@ -1511,16 +1674,18 @@ struct Backend::State {
         batch.draw_depth_ptr = nullptr;
         batch.draw_color_surf = nullptr;
         batch.draw_depth_surf = nullptr;
-        batch.has_default_arg_slice = false;
-        batch.vs_version = batch.ps_version = 0;
+        batch.vs_uploaded_gen = batch.ps_uploaded_gen = 0;
         batch.vs_constants = batch.ps_constants = 0;
+        batch.last_shared_gpu = 0;
         batch.bindings_valid = false;
         batch.bound_vs_arg_buf = nullptr;
+        batch.bound_vs_off0 = batch.bound_vs_off3 = NSUIntegerMax;
+        batch.bound_vs_set2_buf = nullptr;
+        batch.bound_vs_set2_off = NSUIntegerMax;
         batch.bound_fs_arg_buf = nullptr;
-        for (unsigned ai = 0; ai < 4; ++ai) {
-          batch.bound_vs_arg_off[ai] = NSUIntegerMax;
-          batch.bound_fs_arg_off[ai] = NSUIntegerMax;
-        }
+        batch.bound_fs_off0 = batch.bound_fs_off3 = NSUIntegerMax;
+        batch.bound_fs_set2_buf = nullptr;
+        batch.bound_fs_set2_off = NSUIntegerMax;
         batch.bound_stream_count = 0;
       } else {
         batch = Batch{};
@@ -2408,21 +2573,32 @@ struct Backend::State {
       if (@available(iOS 18.0, *)) { has_rset = (residency_set != nil) ? 1 : 0; }
       std::fprintf(stderr,
                    "[ios_mtl_prof] fps=%.1f (%.1fms) | rp=%.1f draws=%.0f res=%.1f(fp16=%.1f) clr=%.1f | "
-                   "texUp=%.1f(priv=%.1f) bufUp=%.1f | kept_d=%.1f kept_c=%.1f disc=%.1f kick=%.1f zc=%.0f%% | psoNew=%u fx=%d(t=%d,susp=%d) wide=%d rset=%d\n",
+                   "texUp=%.1f(priv=%.1f) bufUp=%.1f | kept_d=%.1f kept_c=%.1f disc=%.1f kick=%.1f | "
+                   "cSkip=vs%.0f/ps%.0f/sh%.0f afbcSwz=%zu/%zu zc=%.0f%% | psoNew=%u fx=%d(t=%d,susp=%d) wide=%d rset=%d imp=%d\n",
                    fps, 1000.0 / fps, prof_rp * inv, prof_draws * inv, prof_resolves * inv, prof_fp16_res * inv,
                    prof_clears * inv, prof_tex_up * inv, prof_priv_tex * inv, prof_buf_up * inv,
                    prof_kept_d * inv, prof_kept_c * inv, prof_discard * inv, prof_kicks * inv,
+                   prof_vs_skip * inv, prof_ps_skip * inv, prof_sh_skip * inv,
+                   swizzled_tex_keys.size(), swizzled_sampled_keys.size(),
                    prof_zc_stage * inv * 100.0, pso_n, used_metalfx ? 1 : 0,
                    naruto_ios_get_thermal_state(), thermal_fx_suspended ? 1 : 0,
-                   naruto_ios_get_wide_mode(), has_rset);
+                   naruto_ios_get_wide_mode(), has_rset, (use_imp_cache && enc_imp.ready) ? 1 : 0);
       if (archive_added.load(std::memory_order_relaxed) != archive_saved && pso_n == 0) {
         SaveBinaryArchive();
       }
+#if defined(NARUTO_IOS_PGO_GENERATE)
+      if ((now_ns - last_pgo_flush_ns) >= 45000000000ULL) {
+        last_pgo_flush_ns = now_ns;
+        int rc = __llvm_profile_write_file();
+        std::fprintf(stderr, "[ios_pgo] Periodic profile checkpoint written (rc=%d)\n", rc);
+      }
+#endif
     }
     prof_win_start_ns = now_ns;
     prof_frames = prof_rp = prof_draws = prof_resolves = prof_clears = 0;
     prof_tex_up = prof_buf_up = prof_kept_d = prof_kept_c = 0;
     prof_zc_stage = prof_fp16_res = prof_priv_tex = prof_kicks = prof_discard = 0;
+    prof_afbc_promote = prof_vs_skip = prof_ps_skip = prof_sh_skip = 0;
   }
 
   static void LifecycleDrainCb(void* ctx) {
@@ -2471,6 +2647,10 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
       state_->use_fp16_msaa_resolve = !(env_fr && env_fr[0] == '0');
       const char* env_60 = std::getenv("NARUTO_IOS_60HZ");
       state_->use_60hz_pacing = !(env_60 && env_60[0] == '0');
+      const char* env_afbc = std::getenv("NARUTO_IOS_LAZY_AFBC");
+      state_->use_lazy_afbc = !(env_afbc && env_afbc[0] == '0');
+      const char* env_imp = std::getenv("NARUTO_IOS_IMP_CACHE");
+      state_->use_imp_cache = !(env_imp && env_imp[0] == '0');
       if (const char* env_kick = std::getenv("NARUTO_IOS_MIDFRAME_KICK"); env_kick && env_kick[0]) {
         long v = std::strtol(env_kick, nullptr, 10);
         state_->midframe_kick_draws = (v <= 0) ? 0u : static_cast<uint32_t>(std::min<long>(v, 4096));
@@ -2583,6 +2763,17 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
       state_->default_set2_ids[i] = state_->fallback_tex_id[2];
       state_->default_set3_ids[i] = state_->default_sampler_id;
     }
+    state_->static_fallback_arg_buf = [state_->device newBufferWithLength:1024
+        options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)];
+    if (!state_->static_fallback_arg_buf) return fail("native-metal-fallback-argbuf");
+    {
+      auto* dst = static_cast<uint8_t*>([state_->static_fallback_arg_buf contents]);
+      std::memcpy(dst + 0,   state_->default_set1_ids.data(), 256);
+      std::memcpy(dst + 256, state_->default_set2_ids.data(), 256);
+      std::memcpy(dst + 512, state_->default_set0_ids.data(), 256);
+      std::memcpy(dst + 768, state_->default_set3_ids.data(), 256);
+      state_->TrackResidency(state_->static_fallback_arg_buf);
+    }
 
     state_->render_mode = mode;
     for (unsigned i = 0; i < 256; ++i) {
@@ -2617,11 +2808,17 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
     const std::string dev_name = state_->device.name ? state_->device.name.UTF8String : "Apple GPU";
     int has_rset = 0;
     if (@available(iOS 18.0, *)) { has_rset = (state_->residency_set != nil) ? 1 : 0; }
-    std::fprintf(stderr, "[ios_metal] Native Metal 3 v14.0 FINAL READY on %s (argbufTier=%ld, msaa=%u, bc=%d, rset=%d, unret=%d, hybridTex=%d, fp16Msaa=%d, midKick=%u, hz60=%d, zcStage=1, directWide=1, fxFairAuto=1)\n",
+#if defined(NARUTO_IOS_PGO_GENERATE)
+    constexpr int kPgoGenActive = 1;
+#else
+    constexpr int kPgoGenActive = 0;
+#endif
+    std::fprintf(stderr, "[ios_metal] Native Metal 3 v15.1 ULTRA READY on %s (argbufTier=%ld, msaa=%u, bc=%d, rset=%d, unret=%d, hybridTex=%d, lazyAfbc=%d, impCache=%d, fp16Msaa=%d, midKick=%u, hz60=%d, pgoGen=%d)\n",
                  dev_name.c_str(), (long)state_->device.argumentBuffersSupport, state_->render_mode.msaa_samples,
                  state_->supports_bc ? 1 : 0, has_rset, state_->use_unretained_cb ? 1 : 0,
-                 state_->use_private_tex ? 1 : 0, state_->use_fp16_msaa_resolve ? 1 : 0,
-                 state_->midframe_kick_draws, state_->use_60hz_pacing ? 1 : 0);
+                 state_->use_private_tex ? 1 : 0, state_->use_lazy_afbc ? 1 : 0, state_->use_imp_cache ? 1 : 0,
+                 state_->use_fp16_msaa_resolve ? 1 : 0, state_->midframe_kick_draws,
+                 state_->use_60hz_pacing ? 1 : 0, kPgoGenActive);
     evidence = fmt::format("{{\"backend\":\"Native/Metal3\",\"device_name\":\"{}\",\"msaa_samples\":{},"
                            "\"argument_buffers_tier\":{},\"readiness_criteria_met\":true}}",
                            JsonText(dev_name), state_->render_mode.msaa_samples,
@@ -2670,6 +2867,7 @@ bool Backend::Shutdown(std::string& evidence) {
   state_->rp_draw = nil;
   state_->rp_aux = nil;
   state_->gamma_ramp_buf = nil;
+  state_->static_fallback_arg_buf = nil;
   state_->retired_surfaces.clear();
   state_->retired_textures.clear();
   state_->retired_sampled.clear();
@@ -2842,6 +3040,29 @@ bool Backend::ClearSurfaces(const ClearRequest& request, uint64_t& fence, std::s
   ++state_->prof_clears;
 
   @autoreleasepool {
+    if (state_->batch.draw_pass_active) {
+      bool disc_c = false, disc_d = false, disc_s = false;
+      for (auto* surface : colors) {
+        HostRect rect;
+        if (ClearRect(state_->render_mode.scale, request, surface->desc.width, surface->desc.height, rect) &&
+            rect.left == 0 && rect.top == 0 && rect.right == int32_t(surface->desc.width) &&
+            rect.bottom == int32_t(surface->desc.height) && state_->batch.draw_color_surf == surface) {
+          disc_c = true;
+        }
+      }
+      if (depth) {
+        HostRect rect;
+        if (ClearRect(state_->render_mode.scale, request, depth->desc.width, depth->desc.height, rect) &&
+            rect.left == 0 && rect.top == 0 && rect.right == int32_t(depth->desc.width) &&
+            rect.bottom == int32_t(depth->desc.height) && state_->batch.draw_depth_surf == depth) {
+          disc_d = request.clear_depth;
+          disc_s = request.clear_stencil;
+        }
+      }
+      if (disc_c || disc_d || disc_s) {
+        state_->EndDrawPass(disc_c, disc_d, disc_s);
+      }
+    }
     for (auto* surface : colors) {
       HostRect rect;
       if (!ClearRect(state_->render_mode.scale, request, surface->desc.width, surface->desc.height, rect)) continue;
@@ -2955,6 +3176,7 @@ bool Backend::CloseFrame(FrameEvent event, uint64_t& target, std::string& eviden
     return MetalError(evidence, "native-frame-owner-or-state");
   const char* reason = nullptr;
   if (!state_->CloseBatch(reason)) return MetalError(evidence, reason);
+  state_->frame_kicks = 0;
   state_->pipeline_set.EndFrame();
   target = state_->next_sequence - 1;
   if (!state_->completion->SetEventOnCompletion(target, std::move(event)))
@@ -3584,8 +3806,20 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
           (depth ? MTLPixelFormatR32Float : MTLPixelFormatRGBA8Unorm)
           width:host.dest_width height:host.dest_height mipmapped:NO];
       d.storageMode = MTLStorageModePrivate;
-      d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+      const bool need_view = !s.use_lazy_afbc || (s.swizzled_tex_keys.count(request.dest_key) != 0);
+      d.usage = need_view
+          ? (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView)
+          : (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
       dest.texture = [s.device newTextureWithDescriptor:d];
+      if (s.logged_resolve_shapes.size() < 24u) {
+        const uint64_t shape_sig = uint64_t(host.dest_width) | (uint64_t(host.dest_height) << 16) |
+            (uint64_t(source.desc.samples) << 32) | (uint64_t(depth ? 1u : 0u) << 40);
+        if (s.logged_resolve_shapes.insert(shape_sig).second) {
+          std::fprintf(stderr, "[ios_metal][RES_SHAPE] key=0x%x %ux%u depth=%d samples=%u afbc=%d\n",
+                       request.dest_key, host.dest_width, host.dest_height, depth ? 1 : 0,
+                       source.desc.samples, need_view ? 0 : 1);
+        }
+      }
       if (!dest.texture) return MetalError(evidence, "native-resolve-destination-create");
       s.TrackResidency(dest.texture);
       dest.width = host.dest_width;
@@ -3804,7 +4038,8 @@ bool Backend::UploadSampled(const DrawTexture& t, std::string& evidence) {
       d.mipmapLevelCount = t.levels;
       d.arrayLength = 1;
       d.storageMode = is_priv ? MTLStorageModePrivate : MTLStorageModeShared;
-      d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+      const bool need_view = !s.use_lazy_afbc || (s.swizzled_sampled_keys.count(t.key) != 0);
+      d.usage = need_view ? (MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView) : MTLTextureUsageShaderRead;
       return [s.device newTextureWithDescriptor:d];
     };
 
@@ -4230,9 +4465,12 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
     }
   }
 
-  if (!ApplyDrawConstants(r.vs_constants, r.vs_constants_delta, s.vs_block) ||
-      !ApplyDrawConstants(r.ps_constants, r.ps_constants_delta, s.ps_block))
+  bool vs_changed = false, ps_changed = false;
+  if (!ApplyDrawConstants(r.vs_constants, r.vs_constants_delta, s.vs_block, vs_changed) ||
+      !ApplyDrawConstants(r.ps_constants, r.ps_constants_delta, s.ps_block, ps_changed))
     return MetalError(evidence, "native-draw-constants");
+  if (vs_changed) ++s.vs_block_gen;
+  if (ps_changed) ++s.ps_block_gen;
 
   // Upload any inline textures (UMA Shared: never breaks active render pass!)
   for (const auto& t : r.textures) {
@@ -4277,19 +4515,11 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
     ArgGroupSlice arg_slice;
 
     if (r.textures.empty()) {
-      if (!s.batch.has_default_arg_slice) {
-        State::UploadPage* apage = nullptr;
-        size_t aoff = 0;
-        if (!s.Upload(1024, apage, aoff)) return MetalError(evidence, "native-metal-argbuf-upload");
-        std::memcpy(apage->mapped + aoff + 0,   s.default_set0_ids.data(), 256);
-        std::memcpy(apage->mapped + aoff + 256, s.default_set1_ids.data(), 256);
-        std::memcpy(apage->mapped + aoff + 512, s.default_set2_ids.data(), 256);
-        std::memcpy(apage->mapped + aoff + 768, s.default_set3_ids.data(), 256);
-        s.batch.default_arg_slice.buffer = apage->buffer;
-        for (unsigned i = 0; i < 4; ++i) s.batch.default_arg_slice.offsets[i] = aoff + i * 256;
-        s.batch.has_default_arg_slice = true;
-      }
-      arg_slice = s.batch.default_arg_slice;
+      arg_slice.buffer = s.static_fallback_arg_buf;
+      arg_slice.off0 = 512;
+      arg_slice.off2 = 256;
+      arg_slice.off3 = 768;
+      arg_slice.has_cube = false;
     } else {
       MTLResourceID slot_tex_id[21];
       MTLResourceID slot_smp_id[21];
@@ -4299,16 +4529,25 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
         if (t.reg >= 20) return MetalError(evidence, "native-draw-texture-register");
         __unsafe_unretained id<MTLTexture> view = nil;
         bool view_created = false;
+        const bool non_ident = (t.component_mapping != kIdentityMapping);
         if (t.resolved) {
           auto it = s.textures.find(t.key);
           if (it == s.textures.end() || !it->second.content_defined || !it->second.texture)
             return MetalError(evidence, "native-draw-resolve-texture-undefined");
+          if (non_ident && (it->second.texture.usage & MTLTextureUsagePixelFormatView) == 0) {
+            if (!s.PromoteSwizzleCapable(it->second.texture, it->second.views, it->second.last_use, true, t.key, evidence))
+              return false;
+          }
           view = it->second.views.Get(it->second.texture, t.component_mapping, &view_created);
           it->second.last_use = s.batch.sequence;
         } else {
           auto it = s.sampled.find(t.key);
           if (it == s.sampled.end() || it->second.version < t.version || !it->second.texture)
             return MetalError(evidence, "native-draw-sampled-copy-stale");
+          if (non_ident && (it->second.texture.usage & MTLTextureUsagePixelFormatView) == 0) {
+            if (!s.PromoteSwizzleCapable(it->second.texture, it->second.views, it->second.last_use, false, t.key, evidence))
+              return false;
+          }
           view = it->second.views.Get(it->second.texture, t.component_mapping, &view_created);
           it->second.last_use = s.batch.sequence;
         }
@@ -4329,7 +4568,6 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
         std::memcpy(shared.data() + smp_off, &slot, 4);
       }
 
-      // Check cache BEFORE copying 768B of default descriptor arrays!
       ArgGroupKey arg_key;
       arg_key.words[0] = uint64_t(mask2d) | (uint64_t(maskCube) << 32);
       arg_key.words[1] = uint64_t(maskSmp);
@@ -4341,59 +4579,91 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       if (auto it = s.batch.arg_groups.find(arg_key); it != s.batch.arg_groups.end()) {
         arg_slice = it->second;
       } else {
+        // Cut argbuf bandwidth in half: set1(3D) is static; set2(Cube) is static when maskCube==0 (95%+ of draws!)
+        const bool has_cube = (maskCube != 0);
+        const size_t arg_bytes = has_cube ? 768u : 512u;
         State::UploadPage* apage = nullptr;
         size_t aoff = 0;
-        if (!s.Upload(1024, apage, aoff)) return MetalError(evidence, "native-metal-argbuf-upload");
+        if (!s.Upload(arg_bytes, apage, aoff)) return MetalError(evidence, "native-metal-argbuf-upload");
         auto* dst0 = reinterpret_cast<MTLResourceID*>(apage->mapped + aoff + 0);
-        auto* dst1 = reinterpret_cast<MTLResourceID*>(apage->mapped + aoff + 256);
-        auto* dst2 = reinterpret_cast<MTLResourceID*>(apage->mapped + aoff + 512);
-        auto* dst3 = reinterpret_cast<MTLResourceID*>(apage->mapped + aoff + 768);
         std::memcpy(dst0, s.default_set0_ids.data(), 256);
-        std::memcpy(dst1, s.default_set1_ids.data(), 256);
-        std::memcpy(dst2, s.default_set2_ids.data(), 256);
-        std::memcpy(dst3, s.default_set3_ids.data(), 256);
         for (uint32_t m = mask2d; m; m &= m - 1) { const uint32_t sl = std::countr_zero(m); dst0[sl] = slot_tex_id[sl]; }
-        for (uint32_t m = maskCube; m; m &= m - 1) { const uint32_t sl = std::countr_zero(m); dst2[sl] = slot_tex_id[sl]; }
+        if (has_cube) {
+          auto* dst2 = reinterpret_cast<MTLResourceID*>(apage->mapped + aoff + 256);
+          std::memcpy(dst2, s.default_set2_ids.data(), 256);
+          for (uint32_t m = maskCube; m; m &= m - 1) { const uint32_t sl = std::countr_zero(m); dst2[sl] = slot_tex_id[sl]; }
+        }
+        const size_t off3 = has_cube ? 512u : 256u;
+        auto* dst3 = reinterpret_cast<MTLResourceID*>(apage->mapped + aoff + off3);
+        std::memcpy(dst3, s.default_set3_ids.data(), 256);
         for (uint32_t m = maskSmp; m; m &= m - 1) { const uint32_t sl = std::countr_zero(m); dst3[sl] = slot_smp_id[sl]; }
         arg_slice.buffer = apage->buffer;
-        for (unsigned i = 0; i < 4; ++i) arg_slice.offsets[i] = aoff + i * 256;
+        arg_slice.off0 = aoff;
+        arg_slice.off2 = has_cube ? (aoff + 256u) : 256u;
+        arg_slice.off3 = aoff + off3;
+        arg_slice.has_cube = has_cube;
         s.batch.arg_groups.emplace(arg_key, arg_slice);
       }
     }
 
     // Allocate constants + inline vertex/index data in one contiguous UMA slice
+    // Smart reuse: content-dirty tracking + skip 4KB PS upload on depth-only draws + dedup 512B shared constants!
     auto align256 = [](size_t n) { return (n + 255) & ~size_t(255); };
-    const bool vs_reuse = r.vs_constants_version && s.batch.vs_constants && s.batch.vs_version == r.vs_constants_version;
-    const bool ps_reuse = r.ps_constants_version && s.batch.ps_constants && s.batch.ps_version == r.ps_constants_version;
+    auto* p = static_cast<MetalPipelineObj*>(pipeline.get());
+    const bool vs_reuse = (s.batch.vs_constants != 0) && (s.batch.vs_uploaded_gen == s.vs_block_gen);
+    const bool need_ps = !p->depth_only;
+    const bool ps_reuse = !need_ps || ((s.batch.ps_constants != 0) && (s.batch.ps_uploaded_gen == s.ps_block_gen));
+    const bool sh_reuse = (s.batch.last_shared_gpu != 0) &&
+                          (std::memcmp(s.batch.last_shared.data(), shared.data(), 512) == 0);
+    if (vs_reuse) ++s.prof_vs_skip;
+    if (ps_reuse) ++s.prof_ps_skip;
+    if (sh_reuse) ++s.prof_sh_skip;
     size_t bytes = 0;
     const size_t vs_at = bytes; if (!vs_reuse) bytes += 4096;
     const size_t ps_at = bytes; if (!ps_reuse) bytes += 4096;
-    const size_t sh_at = bytes; bytes += 512;
+    const size_t sh_at = bytes; if (!sh_reuse) bytes += 512;
+    bool need_page = (bytes > 0);
     std::array<size_t, 8> inline_off{};
     for (size_t i = 0; i < r.streams.size(); ++i) {
       inline_off[i] = bytes;
-      if (!r.streams[i].key) bytes = align256(bytes + r.streams[i].data.size());
+      if (!r.streams[i].key) {
+        need_page = true;
+        bytes = align256(bytes + r.streams[i].data.size());
+      }
     }
     const size_t idx_at = bytes;
     const size_t idx_bytes = size_t(r.index_count) * (r.index32 ? 4u : 2u);
     if (!r.index_key) {
       if (r.indices.size() < idx_bytes) return MetalError(evidence, "native-draw-indices");
+      need_page = true;
       bytes += idx_bytes;
     }
 
     State::UploadPage* page = nullptr;
     size_t base = 0;
-    if (!s.Upload(bytes, page, base)) return MetalError(evidence, "native-draw-upload");
-    uint8_t* cpu = page->mapped + base;
-    if (!vs_reuse) std::memcpy(cpu + vs_at, s.vs_block.data(), 4096);
-    if (!ps_reuse) std::memcpy(cpu + ps_at, s.ps_block.data(), 4096);
-    std::memcpy(cpu + sh_at, shared.data(), 512);
-    const uint64_t gpu_base = page->gpu_address + base;
-    if (!vs_reuse) s.batch.vs_constants = gpu_base + vs_at;
-    if (!ps_reuse) s.batch.ps_constants = gpu_base + ps_at;
-    s.batch.vs_version = r.vs_constants_version;
-    s.batch.ps_version = r.ps_constants_version;
-    const uint64_t push_constants[3]{s.batch.vs_constants, s.batch.ps_constants, gpu_base + sh_at};
+    uint8_t* cpu = nullptr;
+    uint64_t gpu_base = 0;
+    if (need_page) {
+      if (!s.Upload(bytes, page, base)) return MetalError(evidence, "native-draw-upload");
+      cpu = page->mapped + base;
+      gpu_base = page->gpu_address + base;
+      if (!vs_reuse) {
+        std::memcpy(cpu + vs_at, s.vs_block.data(), 4096);
+        s.batch.vs_constants = gpu_base + vs_at;
+        s.batch.vs_uploaded_gen = s.vs_block_gen;
+      }
+      if (!ps_reuse) {
+        std::memcpy(cpu + ps_at, s.ps_block.data(), 4096);
+        s.batch.ps_constants = gpu_base + ps_at;
+        s.batch.ps_uploaded_gen = s.ps_block_gen;
+      }
+      if (!sh_reuse) {
+        std::memcpy(cpu + sh_at, shared.data(), 512);
+        std::memcpy(s.batch.last_shared.data(), shared.data(), 512);
+        s.batch.last_shared_gpu = gpu_base + sh_at;
+      }
+    }
+    const uint64_t push_constants[3]{s.batch.vs_constants, s.batch.ps_constants, s.batch.last_shared_gpu};
 
     std::array<__unsafe_unretained id<MTLBuffer>, 8> streams{};
     std::array<NSUInteger, 8> stream_offsets{}, stream_strides{};
@@ -4415,8 +4685,8 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       }
     }
 
-    __unsafe_unretained id<MTLBuffer> idx_buf = page->buffer;
-    NSUInteger idx_off = base + idx_at;
+    __unsafe_unretained id<MTLBuffer> idx_buf = nil;
+    NSUInteger idx_off = 0;
     if (r.index_key) {
       auto it = s.buffers.find(r.index_key);
       if (it == s.buffers.end() || r.index_offset > it->second.bytes || idx_bytes > it->second.bytes - r.index_offset)
@@ -4425,6 +4695,8 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       idx_off = r.index_offset;
       it->second.last_use = s.batch.sequence;
     } else {
+      idx_buf = page->buffer;
+      idx_off = base + idx_at;
       std::memcpy(cpu + idx_at, r.indices.data(), idx_bytes);
     }
 
@@ -4495,15 +4767,22 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       s.batch.draw_depth_surf = depth;
       s.batch.bindings_valid = false;
       s.batch.bound_vs_arg_buf = nullptr;
+      s.batch.bound_vs_off0 = s.batch.bound_vs_off3 = NSUIntegerMax;
+      s.batch.bound_vs_set2_buf = nullptr;
+      s.batch.bound_vs_set2_off = NSUIntegerMax;
       s.batch.bound_fs_arg_buf = nullptr;
-      for (unsigned ai = 0; ai < 4; ++ai) {
-        s.batch.bound_vs_arg_off[ai] = NSUIntegerMax;
-        s.batch.bound_fs_arg_off[ai] = NSUIntegerMax;
-      }
+      s.batch.bound_fs_off0 = s.batch.bound_fs_off3 = NSUIntegerMax;
+      s.batch.bound_fs_set2_buf = nullptr;
+      s.batch.bound_fs_set2_off = NSUIntegerMax;
       s.batch.bound_stream_count = 0;
+      // Bind static set1 (3D fallback) ONCE per render pass!
+      [s.batch.render_enc setVertexBuffer:s.static_fallback_arg_buf offset:0 atIndex:1];
+      [s.batch.render_enc setFragmentBuffer:s.static_fallback_arg_buf offset:0 atIndex:1];
+      if (s.use_imp_cache) s.enc_imp.Bind(s.batch.render_enc);
       ++s.prof_rp;
       ++s.total_passes;
       if (!use_rset) {
+        s.UseResourceInPass(s.static_fallback_arg_buf, MTLResourceUsageRead);
         for (unsigned fi = 0; fi < 3; ++fi) s.UseResourceInPass(s.fallback_tex[fi], MTLResourceUsageRead);
       }
       } // @autoreleasepool
@@ -4523,9 +4802,10 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
     }
 
     __unsafe_unretained id<MTLRenderCommandEncoder> enc = s.batch.render_enc;
-    auto* p = static_cast<MetalPipelineObj*>(pipeline.get());
     auto& b = s.batch;
     const bool valid = b.bindings_valid;
+    const bool use_imp = s.use_imp_cache && s.enc_imp.ready;
+    const auto& imp = s.enc_imp;
 
     const HostViewport host = ViewportInHost(scale, r.viewport);
     const MTLViewport vp{double(host.x), double(host.y), double(host.width), double(host.height),
@@ -4540,87 +4820,156 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       const void* pso_ptr = (__bridge const void*)p->pso;
       const void* dss_ptr = (__bridge const void*)p->dss;
       if (!valid || b.bound_pso != pso_ptr) {
-        [enc setRenderPipelineState:p->pso];
+        if (use_imp) imp.setPso(enc, @selector(setRenderPipelineState:), p->pso);
+        else [enc setRenderPipelineState:p->pso];
         b.bound_pso = pso_ptr;
       }
       if (!valid || b.bound_dss != dss_ptr) {
-        [enc setDepthStencilState:p->dss];
+        if (use_imp) imp.setDss(enc, @selector(setDepthStencilState:), p->dss);
+        else [enc setDepthStencilState:p->dss];
         b.bound_dss = dss_ptr;
       }
       if (!valid || b.bound_cull != p->cull) {
-        [enc setCullMode:p->cull];
+        if (use_imp) imp.setCull(enc, @selector(setCullMode:), p->cull);
+        else [enc setCullMode:p->cull];
         b.bound_cull = p->cull;
       }
       if (!valid || b.bound_front != p->front) {
-        [enc setFrontFacingWinding:p->front];
+        if (use_imp) imp.setFront(enc, @selector(setFrontFacingWinding:), p->front);
+        else [enc setFrontFacingWinding:p->front];
         b.bound_front = p->front;
       }
       if (!valid || b.bound_bias != p->depth_bias || b.bound_slope != p->depth_slope) {
-        [enc setDepthBias:p->depth_bias slopeScale:p->depth_slope clamp:0.0f];
+        if (use_imp) imp.setBias(enc, @selector(setDepthBias:slopeScale:clamp:), p->depth_bias, p->depth_slope, 0.0f);
+        else [enc setDepthBias:p->depth_bias slopeScale:p->depth_slope clamp:0.0f];
         b.bound_bias = p->depth_bias;
         b.bound_slope = p->depth_slope;
       }
       if (!valid || std::memcmp(&vp, &b.bound_vp, sizeof(vp)) != 0) {
-        [enc setViewport:vp];
+        if (use_imp) imp.setVp(enc, @selector(setViewport:), vp);
+        else [enc setViewport:vp];
         b.bound_vp = vp;
       }
       if (!valid || std::memcmp(&sc, &b.bound_scissor, sizeof(sc)) != 0) {
-        [enc setScissorRect:sc];
+        if (use_imp) imp.setSc(enc, @selector(setScissorRect:), sc);
+        else [enc setScissorRect:sc];
         b.bound_scissor = sc;
       }
       if (!valid || r.blend_factor != b.bound_blend) {
-        [enc setBlendColorRed:r.blend_factor[0] green:r.blend_factor[1]
-                         blue:r.blend_factor[2] alpha:r.blend_factor[3]];
+        if (use_imp) imp.setBlend(enc, @selector(setBlendColorRed:green:blue:alpha:),
+                                  r.blend_factor[0], r.blend_factor[1], r.blend_factor[2], r.blend_factor[3]);
+        else [enc setBlendColorRed:r.blend_factor[0] green:r.blend_factor[1]
+                              blue:r.blend_factor[2] alpha:r.blend_factor[3]];
         b.bound_blend = r.blend_factor;
       }
       if (!valid || r.stencil_ref != b.bound_stencil) {
-        [enc setStencilReferenceValue:r.stencil_ref];
+        if (use_imp) imp.setSten(enc, @selector(setStencilReferenceValue:), r.stencil_ref);
+        else [enc setStencilReferenceValue:r.stencil_ref];
         b.bound_stencil = r.stencil_ref;
       }
 
-      // Bind Argument Buffers 0..3 using fast set*BufferOffset when staying in the same UploadPage
+      // Bind Argument Buffers: set1 already bound once on pass open; set0/set3 via fast offset; set2 only when changed!
       const void* abuf_ptr = (__bridge const void*)arg_slice.buffer;
-      const bool vs_same_buf = valid && (b.bound_vs_arg_buf == abuf_ptr);
-      const bool fs_same_buf = valid && (b.bound_fs_arg_buf == abuf_ptr);
-      for (unsigned ai = 0; ai < 4; ++ai) {
-        if (!vs_same_buf) {
-          [enc setVertexBuffer:arg_slice.buffer offset:arg_slice.offsets[ai] atIndex:ai];
-          b.bound_vs_arg_off[ai] = arg_slice.offsets[ai];
-        } else if (b.bound_vs_arg_off[ai] != arg_slice.offsets[ai]) {
-          [enc setVertexBufferOffset:arg_slice.offsets[ai] atIndex:ai];
-          b.bound_vs_arg_off[ai] = arg_slice.offsets[ai];
+      __unsafe_unretained id<MTLBuffer> set2_buf = arg_slice.has_cube ? arg_slice.buffer : s.static_fallback_arg_buf;
+      const void* set2_ptr = (__bridge const void*)set2_buf;
+      const NSUInteger set2_off = arg_slice.has_cube ? arg_slice.off2 : 256u;
+
+      const bool vs_same = valid && (b.bound_vs_arg_buf == abuf_ptr);
+      if (!vs_same) {
+        if (use_imp) {
+          imp.setVBuf(enc, @selector(setVertexBuffer:offset:atIndex:), arg_slice.buffer, arg_slice.off0, 0);
+          imp.setVBuf(enc, @selector(setVertexBuffer:offset:atIndex:), arg_slice.buffer, arg_slice.off3, 3);
+        } else {
+          [enc setVertexBuffer:arg_slice.buffer offset:arg_slice.off0 atIndex:0];
+          [enc setVertexBuffer:arg_slice.buffer offset:arg_slice.off3 atIndex:3];
         }
-        if (!p->depth_only) {
-          if (!fs_same_buf) {
-            [enc setFragmentBuffer:arg_slice.buffer offset:arg_slice.offsets[ai] atIndex:ai];
-            b.bound_fs_arg_off[ai] = arg_slice.offsets[ai];
-          } else if (b.bound_fs_arg_off[ai] != arg_slice.offsets[ai]) {
-            [enc setFragmentBufferOffset:arg_slice.offsets[ai] atIndex:ai];
-            b.bound_fs_arg_off[ai] = arg_slice.offsets[ai];
-          }
+        b.bound_vs_arg_buf = abuf_ptr;
+        b.bound_vs_off0 = arg_slice.off0;
+        b.bound_vs_off3 = arg_slice.off3;
+      } else {
+        if (b.bound_vs_off0 != arg_slice.off0) {
+          if (use_imp) imp.setVOff(enc, @selector(setVertexBufferOffset:atIndex:), arg_slice.off0, 0);
+          else [enc setVertexBufferOffset:arg_slice.off0 atIndex:0];
+          b.bound_vs_off0 = arg_slice.off0;
+        }
+        if (b.bound_vs_off3 != arg_slice.off3) {
+          if (use_imp) imp.setVOff(enc, @selector(setVertexBufferOffset:atIndex:), arg_slice.off3, 3);
+          else [enc setVertexBufferOffset:arg_slice.off3 atIndex:3];
+          b.bound_vs_off3 = arg_slice.off3;
         }
       }
-      b.bound_vs_arg_buf = abuf_ptr;
-      if (!p->depth_only) b.bound_fs_arg_buf = abuf_ptr;
+      if (!valid || b.bound_vs_set2_buf != set2_ptr) {
+        if (use_imp) imp.setVBuf(enc, @selector(setVertexBuffer:offset:atIndex:), set2_buf, set2_off, 2);
+        else [enc setVertexBuffer:set2_buf offset:set2_off atIndex:2];
+        b.bound_vs_set2_buf = set2_ptr;
+        b.bound_vs_set2_off = set2_off;
+      } else if (b.bound_vs_set2_off != set2_off) {
+        if (use_imp) imp.setVOff(enc, @selector(setVertexBufferOffset:atIndex:), set2_off, 2);
+        else [enc setVertexBufferOffset:set2_off atIndex:2];
+        b.bound_vs_set2_off = set2_off;
+      }
+
+      if (!p->depth_only) {
+        const bool fs_same = valid && (b.bound_fs_arg_buf == abuf_ptr);
+        if (!fs_same) {
+          if (use_imp) {
+            imp.setFBuf(enc, @selector(setFragmentBuffer:offset:atIndex:), arg_slice.buffer, arg_slice.off0, 0);
+            imp.setFBuf(enc, @selector(setFragmentBuffer:offset:atIndex:), arg_slice.buffer, arg_slice.off3, 3);
+          } else {
+            [enc setFragmentBuffer:arg_slice.buffer offset:arg_slice.off0 atIndex:0];
+            [enc setFragmentBuffer:arg_slice.buffer offset:arg_slice.off3 atIndex:3];
+          }
+          b.bound_fs_arg_buf = abuf_ptr;
+          b.bound_fs_off0 = arg_slice.off0;
+          b.bound_fs_off3 = arg_slice.off3;
+        } else {
+          if (b.bound_fs_off0 != arg_slice.off0) {
+            if (use_imp) imp.setFOff(enc, @selector(setFragmentBufferOffset:atIndex:), arg_slice.off0, 0);
+            else [enc setFragmentBufferOffset:arg_slice.off0 atIndex:0];
+            b.bound_fs_off0 = arg_slice.off0;
+          }
+          if (b.bound_fs_off3 != arg_slice.off3) {
+            if (use_imp) imp.setFOff(enc, @selector(setFragmentBufferOffset:atIndex:), arg_slice.off3, 3);
+            else [enc setFragmentBufferOffset:arg_slice.off3 atIndex:3];
+            b.bound_fs_off3 = arg_slice.off3;
+          }
+        }
+        if (!valid || b.bound_fs_set2_buf != set2_ptr) {
+          if (use_imp) imp.setFBuf(enc, @selector(setFragmentBuffer:offset:atIndex:), set2_buf, set2_off, 2);
+          else [enc setFragmentBuffer:set2_buf offset:set2_off atIndex:2];
+          b.bound_fs_set2_buf = set2_ptr;
+          b.bound_fs_set2_off = set2_off;
+        } else if (b.bound_fs_set2_off != set2_off) {
+          if (use_imp) imp.setFOff(enc, @selector(setFragmentBufferOffset:atIndex:), set2_off, 2);
+          else [enc setFragmentBufferOffset:set2_off atIndex:2];
+          b.bound_fs_set2_off = set2_off;
+        }
+      }
 
       // Bind Push Constants (24 bytes = 3x GPU address) at fixed buffer(4)
-      [enc setVertexBytes:push_constants length:24 atIndex:4];
+      if (use_imp) imp.setVBytes(enc, @selector(setVertexBytes:length:atIndex:), push_constants, 24, 4);
+      else [enc setVertexBytes:push_constants length:24 atIndex:4];
       if (!p->depth_only) {
-        [enc setFragmentBytes:push_constants length:24 atIndex:4];
+        if (use_imp) imp.setFBytes(enc, @selector(setFragmentBytes:length:atIndex:), push_constants, 24, 4);
+        else [enc setFragmentBytes:push_constants length:24 atIndex:4];
       }
 
       // Bind Vertex Streams at buffer(8..15) with Metal 3 dynamic attributeStride + fast offset updates
       for (size_t i = 0; i < r.streams.size(); ++i) {
         const void* sp = (__bridge const void*)streams[i];
         if (!valid || i >= b.bound_stream_count || b.bound_streams[i] != sp) {
-          [enc setVertexBuffer:streams[i] offset:stream_offsets[i]
-               attributeStride:stream_strides[i] atIndex:(8u + i)];
+          if (use_imp) imp.setVBufStride(enc, @selector(setVertexBuffer:offset:attributeStride:atIndex:),
+                                         streams[i], stream_offsets[i], stream_strides[i], 8u + i);
+          else [enc setVertexBuffer:streams[i] offset:stream_offsets[i]
+                    attributeStride:stream_strides[i] atIndex:(8u + i)];
           b.bound_streams[i] = sp;
           b.bound_offsets[i] = stream_offsets[i];
           b.bound_strides[i] = stream_strides[i];
         } else if (b.bound_offsets[i] != stream_offsets[i] || b.bound_strides[i] != stream_strides[i]) {
-          [enc setVertexBufferOffset:stream_offsets[i]
-                     attributeStride:stream_strides[i] atIndex:(8u + i)];
+          if (use_imp) imp.setVOffStride(enc, @selector(setVertexBufferOffset:attributeStride:atIndex:),
+                                         stream_offsets[i], stream_strides[i], 8u + i);
+          else [enc setVertexBufferOffset:stream_offsets[i]
+                          attributeStride:stream_strides[i] atIndex:(8u + i)];
           b.bound_offsets[i] = stream_offsets[i];
           b.bound_strides[i] = stream_strides[i];
         }
@@ -4631,14 +4980,20 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
 
       const MTLPrimitiveType prim = (r.topology == Topology::kTriangleStrip)
           ? MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle;
-      [enc drawIndexedPrimitives:prim
-                      indexCount:r.index_count
-                       indexType:(r.index32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16)
-                     indexBuffer:idx_buf
-               indexBufferOffset:idx_off
-                   instanceCount:1
-                      baseVertex:r.base_vertex
-                    baseInstance:0];
+      const MTLIndexType itype = r.index32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
+      if (use_imp) {
+        imp.drawIdx(enc, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:),
+                    prim, r.index_count, itype, idx_buf, idx_off, 1, NSInteger(r.base_vertex), 0);
+      } else {
+        [enc drawIndexedPrimitives:prim
+                        indexCount:r.index_count
+                         indexType:itype
+                       indexBuffer:idx_buf
+                 indexBufferOffset:idx_off
+                     instanceCount:1
+                        baseVertex:r.base_vertex
+                      baseInstance:0];
+      }
       b.bindings_valid = true;
     }
   }

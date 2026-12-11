@@ -7,6 +7,9 @@
 #include <sys/stat.h>
 #include <pthread.h>
 #include <unistd.h>
+#if defined(NARUTO_IOS_PGO_GENERATE)
+extern void __llvm_profile_set_filename(const char *Name);
+#endif
 
 static void ensure_dir(const char *path) {
     mkdir(path, 0755);
@@ -57,13 +60,15 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
         FILE *tmpl = fopen(env_path, "w");
         if (tmpl) {
             fputs(
-                "# Optional low-level overrides for Naruto Rise iOS (A19 v14.0 NATIVE METAL 3)\n"
+                "# Optional low-level overrides for Naruto Rise iOS (A19 v15.0 ULTRA METAL 3)\n"
                 "# Resolution, MSAA, FPS limit and VSync are controlled directly inside the game's DISPLAY / QUALITY menus.\n"
                 "# Remove '#' from any line and relaunch in LiveContainer (no IPA rebuild needed):\n"
                 "# NARUTO_IOS_BACKEND=vulkan    # uncomment to fall back to MoltenVK/Vulkan (default: metal)\n"
                 "# NARUTO_IOS_METALFX=2         # 0=OFF, 1=ON, 2=AUTO (suspends on Fair/Serious, default: 2)\n"
                 "# NARUTO_IOS_MIDFRAME_KICK=750 # draw threshold for mid-frame GPU kick (0=off, default: 750)\n"
                 "# NARUTO_IOS_60HZ=1            # set 0 to disable 60Hz Metal present pacing (default: 1)\n"
+                "# NARUTO_IOS_LAZY_AFBC=1       # set 0 to disable lazy AFBC lossless compression (default: 1)\n"
+                "# NARUTO_IOS_IMP_CACHE=1       # set 0 to disable ObjC IMP encoder cache (default: 1)\n"
                 "# NARUTO_IOS_PRIVATE_TEX=0     # set 0 to force all Shared textures (default: 1 Hybrid Ring)\n"
                 "# NARUTO_IOS_FP16_MSAA_RESOLVE=0 # set 0 to fall back to StoreAndMultisampleResolve (default: 1 FP16)\n"
                 "# NARUTO_IOS_METAL_SCALE=1.8   # CAMetalLayer UI scale (default 1.8 = 1573x724, native 3.0)\n"
@@ -132,7 +137,7 @@ static void write_a19_default_toml(const char *cfg_path, const char *user_dir,
     FILE *f = fopen(cfg_path, "w");
     if (!f) return;
     fprintf(f,
-        "# Auto-generated for iOS (Apple A19 v13.0 NATIVE METAL 3)\n"
+        "# Auto-generated for iOS (Apple A19 v15.0 ULTRA METAL 3)\n"
         "user_data_root = \"%s\"\n"
         "cache_root = \"%s\"\n"
         "custom_game_root = \"%s\"\n"
@@ -177,14 +182,7 @@ static int migrate_existing_toml_inplace(const char *cfg_path) {
     fclose(in);
     buf[rd] = '\0';
 
-    const char *bad = "present_effect = \"none\"";
-    const char *good = "present_effect = \"bilinear\"";
-    char *pos = strstr(buf, bad);
-    if (!pos) {
-        free(buf);
-        return 0;
-    }
-
+    int changed = 0;
     char tmp_path[PATH_MAX];
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", cfg_path);
     FILE *out = fopen(tmp_path, "w");
@@ -192,13 +190,37 @@ static int migrate_existing_toml_inplace(const char *cfg_path) {
         free(buf);
         return 0;
     }
-    size_t prefix_len = (size_t)(pos - buf);
-    fwrite(buf, 1, prefix_len, out);
-    fputs(good, out);
-    fputs(pos + strlen(bad), out);
+    int has_shader_ind = (strstr(buf, "shader_compilation_indicator") != NULL);
+    int has_sentry_prompted = (strstr(buf, "sentry_prompted") != NULL);
+    int has_sentry_enabled = (strstr(buf, "sentry_enabled") != NULL);
+    char *line = buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        if (strstr(line, "present_effect = \"none\"")) {
+            fputs("present_effect = \"bilinear\"\n", out);
+            changed = 1;
+        } else if (strstr(line, "shader_compilation_indicator") && strstr(line, "true")) {
+            fputs("shader_compilation_indicator = false\n", out);
+            changed = 1;
+        } else if (strstr(line, "sentry_prompted") && strstr(line, "false")) {
+            fputs("sentry_prompted = true\n", out);
+            changed = 1;
+        } else if (strstr(line, "sentry_enabled") && strstr(line, "true")) {
+            fputs("sentry_enabled = false\n", out);
+            changed = 1;
+        } else {
+            fputs(line, out);
+            fputc('\n', out);
+        }
+        line = nl ? (nl + 1) : NULL;
+    }
+    if (!has_shader_ind) { fputs("shader_compilation_indicator = false\n", out); changed = 1; }
+    if (!has_sentry_prompted) { fputs("sentry_prompted = true\n", out); changed = 1; }
+    if (!has_sentry_enabled) { fputs("sentry_enabled = false\n", out); changed = 1; }
     fclose(out);
     free(buf);
-    if (rename(tmp_path, cfg_path) == 0) {
+    if (changed && rename(tmp_path, cfg_path) == 0) {
         return 1;
     }
     unlink(tmp_path);
@@ -262,7 +284,7 @@ static void naruto_ios_a19_bootstrap(void) {
     snprintf(cache_dir, sizeof(cache_dir), "%s/cache", user_dir);
     snprintf(logs_dir, sizeof(logs_dir), "%s/logs", user_dir);
     snprintf(cfg_path, sizeof(cfg_path), "%s/narutorise.toml", user_dir);
-    snprintf(cfg_stamp, sizeof(cfg_stamp), "%s/.a19_toml_v14_0", user_dir);
+    snprintf(cfg_stamp, sizeof(cfg_stamp), "%s/.a19_toml_v15_0", user_dir);
     snprintf(loc_path, sizeof(loc_path), "%s/data_location.json", docs);
     snprintf(toggles_path, sizeof(toggles_path), "%s/ios_toggles.cfg", user_dir);
     snprintf(env_path, sizeof(env_path), "%s/ios_env.txt", user_dir);
@@ -286,8 +308,20 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         setvbuf(stdout, NULL, _IOFBF, 16384);
         setvbuf(stderr, NULL, _IOLBF, 0);
-        fprintf(stderr, "[ios_bootstrap] v14.0-native-metal3 hybridRingTex=1 midKick=750 tbdrDiscard=1 60hz=1 shadowStrictMath=1 fxAuto=fair\n");
+        fprintf(stderr, "[ios_bootstrap] v15.1-ultra-metal3 spirvOpt=1 lazyAfbc=1 impCache=1 smartConst=1 hybridRingTex=1 midKick=750 60hz=1\n");
     }
+#if defined(NARUTO_IOS_PGO_GENERATE)
+    {
+        char pgo_dir[PATH_MAX];
+        char pgo_pat[PATH_MAX];
+        snprintf(pgo_dir, sizeof(pgo_dir), "%s/pgo", user_dir);
+        ensure_dir(pgo_dir);
+        snprintf(pgo_pat, sizeof(pgo_pat), "%s/naruto_%%m.profraw", pgo_dir);
+        setenv("LLVM_PROFILE_FILE", pgo_pat, 1);
+        __llvm_profile_set_filename(pgo_pat);
+        fprintf(stderr, "[ios_pgo] PGO instrumentation ACTIVE -> %s\n", pgo_pat);
+    }
+#endif
 
     /* 5. Одноразовый сброс кеша пайплайнов при смене флагов MoltenVK */
     if (access(pipe_stamp, F_OK) != 0) {
@@ -323,7 +357,7 @@ static void naruto_ios_a19_bootstrap(void) {
             fputs("v12_15\n", cs);
             fclose(cs);
         }
-        fprintf(stderr, "[ios_bootstrap] Wrote A19 v13.0 Native Metal default narutorise.toml (msaa=default 4x, effect=bilinear, post=none)\n");
+        fprintf(stderr, "[ios_bootstrap] Wrote A19 v15.0 Native Metal default narutorise.toml (msaa=1x, latency=2, effect=bilinear, post=none)\n");
     } else if (access(cfg_stamp, F_OK) != 0) {
         int migrated = migrate_existing_toml_inplace(cfg_path);
         FILE *cs = fopen(cfg_stamp, "w");

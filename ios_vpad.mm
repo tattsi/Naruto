@@ -724,7 +724,6 @@ static void ensureSDLVirtualJoystick(bool force = false) {
 
 static Sint16 g_lastAxisVal[6] = {0, 0, 0, 0, -32768, -32768};
 static bool g_lastBtnVal[15] = {false};
-static Uint8 g_lastHatVal = SDL_HAT_CENTERED;
 
 static void vpadSetAxis(int axis, float normVal) {
     ensureSDLVirtualJoystick();

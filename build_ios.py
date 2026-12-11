@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Self-contained max-optimized Apple A19 / iOS (ARM64) builder for Naruto: Rise of a Ninja."""
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -391,7 +392,63 @@ def fix_macho_deps(binary: Path, bundled_dylibs: set[str], is_dylib: bool = Fals
 
 
 
-def build_metal_shader_library(jobs: int) -> Path | None:
+def prepare_pgo_profile(mode: str) -> tuple[str, Path | None, str]:
+    """Prepares LLVM PGO state: returns (active_mode, profdata_path, cache_tag)."""
+    if mode == 'off':
+        return 'off', None, 'off'
+    if mode == 'generate':
+        print('[PGO] Mode: GENERATE (instrumented IPA -> writes Documents/user/pgo/naruto_*.profraw)', flush=True)
+        return 'generate', None, 'gen'
+
+    pgo_dir = ROOT / 'pgo'
+    raw_files: list[Path] = []
+    for search_dir in (pgo_dir, ROOT):
+        if not search_dir.is_dir():
+            continue
+        for p in sorted(search_dir.iterdir()):
+            if not p.is_file():
+                continue
+            low = p.name.lower()
+            if search_dir == ROOT and not low.startswith('naruto'):
+                continue
+            if low.endswith(('.profdata', '.profraw', '.profraw.gz')):
+                raw_files.append(p)
+        if raw_files:
+            break
+
+    if not raw_files:
+        if mode == 'use':
+            raise RuntimeError('PGO mode=use requested, but no .profdata/.profraw(.gz) files found in pgo/!')
+        print('[PGO] Mode: auto -> no profiles in pgo/, building standard Full LTO', flush=True)
+        return 'off', None, 'off'
+
+    work = BUILD / 'pgo-work'
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    merge_inputs: list[Path] = []
+    for idx, src in enumerate(raw_files):
+        if src.name.lower().endswith('.gz'):
+            dst = work / f'in_{idx}_{src.stem}'
+            with gzip.open(src, 'rb') as fin, dst.open('wb') as fout:
+                shutil.copyfileobj(fin, fout)
+            merge_inputs.append(dst)
+        else:
+            merge_inputs.append(src)
+
+    merged_tmp = (BUILD / 'naruto_tmp.profdata').resolve()
+    if len(merge_inputs) == 1 and merge_inputs[0].suffix.lower() == '.profdata':
+        shutil.copy2(merge_inputs[0], merged_tmp)
+    else:
+        run('xcrun', 'llvm-profdata', 'merge', '-sparse', '-o', merged_tmp, *merge_inputs)
+
+    sig = hashlib.sha256(merged_tmp.read_bytes()).hexdigest()[:12]
+    merged = (BUILD / f'naruto_{sig}.profdata').resolve()
+    shutil.move(str(merged_tmp), str(merged))
+    print(f'[PGO] Mode: USE ({len(merge_inputs)} input(s) -> {merged.name}, {merged.stat().st_size / 1024:.1f} KB, sig={sig})', flush=True)
+    return 'use', merged, f'use_{sig}'
+
+
+def build_metal_shader_library(jobs: int, spirv_opt: Path | None = None) -> Path | None:
     """Compiles all SPIR-V game shaders + metal_passes.metal offline into NarutoShaders.metallib.
     Always invokes build_metal_shaders.py so metal_passes.metal changes fast-relink in ~0.2s
     against cached game_shaders.metalar and NEVER ship a stale metallib."""
@@ -404,6 +461,7 @@ def build_metal_shader_library(jobs: int) -> Path | None:
     out_lib = BUILD / 'app-ios/NarutoShaders.metallib'
     store_dir = BUILD / 'shader-store'
     store_dir.mkdir(parents=True, exist_ok=True)
+    extra_opt = ['--spirv-opt', spirv_opt] if (spirv_opt and spirv_opt.is_file()) else []
     run(
         'python3', script,
         '--spv-dir', spv_dir,
@@ -411,12 +469,13 @@ def build_metal_shader_library(jobs: int) -> Path | None:
         '--out', out_lib,
         '--work', BUILD / 'metal-shaders-work',
         '--store', store_dir,
+        *extra_opt,
         '--jobs', str(jobs),
     )
     return out_lib
 
 
-def package_ipa(moltenvk_fw, metal_lib: Path | None = None):
+def package_ipa(moltenvk_fw, metal_lib: Path | None = None, keep_pgo_symbols: bool = False):
     binaries = BUILD / 'app-ios'
     sdk_ios_install = BUILD / 'sdk-ios-install'
     payload = BUILD / 'Payload'
@@ -429,7 +488,8 @@ def package_ipa(moltenvk_fw, metal_lib: Path | None = None):
     print(f'[IPA] Using executable: {exe}', flush=True)
     target_exe = app_dir / 'narutorise'
     shutil.copy2(exe, target_exe)
-    strip_binary(target_exe)
+    if not keep_pgo_symbols:
+        strip_binary(target_exe)
 
     # Копируем MoltenVK.framework (fallback при NARUTO_IOS_BACKEND=vulkan)
     shutil.copytree(moltenvk_fw, frameworks / 'MoltenVK.framework', dirs_exist_ok=True)
@@ -452,7 +512,8 @@ def package_ipa(moltenvk_fw, metal_lib: Path | None = None):
                 continue
             dst = frameworks / lib.name
             shutil.copy2(lib, dst)
-            strip_binary(dst)
+            if not keep_pgo_symbols:
+                strip_binary(dst)
             bundled_dylibs.add(lib.name)
             print(f'[IPA] Bundled dylib: {lib.name}', flush=True)
 
@@ -564,6 +625,8 @@ def main():
                         help='Явно включает -flto=full (уже включено по умолчанию в v12.14)')
     parser.add_argument('--thin-lto', action='store_true',
                         help='Переключает обратно на -flto=thin для более быстрой линковки')
+    parser.add_argument('--pgo-mode', choices=('auto', 'generate', 'use', 'off'), default='auto',
+                        help='LLVM PGO: auto (использует pgo/*.profraw/.profdata если есть), generate, use, off')
     args = parser.parse_args()
 
     checkout(MACOS_PORT, 'https://github.com/QRMods/naruto-rise-macos.git')
@@ -637,15 +700,16 @@ def main():
         cg_hash_file.write_text(cg_sig)
 
     validator = BUILD / 'spirv-tools/tools/spirv-val'
-    if not validator.is_file():
+    optimizer = BUILD / 'spirv-tools/tools/spirv-opt'
+    if not validator.is_file() or not optimizer.is_file():
         spirv = SDK / 'thirdparty'
         run('cmake', *gen, '-S', spirv / 'spirv-tools', '-B', BUILD / 'spirv-tools', '-DCMAKE_BUILD_TYPE=Release',
             '-DCMAKE_OSX_ARCHITECTURES=arm64', *ccache_flags,
             f'-DSPIRV-Headers_SOURCE_DIR={spirv / "spirv-headers"}',
             '-DSPIRV_SKIP_TESTS=ON', '-DSPIRV_WERROR=OFF')
-        run('cmake', '--build', BUILD / 'spirv-tools', '--target', 'spirv-val', '--parallel', args.jobs)
+        run('cmake', '--build', BUILD / 'spirv-tools', '--target', 'spirv-val', 'spirv-opt', '--parallel', args.jobs)
     else:
-        print(f'[CACHE] Reusing host spirv-val: {validator}', flush=True)
+        print(f'[CACHE] Reusing host spirv-val & spirv-opt: {validator.parent}', flush=True)
 
     host_compress, host_smolv = build_host_shader_tools(gen, ccache_flags, args.jobs)
 
@@ -680,6 +744,12 @@ def main():
             '-ffunction-sections -fdata-sections -DNDEBUG'
         )
         link_flags = f'-flto=thin -O3 -mcpu={best_cpu} -Wl,-dead_strip -Wl,-dead_strip_dylibs'
+    pgo_state, pgo_profdata, pgo_tag = prepare_pgo_profile(args.pgo_mode)
+    if pgo_state == 'generate':
+        opt_c += ' -fprofile-instr-generate -DNARUTO_IOS_PGO_GENERATE=1'
+        link_flags += ' -fprofile-instr-generate'
+    elif pgo_state == 'use' and pgo_profdata:
+        opt_c += f' -fprofile-instr-use={pgo_profdata} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date'
     perf_define = ' -DNARUTO_IOS_PERF_STUB=1' if perf_off else ''
     opt_cxx = f'{opt_c} -fvisibility-inlines-hidden -DSPDLOG_ACTIVE_LEVEL=4{perf_define}'
     print(f'[A19 OPT] REXGLUE_ENABLE_PERF_COUNTERS={"OFF (zero-overhead stub)" if perf_off else "ON (fallback)"}', flush=True)
@@ -707,7 +777,8 @@ def main():
     h_sdk = hashlib.sha256()
     h_sdk.update((ROOT / 'ios_patcher.py').read_bytes())
     h_sdk.update(best_cpu.encode())
-    h_sdk.update(b'perf_v14_0_native_metal')
+    h_sdk.update(b'perf_v15_1_ultra_metal')
+    h_sdk.update(pgo_tag.encode())
     h_sdk.update(b'fast_dev' if args.fast_dev else (b'full_lto' if use_full_lto else b'thin_lto'))
     h_sdk.update(b'perf_off' if perf_off else b'perf_on')
     h_sdk.update(ENV.get('DEVELOPER_DIR', '').encode())
@@ -751,8 +822,8 @@ def main():
                      if f.name != 'default' and (f / 'sources.cmake').is_file())
     run('cmake', '--build', BUILD / 'app-ios', '--target', 'narutorise', *modules, '--parallel', args.jobs, *ninja_keep)
 
-    metal_lib = build_metal_shader_library(args.jobs)
-    package_ipa(moltenvk_fw, metal_lib)
+    metal_lib = build_metal_shader_library(args.jobs, spirv_opt=optimizer)
+    package_ipa(moltenvk_fw, metal_lib, keep_pgo_symbols=(pgo_state == 'generate'))
 
 
 if __name__ == '__main__':

@@ -177,7 +177,7 @@ def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: P
 
 
 def compile_one_shader(task):
-    spv_path, work_dir, spirv_cross, metal_cmd, msl_ver, extra_sc_flags = task
+    spv_path, work_dir, spirv_cross, spirv_opt, metal_cmd, msl_ver, extra_sc_flags = task
     spv_path = Path(spv_path)
     work_dir = Path(work_dir)
     stem = spv_path.stem
@@ -190,47 +190,63 @@ def compile_one_shader(task):
     if stage not in ('vert', 'frag'):
         return (stem, stage, None, None, None)
 
-    cmd = [
-        spirv_cross,
-        str(spv_path),
-        '--msl',
-        '--msl-version', msl_ver,
-        '--msl-ios',
-        '--msl-argument-buffers',
-        '--msl-argument-buffer-tier', '2',
-        '--msl-device-argument-buffer', '0',
-        '--msl-device-argument-buffer', '1',
-        '--msl-device-argument-buffer', '2',
-        '--msl-device-argument-buffer', '3',
-        '--msl-force-active-argument-buffer-resources',
-        '--msl-decoration-binding',
-        *extra_sc_flags,
-        '--rename-entry-point', 'main', fn_name, stage,
-    ]
-    if stage == 'vert':
-        cmd.append('--flip-vert-y')
+    def translate_and_compile(src_spv: Path):
+        cmd = [
+            spirv_cross,
+            str(src_spv),
+            '--msl',
+            '--msl-version', msl_ver,
+            '--msl-ios',
+            '--msl-argument-buffers',
+            '--msl-argument-buffer-tier', '2',
+            '--msl-device-argument-buffer', '0',
+            '--msl-device-argument-buffer', '1',
+            '--msl-device-argument-buffer', '2',
+            '--msl-device-argument-buffer', '3',
+            '--msl-force-active-argument-buffer-resources',
+            '--msl-decoration-binding',
+            *extra_sc_flags,
+            '--rename-entry-point', 'main', fn_name, stage,
+        ]
+        if stage == 'vert':
+            cmd.append('--flip-vert-y')
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0 and extra_sc_flags:
+            cmd_fb = [c for c in cmd if c not in extra_sc_flags]
+            res = subprocess.run(cmd_fb, capture_output=True, text=True)
+        if res.returncode != 0:
+            return None, None, f'spirv-cross failed: {res.stderr.strip()}'
+        try:
+            msl_s, inf = normalize_entry_point_buffers(res.stdout, fn_name)
+        except Exception as exc:
+            return None, None, f'normalize failed: {exc}'
+        msl_path.write_text(msl_s, encoding='utf-8')
+        mres = subprocess.run(
+            [*metal_cmd, '-c', str(msl_path), '-o', str(air_path)],
+            capture_output=True,
+            text=True,
+        )
+        if mres.returncode != 0:
+            return None, inf, f'metal compile failed: {mres.stderr.strip()}'
+        return msl_s, inf, None
 
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    # Fallback without extra_sc_flags if a specific shader hits a spirv-cross edge case
-    if res.returncode != 0 and extra_sc_flags:
-        cmd_fb = [c for c in cmd if c not in extra_sc_flags]
-        res = subprocess.run(cmd_fb, capture_output=True, text=True)
-    if res.returncode != 0:
-        return (stem, stage, None, f'spirv-cross failed: {res.stderr.strip()}', None)
+    spv_optimized = False
+    msl_src = info = err_msg = None
+    if spirv_opt:
+        opt_spv = work_dir / f'{fn_name}.opt.spv'
+        r_opt = subprocess.run(
+            [spirv_opt, '-O', str(spv_path), '-o', str(opt_spv)],
+            capture_output=True, text=True,
+        )
+        if r_opt.returncode == 0 and opt_spv.is_file():
+            msl_src, info, err_msg = translate_and_compile(opt_spv)
+            if err_msg is None:
+                spv_optimized = True
 
-    try:
-        msl_src, info = normalize_entry_point_buffers(res.stdout, fn_name)
-    except Exception as exc:
-        return (stem, stage, None, f'normalize failed: {exc}', None)
-
-    msl_path.write_text(msl_src, encoding='utf-8')
-    mres = subprocess.run(
-        [*metal_cmd, '-c', str(msl_path), '-o', str(air_path)],
-        capture_output=True,
-        text=True,
-    )
-    if mres.returncode != 0:
-        return (stem, stage, None, f'metal compile failed: {mres.stderr.strip()}', info)
+    if not spv_optimized:
+        msl_src, info, err_msg = translate_and_compile(spv_path)
+        if err_msg is not None:
+            return (stem, stage, None, err_msg, info)
 
     sig_line = ''
     for line in msl_src.splitlines():
@@ -238,7 +254,7 @@ def compile_one_shader(task):
             sig_line = line.strip()
             break
     set_structs = re.findall(r'struct\s+spvDescriptorSet(?:Buffer)?\d+[\s\S]*?\};', msl_src)
-    return (stem, stage, str(air_path), None, {'info': info, 'sig': sig_line, 'structs': set_structs})
+    return (stem, stage, str(air_path), None, {'info': info, 'sig': sig_line, 'structs': set_structs, 'opt': spv_optimized})
 
 
 def ensure_spirv_cross() -> str:
@@ -297,6 +313,7 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--store', type=Path, default=None)
+    parser.add_argument('--spirv-opt', type=Path, default=None)
     parser.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
     args = parser.parse_args()
 
@@ -314,7 +331,15 @@ def main():
 
     spirv_cross = ensure_spirv_cross()
     sc_ver = subprocess.run([spirv_cross, '--version'], capture_output=True, text=True).stdout.strip()
-    print(f'[METAL] spirv-cross: {spirv_cross} ({sc_ver})', flush=True)
+    spirv_opt_str = None
+    spv_opt_ver = 'none'
+    if args.spirv_opt and args.spirv_opt.is_file():
+        spirv_opt_str = str(args.spirv_opt)
+    elif shutil.which('spirv-opt'):
+        spirv_opt_str = shutil.which('spirv-opt')
+    if spirv_opt_str:
+        spv_opt_ver = subprocess.run([spirv_opt_str, '--version'], capture_output=True, text=True).stdout.strip()
+    print(f'[METAL] spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_str or "DISABLED"}', flush=True)
 
     spv_files = sorted(args.spv_dir.glob('*.spv')) if args.spv_dir.is_dir() else []
     sample_spv = spv_files[0] if spv_files else None
@@ -328,6 +353,7 @@ def main():
     h_tc.update(script_bytes)
     h_tc.update(metal_ver.encode())
     h_tc.update(sc_ver.encode())
+    h_tc.update(spv_opt_ver.encode())
     h_tc.update(' '.join(metal_cmd).encode())
     h_tc.update(msl_ver.encode())
     h_tc.update(' '.join(extra_sc_flags).encode())
@@ -393,10 +419,11 @@ def main():
         shutil.copy2(game_ar_cache, game_ar_work)
         game_count = -1
     else:
-        tasks = [(str(p), str(args.work), spirv_cross, metal_cmd, msl_ver, extra_sc_flags) for p in spv_files]
+        tasks = [(str(p), str(args.work), spirv_cross, spirv_opt_str, metal_cmd, msl_ver, extra_sc_flags) for p in spv_files]
         game_airs = []
         errors = []
         aux_hits = 0
+        opt_hits = 0
         vs_samples = []
         ps_samples = []
 
@@ -409,6 +436,8 @@ def main():
                 elif air_path:
                     game_airs.append(air_path)
                     if meta:
+                        if meta.get('opt'):
+                            opt_hits += 1
                         if meta['info'].get('aux_buffers'):
                             aux_hits += 1
                         has_sets = bool(meta['info'].get('sets'))
@@ -440,6 +469,7 @@ def main():
             raise SystemExit(1)
 
         game_count = len(game_airs)
+        print(f'[METAL][SPIRV-OPT] Optimized {opt_hits}/{game_count} shaders with spirv-opt -O', flush=True)
         pack_metalar(sorted(game_airs), game_ar_work)
         if game_ar_cache:
             game_ar_cache.parent.mkdir(parents=True, exist_ok=True)

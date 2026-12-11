@@ -570,7 +570,20 @@ static void narutoIOSControlAudioForBackground(bool pause) {
     }
 }
 
+#if defined(NARUTO_IOS_PGO_GENERATE)
+extern "C" int __llvm_profile_write_file(void);
+#endif
+static void narutoIOSFlushPgoProfile(const char* reason) {
+#if defined(NARUTO_IOS_PGO_GENERATE)
+    int rc = __llvm_profile_write_file();
+    fprintf(stderr, "[ios_pgo] Flushed LLVM PGO profile (%s, rc=%d)\n", reason, rc);
+#else
+    (void)reason;
+#endif
+}
+
 static void narutoIOSPauseGpu(const char* reason, bool drainDevice, bool pauseAudio) {
+    narutoIOSFlushPgoProfile(reason);
     if (pauseAudio) {
         narutoIOSControlAudioForBackground(true);
     }
@@ -1552,7 +1565,7 @@ def patch_plume(pc: Path, plume: Path):
             '\n#endif\n'
         )
 
-    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V23')
+    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V25')
 
 
 def patch_volk_ios(plume: Path):
@@ -5331,11 +5344,11 @@ def patch_ios_skip_sentry_and_clean_advanced(pc: Path):
         re.MULTILINE,
     )
     shader_ind_def_re = re.compile(
-        r'(bool\s+[A-Za-z0-9_]*shader[A-Za-z0-9_]*(?:indicator|overlay|hud|banner|toast|notice|compile|progress)[A-Za-z0-9_]*\s*=\s*)true(\s*;)',
+        r'(bool\s+[A-Za-z0-9_]*shader[A-Za-z0-9_]*(?:indicator|overlay|hud|banner|toast|notice|compile|progress)[A-Za-z0-9_]*\s*(?:=\s*|\{\s*))true(\s*\}?\s*;)',
         re.IGNORECASE,
     )
     sentry_asked_def_re = re.compile(
-        r'(bool\s+[A-Za-z0-9_]*(?:sentry|crash)[A-Za-z0-9_]*(?:prompted|asked|decided|seen|acknowledged)[A-Za-z0-9_]*\s*=\s*)false(\s*;)',
+        r'(bool\s+[A-Za-z0-9_]*(?:sentry|crash)[A-Za-z0-9_]*(?:prompted|asked|decided|seen|acknowledged)[A-Za-z0-9_]*\s*(?:=\s*|\{\s*))false(\s*\}?\s*;)',
         re.IGNORECASE,
     )
     for src in iter_source_files(app_src):
@@ -5377,8 +5390,8 @@ def patch_ios_skip_sentry_and_clean_advanced(pc: Path):
             if 'TargetConditionals.h' not in text:
                 hdr += '#include <TargetConditionals.h>\n'
             filter_snippet = (
+                r'\1{\n'
                 '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
-                '  {\n'
                 '    auto is_empty_sec = [](const auto& sec) -> bool {\n'
                 '      using T = std::decay_t<decltype(sec)>;\n'
                 '      if constexpr (std::is_pointer_v<T>) return sec == nullptr || sec[0] == \'\\0\';\n'
@@ -5393,12 +5406,25 @@ def patch_ios_skip_sentry_and_clean_advanced(pc: Path):
                 '      else if constexpr (requires { sec.reset(); }) sec.reset();\n'
                 '    };\n'
                 '    auto is_removed_ios_row = [](const auto& raw_id) -> bool {\n'
-                '      std::string_view id(raw_id);\n'
+                '      using IdT = std::decay_t<decltype(raw_id)>;\n'
+                '      std::string_view id;\n'
+                '      if constexpr (std::is_pointer_v<IdT>) {\n'
+                '        if (!raw_id) return false;\n'
+                '        id = std::string_view(raw_id);\n'
+                '      } else {\n'
+                '        id = std::string_view(raw_id);\n'
+                '      }\n'
                 '      if (id.rfind("ios_", 0) == 0) return false;\n'
                 '      auto has = [&](std::string_view sub) { return id.find(sub) != std::string_view::npos; };\n'
+                '      if (has("limit") || has("cap") || has("rate") || has("max_fps") || has("target_fps")) return false;\n'
+                '      const bool is_fps_counter = (id == "fps" || has("show_fps") || has("fps_counter") ||\n'
+                '                                   has("fps_overlay") || has("fps_hud") || has("fps_display") || has("fps_meter"));\n'
+                '      const bool is_shader_ind = (has("shader_compil") || has("shader_ind") || has("shader_overlay") ||\n'
+                '                                  has("shader_hud") || has("shader_notice") || has("shader_progress") ||\n'
+                '                                  has("compilation") || has("compile_ind"));\n'
                 '      return has("update") || has("shortcut") || has("desktop") ||\n'
                 '             has("startup") || has("launch_menu") || has("show_menu") || has("menu_on") ||\n'
-                '             has("fps") || has("shader") || has("compil") || has("triple") ||\n'
+                '             is_fps_counter || is_shader_ind || has("triple") ||\n'
                 '             has("sentry") || has("crash");\n'
                 '    };\n'
                 '    std::decay_t<decltype(rows)> kept;\n'
@@ -5406,7 +5432,7 @@ def patch_ios_skip_sentry_and_clean_advanced(pc: Path):
                 '    std::decay_t<decltype(rows.front().section)> carried_section{};\n'
                 '    for (auto& row : rows) {\n'
                 '      if (is_removed_ios_row(row.id)) {\n'
-                '        if (!is_empty_sec(row.section) && is_empty_sec(carried_section)) carried_section = row.section;\n'
+                '        if (!is_empty_sec(row.section) && is_empty_sec(carried_section)) carried_section = std::move(row.section);\n'
                 '        continue;\n'
                 '      }\n'
                 '      if (!is_empty_sec(carried_section) && is_empty_sec(row.section)) {\n'
@@ -5416,13 +5442,13 @@ def patch_ios_skip_sentry_and_clean_advanced(pc: Path):
                 '      kept.push_back(std::move(row));\n'
                 '    }\n'
                 '    rows = std::move(kept);\n'
-                '  }\n'
                 '#endif\n'
-                r'\1return rows;'
+                r'\1  return rows;\n'
+                r'\1}'
             )
             return hdr + ret_re.sub(filter_snippet, text)
 
-        patch_file(settings_cpp, _filter_rows, tag='IOS_FILTER_SETTINGS_ROWS_V1')
+        patch_file(settings_cpp, _filter_rows, tag='IOS_FILTER_SETTINGS_ROWS_V2')
 
 
 def patch_ios_native_settings(pc: Path):
@@ -5514,7 +5540,7 @@ def patch_ios_native_settings(pc: Path):
 
 
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v14.0 FINAL NATIVE METAL 3 + HYBRID-RING-TEX + MID-KICK + TBDR-DISCARD + 60HZ + SHADOW-STRICT-MATH + P-CORE-QOS + VPAD12 + CLEAN-MENU)...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v15.1 ULTRA METAL 3 + SPIRV-OPT + LAZY-AFBC + IMP-CACHE + SMART-CONST + HYBRID-RING-TEX + MID-KICK + 60HZ + PGO-READY + VPAD12 + CLEAN-MENU)...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)
