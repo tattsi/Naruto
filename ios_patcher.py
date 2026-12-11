@@ -2278,6 +2278,8 @@ def patch_plume_fps_hook(plume: Path):
             'std::atomic<uint32_t> g_profRpResolve{0};\n'
             'std::atomic<uint32_t> g_profBufCopies{0};\n'
             'std::atomic<uint32_t> g_profPsoNew{0};\n'
+            'std::atomic<uint32_t> g_profCClr{0};\n'
+            'std::atomic<uint32_t> g_profCDC{0};\n'
             '// Lock-free RenderPass metadata cache (256 slots)\n'
             'constexpr uint32_t kRpCacheMask = 255u;\n'
             'std::atomic<uint64_t> g_rpCacheKeys[256];\n'
@@ -2289,6 +2291,8 @@ def patch_plume_fps_hook(plume: Path):
             '  kRpFlagDStore  = 1u << 3,\n'
             '  kRpFlagResolve = 1u << 4,\n'
             '  kRpFlagMsaa    = 1u << 5,\n'
+            '  kRpFlagCClr    = 1u << 6,\n'
+            '  kRpFlagCDC     = 1u << 7,\n'
             '};\n'
             'inline bool naruto_ios_drop_depth_store() {\n'
             '  static int cached = -1;\n'
@@ -2339,6 +2343,8 @@ def patch_plume_fps_hook(plume: Path):
             '      if (f & kRpFlagDLoad)   g_profDLoad.fetch_add(1, std::memory_order_relaxed);\n'
             '      if (f & kRpFlagDStore)  g_profDStore.fetch_add(1, std::memory_order_relaxed);\n'
             '      if (f & kRpFlagResolve) g_profRpResolve.fetch_add(1, std::memory_order_relaxed);\n'
+            '      if (f & kRpFlagCClr)    g_profCClr.fetch_add(1, std::memory_order_relaxed);\n'
+            '      if (f & kRpFlagCDC)     g_profCDC.fetch_add(1, std::memory_order_relaxed);\n'
             '      return;\n'
             '    }\n'
             '  }\n'
@@ -2378,15 +2384,17 @@ def patch_plume_fps_hook(plume: Path):
             '  const double dStore = static_cast<double>(g_profDStore.exchange(0, std::memory_order_relaxed)) * invF;\n'
             '  const double rpRes  = static_cast<double>(g_profRpResolve.exchange(0, std::memory_order_relaxed)) * invF;\n'
             '  const double bufCp  = static_cast<double>(g_profBufCopies.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const double cClr   = static_cast<double>(g_profCClr.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const double cDC    = static_cast<double>(g_profCDC.exchange(0, std::memory_order_relaxed)) * invF;\n'
             '  const uint32_t psoN = g_profPsoNew.exchange(0, std::memory_order_relaxed);\n'
             '  const uint32_t msaaCnt = g_msaaImgTotal.load(std::memory_order_relaxed);\n'
             '  std::fprintf(stderr,\n'
             '               "[ios_vk_prof] fps=%.1f (%.1fms) | cpu: sub=%.1fms wait=%.1fms acq=%.1fms pres=%.1fms | "\n'
             '               "frame: sub=%.1f rp=%.1f(dyn=%.1f) draws=%.0f disp=%.1f bar=%.1f copy=%.1f bcp=%.1f rb=%.1f blit=%.1f res=%.1f | "\n'
-            '               "tbdr: cL=%.1f cS=%.1f dL=%.1f dS=%.1f rpRes=%.1f psoNew=%u msaaImgs=%u\\n",\n'
+            '               "tbdr: cL=%.1f cClr=%.1f cDC=%.1f cS=%.1f dL=%.1f dS=%.1f rpRes=%.1f psoNew=%u msaaImgs=%u\\n",\n'
             '               fps, 1000.0 / fps, subMs, waitMs, acqMs, presMs,\n'
             '               sub, rp, dynRp, draws, disp, bar, copy, bufCp, rb, blit, res,\n'
-            '               cLoad, cStore, dLoad, dStore, rpRes, psoN, msaaCnt);\n'
+            '               cLoad, cClr, cDC, cStore, dLoad, dStore, rpRes, psoN, msaaCnt);\n'
             '}\n'
             'inline void naruto_ios_boost_render_thread_once() {\n'
             '  thread_local bool boosted = false;\n'
@@ -2767,6 +2775,8 @@ def patch_plume_fps_hook(plume: Path):
             '        if (a.storeOp == VK_ATTACHMENT_STORE_OP_STORE) flags |= kRpFlagDStore;\n'
             '      } else {\n'
             '        if (a.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) flags |= kRpFlagCLoad;\n'
+            '        else if (a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) flags |= kRpFlagCClr;\n'
+            '        else if (a.loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE) flags |= kRpFlagCDC;\n'
             '        if (a.storeOp == VK_ATTACHMENT_STORE_OP_STORE) flags |= kRpFlagCStore;\n'
             '      }\n'
             '    }\n'
@@ -2810,6 +2820,8 @@ def patch_plume_fps_hook(plume: Path):
             '        if (a.storeOp == VK_ATTACHMENT_STORE_OP_STORE) flags |= kRpFlagDStore;\n'
             '      } else {\n'
             '        if (a.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) flags |= kRpFlagCLoad;\n'
+            '        else if (a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) flags |= kRpFlagCClr;\n'
+            '        else if (a.loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE) flags |= kRpFlagCDC;\n'
             '        if (a.storeOp == VK_ATTACHMENT_STORE_OP_STORE) flags |= kRpFlagCStore;\n'
             '      }\n'
             '    }\n'
@@ -2837,7 +2849,7 @@ def patch_plume_fps_hook(plume: Path):
             '    VkCommandBuffer cmd, const VkRenderPassBeginInfo* pRenderPassBegin, const VkSubpassBeginInfo* pSubpassBeginInfo) {\n'
             '  g_profRPasses.fetch_add(1, std::memory_order_relaxed);\n'
             '  if (pRenderPassBegin) naruto_ios_rp_cache_note_begin(pRenderPassBegin->renderPass);\n'
-            '  auto fn = g_real_vkCmdBeginRenderPass2.load(std::memory_order_acquire);\n'
+            '  auto fn = g_real_vkCmdBeginRenderPass2.load(std::memory_order_relaxed);\n'
             '  if (fn) fn(cmd, pRenderPassBegin, pSubpassBeginInfo);\n'
             '}\n'
             '#endif\n'
@@ -2845,7 +2857,7 @@ def patch_plume_fps_hook(plume: Path):
             '    VkCommandBuffer cmd, const VkRenderPassBeginInfo* pRenderPassBegin, VkSubpassContents contents) {\n'
             '  g_profRPasses.fetch_add(1, std::memory_order_relaxed);\n'
             '  if (pRenderPassBegin) naruto_ios_rp_cache_note_begin(pRenderPassBegin->renderPass);\n'
-            '  auto fn = g_real_vkCmdBeginRenderPass.load(std::memory_order_acquire);\n'
+            '  auto fn = g_real_vkCmdBeginRenderPass.load(std::memory_order_relaxed);\n'
             '  if (fn) fn(cmd, pRenderPassBegin, contents);\n'
             '}\n'
             '#if defined(VK_VERSION_1_3) || defined(VK_KHR_dynamic_rendering)\n'
@@ -2894,7 +2906,7 @@ def patch_plume_fps_hook(plume: Path):
             '}\n'
             'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo* pDep) {\n'
             '  g_profBarriers.fetch_add(1, std::memory_order_relaxed);\n'
-            '  auto fn = g_real_vkCmdPipelineBarrier2.load(std::memory_order_acquire);\n'
+            '  auto fn = g_real_vkCmdPipelineBarrier2.load(std::memory_order_relaxed);\n'
             '  if (fn) fn(cmd, pDep);\n'
             '}\n'
             '#endif\n'
@@ -2925,38 +2937,38 @@ def patch_plume_fps_hook(plume: Path):
             '#if defined(VK_KHR_synchronization2)\n'
             'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdPipelineBarrier2KHR(VkCommandBuffer cmd, const VkDependencyInfoKHR* pDep) {\n'
             '  g_profBarriers.fetch_add(1, std::memory_order_relaxed);\n'
-            '  auto fn = g_real_vkCmdPipelineBarrier2KHR.load(std::memory_order_acquire);\n'
+            '  auto fn = g_real_vkCmdPipelineBarrier2KHR.load(std::memory_order_relaxed);\n'
             '  if (fn) fn(cmd, pDep);\n'
             '}\n'
             '#endif\n'
             'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdDraw(\n'
             '    VkCommandBuffer cmd, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {\n'
             '  g_profDraws.fetch_add(1, std::memory_order_relaxed);\n'
-            '  auto fn = g_real_vkCmdDraw.load(std::memory_order_acquire);\n'
+            '  auto fn = g_real_vkCmdDraw.load(std::memory_order_relaxed);\n'
             '  if (fn) fn(cmd, vc, ic, fv, fi);\n'
             '}\n'
             'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdDrawIndexed(\n'
             '    VkCommandBuffer cmd, uint32_t idxC, uint32_t instC, uint32_t fIdx, int32_t vOff, uint32_t fInst) {\n'
             '  g_profDraws.fetch_add(1, std::memory_order_relaxed);\n'
-            '  auto fn = g_real_vkCmdDrawIndexed.load(std::memory_order_acquire);\n'
+            '  auto fn = g_real_vkCmdDrawIndexed.load(std::memory_order_relaxed);\n'
             '  if (fn) fn(cmd, idxC, instC, fIdx, vOff, fInst);\n'
             '}\n'
             'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdDrawIndirect(\n'
             '    VkCommandBuffer cmd, VkBuffer buf, VkDeviceSize off, uint32_t dc, uint32_t stride) {\n'
             '  g_profDraws.fetch_add(dc ? dc : 1u, std::memory_order_relaxed);\n'
-            '  auto fn = g_real_vkCmdDrawIndirect.load(std::memory_order_acquire);\n'
+            '  auto fn = g_real_vkCmdDrawIndirect.load(std::memory_order_relaxed);\n'
             '  if (fn) fn(cmd, buf, off, dc, stride);\n'
             '}\n'
             'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdDrawIndexedIndirect(\n'
             '    VkCommandBuffer cmd, VkBuffer buf, VkDeviceSize off, uint32_t dc, uint32_t stride) {\n'
             '  g_profDraws.fetch_add(dc ? dc : 1u, std::memory_order_relaxed);\n'
-            '  auto fn = g_real_vkCmdDrawIndexedIndirect.load(std::memory_order_acquire);\n'
+            '  auto fn = g_real_vkCmdDrawIndexedIndirect.load(std::memory_order_relaxed);\n'
             '  if (fn) fn(cmd, buf, off, dc, stride);\n'
             '}\n'
             'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdDispatch(\n'
             '    VkCommandBuffer cmd, uint32_t gx, uint32_t gy, uint32_t gz) {\n'
             '  g_profDispatches.fetch_add(1, std::memory_order_relaxed);\n'
-            '  auto fn = g_real_vkCmdDispatch.load(std::memory_order_acquire);\n'
+            '  auto fn = g_real_vkCmdDispatch.load(std::memory_order_relaxed);\n'
             '  if (fn) fn(cmd, gx, gy, gz);\n'
             '}\n'
             'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdPipelineBarrier(\n'
@@ -2964,14 +2976,14 @@ def patch_plume_fps_hook(plume: Path):
             '    uint32_t memCount, const VkMemoryBarrier* pMem, uint32_t bufCount, const VkBufferMemoryBarrier* pBuf,\n'
             '    uint32_t imgCount, const VkImageMemoryBarrier* pImg) {\n'
             '  g_profBarriers.fetch_add(1, std::memory_order_relaxed);\n'
-            '  auto fn = g_real_vkCmdPipelineBarrier.load(std::memory_order_acquire);\n'
+            '  auto fn = g_real_vkCmdPipelineBarrier.load(std::memory_order_relaxed);\n'
             '  if (fn) fn(cmd, srcMask, dstMask, depFlags, memCount, pMem, bufCount, pBuf, imgCount, pImg);\n'
             '}\n'
             'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdCopyImage(\n'
             '    VkCommandBuffer cmd, VkImage src, VkImageLayout srcL, VkImage dst, VkImageLayout dstL,\n'
             '    uint32_t regCount, const VkImageCopy* pRegs) {\n'
             '  g_profCopies.fetch_add(1, std::memory_order_relaxed);\n'
-            '  auto fn = g_real_vkCmdCopyImage.load(std::memory_order_acquire);\n'
+            '  auto fn = g_real_vkCmdCopyImage.load(std::memory_order_relaxed);\n'
             '  if (fn) fn(cmd, src, srcL, dst, dstL, regCount, pRegs);\n'
             '}\n'
             'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdCopyImageToBuffer(\n'
@@ -2985,20 +2997,20 @@ def patch_plume_fps_hook(plume: Path):
             '    VkCommandBuffer cmd, VkImage src, VkImageLayout srcL, VkImage dst, VkImageLayout dstL,\n'
             '    uint32_t regCount, const VkImageBlit* pRegs, VkFilter filter) {\n'
             '  g_profBlits.fetch_add(1, std::memory_order_relaxed);\n'
-            '  auto fn = g_real_vkCmdBlitImage.load(std::memory_order_acquire);\n'
+            '  auto fn = g_real_vkCmdBlitImage.load(std::memory_order_relaxed);\n'
             '  if (fn) fn(cmd, src, srcL, dst, dstL, regCount, pRegs, filter);\n'
             '}\n'
             'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdResolveImage(\n'
             '    VkCommandBuffer cmd, VkImage src, VkImageLayout srcL, VkImage dst, VkImageLayout dstL,\n'
             '    uint32_t regCount, const VkImageResolve* pRegs) {\n'
             '  g_profResolves.fetch_add(1, std::memory_order_relaxed);\n'
-            '  auto fn = g_real_vkCmdResolveImage.load(std::memory_order_acquire);\n'
+            '  auto fn = g_real_vkCmdResolveImage.load(std::memory_order_relaxed);\n'
             '  if (fn) fn(cmd, src, srcL, dst, dstL, regCount, pRegs);\n'
             '}\n'
             'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdCopyBuffer(\n'
             '    VkCommandBuffer cmd, VkBuffer src, VkBuffer dst, uint32_t regCount, const VkBufferCopy* pRegs) {\n'
             '  g_profBufCopies.fetch_add(1, std::memory_order_relaxed);\n'
-            '  auto fn = g_real_vkCmdCopyBuffer.load(std::memory_order_acquire);\n'
+            '  auto fn = g_real_vkCmdCopyBuffer.load(std::memory_order_relaxed);\n'
             '  if (fn) fn(cmd, src, dst, regCount, pRegs);\n'
             '}\n'
             'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkCreateGraphicsPipelines(\n'
@@ -3204,7 +3216,7 @@ def patch_plume_fps_hook(plume: Path):
         )
         return text[:m.start()] + bridge + text[m.start():]
 
-    patch_file(target, transform, tag='PLUME_LIFECYCLE_AND_FPS_V15', quiet_miss=True)
+    patch_file(target, transform, tag='PLUME_LIFECYCLE_AND_FPS_V16', quiet_miss=True)
 
 
 def patch_app_vulkan_proxy(pc: Path):
@@ -3608,34 +3620,43 @@ def patch_ios_pacing_and_completion_qos(pc: Path, sdk: Path):
     removes SwapLimiter CPU spinlock on iOS, and boosts Vulkan completion thread QoS."""
     _ = sdk
 
-    # 1. Remove SwapLimiter CPU spinlock on iOS
+    # 1. Remove SwapLimiter 1ms busy-spin on iOS (replaces do/Pause/while spin with clean nanosleep)
     frame_cpp = pc / 'app/src/gpu/d3d/frame.cpp'
-    spin_re = re.compile(
-        r'([ \t]*)while\s*\(\s*platform::Ticks\(\)\s*<\s*target\s*\)\s*\{\s*platform::Pause\(\);\s*\}'
-    )
 
     def trim_swap_spin(text: str) -> str:
         text = re.sub(r'^/\* NARUTO_IOS_A19_IOS_NO_SWAP_SPIN_V\d+ \*/\n', '', text)
-        if not spin_re.search(text):
+        old_block = (
+            '    const int64_t remaining = l.next - now, margin = l.frequency / 1000;\n'
+            '    if (remaining > margin && !platform::Sleep(remaining - margin)) ++l.timer_failures;\n'
+            '    do {\n'
+            '      platform::Pause();\n'
+            '      now = platform::Ticks();\n'
+            '    } while (now < l.next);'
+        )
+        if old_block not in text:
             return text
         hdr = '' if 'TargetConditionals.h' in text else (
             '#if defined(__APPLE__)\n'
             '#include <TargetConditionals.h>\n'
             '#endif\n'
         )
-        if 'TARGET_OS_IPHONE' in text and 'platform::Pause()' in text:
-            return hdr + text
-        updated = spin_re.sub(
-            lambda m: (
-                '#if !(defined(__APPLE__) && TARGET_OS_IPHONE)\n'
-                f'{m.group(0)}\n'
-                '#endif'
-            ),
-            text,
+        new_block = (
+            '    const int64_t remaining = l.next - now;\n'
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '    if (remaining > 0 && !platform::Sleep(remaining)) ++l.timer_failures;\n'
+            '    now = platform::Ticks();\n'
+            '#else\n'
+            '    const int64_t margin = l.frequency / 1000;\n'
+            '    if (remaining > margin && !platform::Sleep(remaining - margin)) ++l.timer_failures;\n'
+            '    do {\n'
+            '      platform::Pause();\n'
+            '      now = platform::Ticks();\n'
+            '    } while (now < l.next);\n'
+            '#endif'
         )
-        return hdr + updated
+        return hdr + text.replace(old_block, new_block, 1)
 
-    patch_file(frame_cpp, trim_swap_spin, tag='IOS_NO_SWAP_SPIN_V3', quiet_miss=False)
+    patch_file(frame_cpp, trim_swap_spin, tag='IOS_NO_SWAP_SPIN_V4', quiet_miss=False)
 
     # 2. Boost Vulkan completion thread QoS on iOS
     comp_cpp = pc / 'app/src/gpu/backend/vulkan/completion.cpp'
@@ -3768,21 +3789,39 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
     def transform_present_inc(text: str) -> str:
         changed = False
         old_stage = (
+            '  VkImage image{}; SyncState* sync = nullptr; uint64_t* last = nullptr; uint32_t width = 0, height = 0;\n'
+            '  if (auto it = s.textures.find(key); it != s.textures.end() && it->second.texture) {\n'
+            '    auto& t = it->second;\n'
+            '    if (t.depth || !t.content_defined) return GraphicsError(evidence, "native-present-content-undefined");\n'
+            '    image = t.Image(); sync = &t.state; last = &t.last_use; width = t.width; height = t.height;\n'
             '  } else if (auto it = s.surfaces.find(key); it != s.surfaces.end() &&\n'
             '      it->second.desc.samples == 1 && it->second.desc.format == SurfaceFormat::Color8888) {\n'
             '    auto& t = it->second;\n'
-            '    image = t.Image(); sync = &t.state; last = &t.last_use; width = t.desc.width; height = t.desc.height;'
+            '    image = t.Image(); sync = &t.state; last = &t.last_use; width = t.desc.width; height = t.desc.height;\n'
+            '  } else return GraphicsError(evidence, "native-stage-source-unknown");\n'
+            '  auto& stage = s.stages[s.staged_frames % s.stages.size()];\n'
+            '  if (stage.staged && !stage.presented) return GraphicsError(evidence, "native-stage-slot-not-presented");\n'
+            '  const char* reason = nullptr; VkResult result = VK_SUCCESS;\n'
+            '  if (!s.OpenBatch(reason, result)) return GraphicsError(evidence, reason, result);'
         )
         new_stage = (
+            '  VkImage image{}; SyncState* sync = nullptr; uint64_t* last = nullptr; uint32_t width = 0, height = 0;\n'
+            '  State::Surface* surf_to_flush = nullptr;\n'
+            '  if (auto it = s.textures.find(key); it != s.textures.end() && it->second.texture) {\n'
+            '    auto& t = it->second;\n'
+            '    if (t.depth || !t.content_defined) return GraphicsError(evidence, "native-present-content-undefined");\n'
+            '    image = t.Image(); sync = &t.state; last = &t.last_use; width = t.width; height = t.height;\n'
             '  } else if (auto it = s.surfaces.find(key); it != s.surfaces.end() &&\n'
             '      it->second.desc.samples == 1 && it->second.desc.format == SurfaceFormat::Color8888) {\n'
             '    auto& t = it->second;\n'
-            '    if (t.HasPendingClear()) {\n'
-            '      const char* cr = nullptr; VkResult crr = VK_SUCCESS;\n'
-            '      if (!s.OpenBatch(cr, crr)) return GraphicsError(evidence, cr, crr);\n'
-            '      s.FlushPendingClear(t);\n'
-            '    }\n'
-            '    image = t.Image(); sync = &t.state; last = &t.last_use; width = t.desc.width; height = t.desc.height;'
+            '    surf_to_flush = &t;\n'
+            '    image = t.Image(); sync = &t.state; last = &t.last_use; width = t.desc.width; height = t.desc.height;\n'
+            '  } else return GraphicsError(evidence, "native-stage-source-unknown");\n'
+            '  auto& stage = s.stages[s.staged_frames % s.stages.size()];\n'
+            '  if (stage.staged && !stage.presented) return GraphicsError(evidence, "native-stage-slot-not-presented");\n'
+            '  const char* reason = nullptr; VkResult result = VK_SUCCESS;\n'
+            '  if (!s.OpenBatch(reason, result)) return GraphicsError(evidence, reason, result);\n'
+            '  if (surf_to_flush && surf_to_flush->HasPendingClear()) s.FlushPendingClear(*surf_to_flush);'
         )
         if old_stage in text:
             text = text.replace(old_stage, new_stage, 1)
@@ -3806,9 +3845,9 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
             changed = True
         return text if changed else text
 
-    patch_file(vk / 'present.inc', transform_present_inc, tag='VK_TBDR_PRESENT_V1', quiet_miss=False)
+    patch_file(vk / 'present.inc', transform_present_inc, tag='VK_TBDR_PRESENT_V2', quiet_miss=False)
 
-    # --- 4. output.inc: unlock 2-frame CPU/GPU pipelining in Present() ---
+    # --- 4. output.inc: true FIFO 2-frame CPU/GPU pipelining in Present() ---
     def transform_output_inc(text: str) -> str:
         old_wait = (
             '  // Bound the presentation queue to one pending frame independently of render completion.\n'
@@ -3818,19 +3857,22 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
             '  }'
         )
         new_wait = (
-            '  // On iOS triple-buffered swapchain, allow up to max_frame_latency pending presents for CPU/GPU overlap.\n'
+            '  // On iOS triple-buffered swapchain, allow up to max_frame_latency pending presents (true FIFO oldest-first).\n'
             '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
             '  {\n'
             '    const uint32_t max_pend = std::max(1u, std::min(s.present_mode.max_frame_latency,\n'
             '        uint32_t(s.back_images.size() > 1 ? s.back_images.size() - 1 : 1)));\n'
-            '    uint32_t pend = 0;\n'
-            '    for (const auto& b : s.back_images) if (b.pending) ++pend;\n'
-            '    if (pend >= max_pend) {\n'
-            '      for (auto& b : s.back_images) if (b.pending) {\n'
-            '        if (!s.WaitPresent(b.presented, evidence)) return false;\n'
-            '        b.pending = false;\n'
-            '        if (--pend < max_pend) break;\n'
+            '    for (;;) {\n'
+            '      uint32_t pend = 0;\n'
+            '      State::BackImage* oldest = nullptr;\n'
+            '      for (auto& b : s.back_images) {\n'
+            '        if (!b.pending) continue;\n'
+            '        ++pend;\n'
+            '        if (!oldest || b.present_seq < oldest->present_seq) oldest = &b;\n'
             '      }\n'
+            '      if (pend < max_pend || !oldest) break;\n'
+            '      if (!s.WaitPresent(oldest->presented, evidence)) return false;\n'
+            '      oldest->pending = false;\n'
             '    }\n'
             '  }\n'
             '#else\n'
@@ -3854,9 +3896,18 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
         )
         if old_back not in text:
             return text
-        return text.replace(old_back, new_back, 1)
+        text = text.replace(old_back, new_back, 1)
 
-    patch_file(vk / 'output.inc', transform_output_inc, tag='VK_TBDR_OUTPUT_V1', quiet_miss=False)
+        old_pend = '  back.pending = s.present_fences;'
+        new_pend = (
+            '  back.pending = s.present_fences;\n'
+            '  if (back.pending) back.present_seq = ++s.next_present_seq;'
+        )
+        if old_pend not in text:
+            return text
+        return text.replace(old_pend, new_pend, 1)
+
+    patch_file(vk / 'output.inc', transform_output_inc, tag='VK_TBDR_OUTPUT_V2', quiet_miss=False)
 
     # --- 5. draw.inc: consume deferred LOAD_OP_CLEAR when opening draw render pass ---
     def transform_draw_inc(text: str) -> str:
@@ -3934,9 +3985,19 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
         )
         if old_rp not in text:
             return text
-        return text.replace(old_rp, new_rp, 1)
+        text = text.replace(old_rp, new_rp, 1)
+        old_ret = '  s.batch.retained.push_back(pipeline);'
+        new_ret = (
+            '  if (pipeline.get() != s.batch.last_retained_pipeline) {\n'
+            '    s.batch.retained.push_back(pipeline);\n'
+            '    s.batch.last_retained_pipeline = pipeline.get();\n'
+            '  }'
+        )
+        if old_ret in text:
+            text = text.replace(old_ret, new_ret, 1)
+        return text
 
-    patch_file(vk / 'draw.inc', transform_draw_inc, tag='VK_TBDR_DRAW_V1', quiet_miss=False)
+    patch_file(vk / 'draw.inc', transform_draw_inc, tag='VK_TBDR_DRAW_V2', quiet_miss=False)
 
     # --- 6. backend.cpp: kBatchOperationsMax=16384 + Deferred ClearSurfaces + UMA UploadBuffer ---
     def transform_backend_cpp(text: str) -> str:
@@ -4227,13 +4288,40 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
         if old_buf_copy not in text:
             return text
         text = text.replace(old_buf_copy, new_buf_copy, 1)
+        # 6h. Add last_retained_pipeline on Batch (draw retain dedup) and present_seq on BackImage (FIFO present)
+        old_batch_ret = '    std::vector<std::shared_ptr<void>> retained;'
+        new_batch_ret = (
+            '    std::vector<std::shared_ptr<void>> retained;\n'
+            '    const void* last_retained_pipeline = nullptr;'
+        )
+        if old_batch_ret not in text:
+            return text
+        text = text.replace(old_batch_ret, new_batch_ret, 1)
+
+        old_bi = (
+            '    VkFence presented{};  // Signaled by the image\'s present; with present_fences only.\n'
+            '    bool pending = false;\n'
+            '  };\n'
+            '  std::vector<BackImage> back_images;'
+        )
+        new_bi = (
+            '    VkFence presented{};  // Signaled by the image\'s present; with present_fences only.\n'
+            '    bool pending = false;\n'
+            '    uint64_t present_seq = 0;\n'
+            '  };\n'
+            '  uint64_t next_present_seq = 0;\n'
+            '  std::vector<BackImage> back_images;'
+        )
+        if old_bi not in text:
+            return text
+        text = text.replace(old_bi, new_bi, 1)
         return hdr + text
 
-    patch_file(vk / 'backend.cpp', transform_backend_cpp, tag='VK_TBDR_UMA_BACKEND_V1', quiet_miss=False)
+    patch_file(vk / 'backend.cpp', transform_backend_cpp, tag='VK_TBDR_UMA_BACKEND_V2', quiet_miss=False)
 
 
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v12.11 TBDR+UMA (DEFERRED_CLEAR + BATCH16K + UMA_BUFFERS + PIPELINED_PRESENT + E_CORE_ASYNC))...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v12.12 FULL+VERIFIED (TBDR_CLEAR + BATCH16K + UMA_BUFFERS + FIFO_PRESENT + NO_SPIN + RETAIN_DEDUP + E_CORE_ASYNC))...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)
