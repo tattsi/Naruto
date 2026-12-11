@@ -94,9 +94,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-ios/shader-store
-          key: ${{ runner.os }}-naruto-shaders-v1-${{ hashFiles('default.xex', 'xeshader.sdb') }}
+          key: ${{ runner.os }}-naruto-shaders-v2-${{ hashFiles('default.xex', 'xeshader.sdb', 'metal_passes.metal', 'build_metal_shaders.py') }}
           restore-keys: |
-            ${{ runner.os }}-naruto-shaders-v1-
+            ${{ runner.os }}-naruto-shaders-v2-
 
       - name: Restore ccache
         if: ${{ !inputs.audit_only }}
@@ -131,6 +131,8 @@ jobs:
               extra="--fast-dev"
             elif [ "$flto" = "true" ]; then
               extra="--full-lto"
+            else
+              extra="--thin-lto"
             fi
             python3 -u build_ios.py $extra 2>&1 | tee build.log || {
               python3 - <<'PY' | tee short_error.txt
@@ -207,7 +209,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: build-ios/shader-store
-          key: ${{ runner.os }}-naruto-shaders-v1-${{ hashFiles('default.xex', 'xeshader.sdb') }}
+          key: ${{ runner.os }}-naruto-shaders-v2-${{ hashFiles('default.xex', 'xeshader.sdb', 'metal_passes.metal', 'build_metal_shaders.py') }}
 
       - name: Save ccache
         if: always() && steps.check_host.outputs.has_ccache == 'true'
