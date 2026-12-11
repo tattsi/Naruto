@@ -478,7 +478,7 @@ def package_ipa(moltenvk_fw):
         'LSSupportsOpeningDocumentsInPlace': True,
         'LSApplicationCategoryType': 'public.app-category.games',
         'LSSupportsGameMode': True,
-        'CADisableMinimumFrameDurationOnPhone': True,
+        'CADisableMinimumFrameDurationOnPhone': False,
         'UIApplicationSupportsIndirectInputEvents': True,
         'GCSupportsControllerUserInteraction': True,
         'GCSupportedGameControllers': [{'ProfileName': 'ExtendedGamepad'}],
@@ -523,7 +523,9 @@ def main():
     parser.add_argument('--fast-dev', action='store_true',
                         help='Отключает -flto=thin для ускорения линковки при отладке')
     parser.add_argument('--full-lto', action='store_true',
-                        help='Включает максимальный -flto=full для выжимания последних процентов CPU')
+                        help='Явно включает -flto=full (уже включено по умолчанию в v12.14)')
+    parser.add_argument('--thin-lto', action='store_true',
+                        help='Переключает обратно на -flto=thin для более быстрой линковки')
     args = parser.parse_args()
 
     checkout(MACOS_PORT, 'https://github.com/QRMods/naruto-rise-macos.git')
@@ -614,9 +616,8 @@ def main():
     perf_off = bool(patch_info.get('perf_counters_stubbed', False))
 
     # 3. TARGET (iOS ARM64 / A19)
-    use_full_lto = (not args.fast_dev) and (
-        args.full_lto or ENV.get('NARUTORISE_FULL_LTO', '').strip() in ('1', 'true', 'yes', 'on')
-    )
+    env_thin = ENV.get('NARUTORISE_THIN_LTO', '').strip() in ('1', 'true', 'yes', 'on')
+    use_full_lto = (not args.fast_dev) and (not args.thin_lto) and (not env_thin)
     if args.fast_dev:
         print('[BUILD MODE] --fast-dev enabled: -O2 without ThinLTO for fast linking', flush=True)
         opt_c = (
@@ -668,7 +669,7 @@ def main():
     h_sdk = hashlib.sha256()
     h_sdk.update((ROOT / 'ios_patcher.py').read_bytes())
     h_sdk.update(best_cpu.encode())
-    h_sdk.update(b'perf_v12_12_full_verified')
+    h_sdk.update(b'perf_v12_14_max_ceiling')
     h_sdk.update(b'fast_dev' if args.fast_dev else (b'full_lto' if use_full_lto else b'thin_lto'))
     h_sdk.update(b'perf_off' if perf_off else b'perf_on')
     h_sdk.update(ENV.get('DEVELOPER_DIR', '').encode())

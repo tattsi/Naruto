@@ -46,12 +46,12 @@ static void apply_toggles_file(const char *toggles_path) {
     fclose(f);
 }
 
-static void apply_ios_env_file(const char *env_path, const char *pipe_cache, const char *cfg_stamp) {
+static void apply_ios_env_file(const char *env_path, const char *pipe_cache, const char *cfg_path, const char *cfg_stamp) {
     if (access(env_path, F_OK) != 0) {
         FILE *tmpl = fopen(env_path, "w");
         if (tmpl) {
             fputs(
-                "# Optional low-level overrides for Naruto Rise iOS (A19 v12.12 FULL+VERIFIED)\n"
+                "# Optional low-level overrides for Naruto Rise iOS (A19 v12.14 MAX-CEILING)\n"
                 "# Resolution, MSAA, FPS limit and VSync are controlled directly inside the game's DISPLAY / QUALITY menus.\n"
                 "# Remove '#' from any line and relaunch in LiveContainer (no IPA rebuild needed):\n"
                 "# NARUTO_IOS_METAL_SCALE=2.0   # CAMetalLayer UI scale (default 2.0, native 3.0)\n"
@@ -61,6 +61,8 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
                 "# MVK_CONFIG_USE_MTLHEAP=0     # set 0 to test disabling MTLHeap (default 2)\n"
                 "# MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0 # set 0 to test disabling arg buffers (default 1)\n"
                 "# NARUTO_IOS_DROP_DEPTH_STORE=1 # set 1 to test dropping depth/stencil storeOp (TBDR test)\n"
+                "# NARUTO_IOS_VK_PROF=0         # set 0 after benchmarking for raw zero-proxy vkCmd*\n"
+                "# NARUTO_IOS_THERMAL_AF=0      # set 0 to disable thermal-aware AF cap on Fair/Serious\n"
                 "# MVK_CONFIG_FAST_MATH_ENABLED=2 # set 2 if any shadow glitch (default 1)\n"
                 "# MVK_CONFIG_FULL_IMAGE_VIEW_SWIZZLE=1 # set 1 if any color/icon swapped (default 0)\n"
                 "# MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=0 # keep 0 (1 causes black screen)\n"
@@ -101,9 +103,9 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
             continue;
         }
         if (strcmp(key, "RESET_TOML") == 0 && strcmp(val, "1") == 0) {
-            if (unlink(cfg_stamp) == 0) {
-                fprintf(stderr, "[ios_bootstrap] ios_env.txt scheduled narutorise.toml reset\n");
-            }
+            unlink(cfg_path);
+            unlink(cfg_stamp);
+            fprintf(stderr, "[ios_bootstrap] ios_env.txt scheduled narutorise.toml reset\n");
             continue;
         }
 
@@ -118,7 +120,7 @@ static void write_a19_default_toml(const char *cfg_path, const char *user_dir,
     FILE *f = fopen(cfg_path, "w");
     if (!f) return;
     fprintf(f,
-        "# Auto-generated for iOS (Apple A19 v12.12 FULL+VERIFIED)\n"
+        "# Auto-generated for iOS (Apple A19 v12.14 MAX-CEILING)\n"
         "user_data_root = \"%s\"\n"
         "cache_root = \"%s\"\n"
         "custom_game_root = \"%s\"\n"
@@ -143,6 +145,48 @@ static void write_a19_default_toml(const char *cfg_path, const char *user_dir,
         "log_verbose = false\n",
         user_dir, cache_dir, game_dir);
     fclose(f);
+}
+
+
+static int migrate_existing_toml_inplace(const char *cfg_path) {
+    FILE *in = fopen(cfg_path, "r");
+    if (!in) return 0;
+    if (fseek(in, 0, SEEK_END) != 0) { fclose(in); return 0; }
+    long sz = ftell(in);
+    if (sz <= 0 || sz > 262144) { fclose(in); return 0; }
+    rewind(in);
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(in); return 0; }
+    size_t rd = fread(buf, 1, (size_t)sz, in);
+    fclose(in);
+    buf[rd] = '\0';
+
+    const char *bad = "present_effect = \"none\"";
+    const char *good = "present_effect = \"bilinear\"";
+    char *pos = strstr(buf, bad);
+    if (!pos) {
+        free(buf);
+        return 0;
+    }
+
+    char tmp_path[PATH_MAX];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", cfg_path);
+    FILE *out = fopen(tmp_path, "w");
+    if (!out) {
+        free(buf);
+        return 0;
+    }
+    size_t prefix_len = (size_t)(pos - buf);
+    fwrite(buf, 1, prefix_len, out);
+    fputs(good, out);
+    fputs(pos + strlen(bad), out);
+    fclose(out);
+    free(buf);
+    if (rename(tmp_path, cfg_path) == 0) {
+        return 1;
+    }
+    unlink(tmp_path);
+    return 0;
 }
 
 __attribute__((constructor(101)))
@@ -202,7 +246,7 @@ static void naruto_ios_a19_bootstrap(void) {
     snprintf(cache_dir, sizeof(cache_dir), "%s/cache", user_dir);
     snprintf(logs_dir, sizeof(logs_dir), "%s/logs", user_dir);
     snprintf(cfg_path, sizeof(cfg_path), "%s/narutorise.toml", user_dir);
-    snprintf(cfg_stamp, sizeof(cfg_stamp), "%s/.a19_toml_v12_12", user_dir);
+    snprintf(cfg_stamp, sizeof(cfg_stamp), "%s/.a19_toml_v12_14", user_dir);
     snprintf(loc_path, sizeof(loc_path), "%s/data_location.json", docs);
     snprintf(toggles_path, sizeof(toggles_path), "%s/ios_toggles.cfg", user_dir);
     snprintf(env_path, sizeof(env_path), "%s/ios_env.txt", user_dir);
@@ -226,7 +270,7 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         setvbuf(stdout, NULL, _IOFBF, 16384);
         setvbuf(stderr, NULL, _IOLBF, 0);
-        fprintf(stderr, "[ios_bootstrap] v12.12-verified qos=SMART msaa=DEFAULT(4x/2x) effect=bilinear hitch=0 spin=0 prefill=0 hw_swiz=1 argbuf=1 mtlheap=2 cmd_pool=1 fast_math=1\n");
+        fprintf(stderr, "[ios_bootstrap] v12.14-max qos=SMART msaa=DEFAULT(4x/2x) effect=bilinear hitch=0 spin=250us 60Hz aux_pool=1 gamma_cache=1 thermal_af=1 tls_prof=1\n");
     }
 
     /* 5. Одноразовый сброс кеша пайплайнов при смене флагов MoltenVK */
@@ -243,7 +287,7 @@ static void naruto_ios_a19_bootstrap(void) {
 
     /* 6. Чтение UI-тумблеров и ручных overrides из ios_env.txt */
     apply_toggles_file(toggles_path);
-    apply_ios_env_file(env_path, pipe_cache, cfg_stamp);
+    apply_ios_env_file(env_path, pipe_cache, cfg_path, cfg_stamp);
 
     setenv("XDG_CONFIG_HOME", user_dir, 1);
     setenv("XDG_DATA_HOME", user_dir, 1);
@@ -256,13 +300,21 @@ static void naruto_ios_a19_bootstrap(void) {
         fclose(loc);
     }
 
-    if (access(cfg_path, F_OK) != 0 || access(cfg_stamp, F_OK) != 0) {
+    if (access(cfg_path, F_OK) != 0) {
         write_a19_default_toml(cfg_path, user_dir, cache_dir, game_dir);
         FILE *cs = fopen(cfg_stamp, "w");
         if (cs) {
-            fputs("v12_12\n", cs);
+            fputs("v12_14\n", cs);
             fclose(cs);
         }
-        fprintf(stderr, "[ios_bootstrap] Wrote A19 v12.12 default narutorise.toml (msaa=default 4x, effect=bilinear, post=none)\n");
+        fprintf(stderr, "[ios_bootstrap] Wrote A19 v12.14 default narutorise.toml (msaa=default 4x, effect=bilinear, post=none)\n");
+    } else if (access(cfg_stamp, F_OK) != 0) {
+        int migrated = migrate_existing_toml_inplace(cfg_path);
+        FILE *cs = fopen(cfg_stamp, "w");
+        if (cs) {
+            fputs("v12_14\n", cs);
+            fclose(cs);
+        }
+        fprintf(stderr, "[ios_bootstrap] Preserved user narutorise.toml (present_effect migrated=%d)\n", migrated);
     }
 }
