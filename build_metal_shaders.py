@@ -108,7 +108,7 @@ def compile_one_shader(task):
     spv_bytes = spv_path.read_bytes()
     stage = detect_spirv_stage(spv_bytes)
     if stage not in ('vert', 'frag'):
-        return (stem, stage, None, f'skip stage {stage}', None)
+        return (stem, stage, None, None, None)
 
     cmd = [
         spirv_cross,
@@ -254,10 +254,22 @@ def main():
             print('  ', e, flush=True)
         raise SystemExit(1)
 
-    # 3. Link all .air into single NarutoShaders.metallib
+    # 3. Link all .air into single NarutoShaders.metallib (chunked to avoid EMFILE/ARG_MAX on 3300+ files)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    # Use a response file or chunked ar if > 500 files (xcrun metallib handles ~1000 args fine on macOS)
-    subprocess.run(['xcrun', '-sdk', 'iphoneos', 'metallib', *sorted(air_files), '-o', str(args.out)], check=True)
+    sorted_airs = sorted(air_files)
+    chunk_size = 200
+    if len(sorted_airs) <= chunk_size:
+        subprocess.run(['xcrun', '-sdk', 'iphoneos', 'metallib', *sorted_airs, '-o', str(args.out)], check=True)
+    else:
+        chunk_libs = []
+        for idx in range(0, len(sorted_airs), chunk_size):
+            chunk_out = args.work / f'chunk_{idx // chunk_size:03d}.metallib'
+            subprocess.run(
+                ['xcrun', '-sdk', 'iphoneos', 'metallib', *sorted_airs[idx:idx + chunk_size], '-o', str(chunk_out)],
+                check=True,
+            )
+            chunk_libs.append(str(chunk_out))
+        subprocess.run(['xcrun', '-sdk', 'iphoneos', 'metallib', *chunk_libs, '-o', str(args.out)], check=True)
     print(f'[METAL][OK] Built {args.out} ({len(air_files)} modules, {args.out.stat().st_size / 1024:.1f} KB)', flush=True)
 
     if cached:

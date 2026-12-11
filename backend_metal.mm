@@ -672,8 +672,10 @@ struct Backend::State {
     MTLScissorRect bound_scissor{};
     std::array<float, 4> bound_blend{};
     uint32_t bound_stencil = 0;
-    const void* bound_arg_buf = nullptr;
-    NSUInteger bound_arg_off[4]{NSUIntegerMax, NSUIntegerMax, NSUIntegerMax, NSUIntegerMax};
+    const void* bound_vs_arg_buf = nullptr;
+    NSUInteger bound_vs_arg_off[4]{NSUIntegerMax, NSUIntegerMax, NSUIntegerMax, NSUIntegerMax};
+    const void* bound_fs_arg_buf = nullptr;
+    NSUInteger bound_fs_arg_off[4]{NSUIntegerMax, NSUIntegerMax, NSUIntegerMax, NSUIntegerMax};
     uint32_t bound_stream_count = 0;
     std::array<const void*, 8> bound_streams{};
     std::array<NSUInteger, 8> bound_offsets{};
@@ -899,7 +901,7 @@ struct Backend::State {
       return false;
     }
     @autoreleasepool {
-      id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+      id<MTLCommandBuffer> cb = [queue commandBuffer];
       if (!cb) {
         reason = "native-metal-command-buffer";
         return false;
@@ -1277,7 +1279,7 @@ struct Backend::State {
       if (!fs_vs) return MetalError(evidence, "native-metal-pass-vs-missing");
 
       auto makePass = [&](NSString* ps_name, MTLPixelFormat color_fmt, bool alpha_blend,
-                          id<MTLRenderPipelineState>& out_pso) -> bool {
+                          id<MTLRenderPipelineState> __strong& out_pso) -> bool {
         id<MTLFunction> ps = [library newFunctionWithName:ps_name];
         if (!ps) return false;
         MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
@@ -1586,7 +1588,7 @@ struct Backend::State {
       MTLTextureDescriptor* in_d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                                       width:in_w height:in_h mipmapped:NO];
       in_d.storageMode = MTLStorageModePrivate;
-      in_d.usage = scaler.inputTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+      in_d.usage = scaler.colorTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
 
       MTLTextureDescriptor* out_d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                        width:out_w height:out_h mipmapped:NO];
@@ -2360,7 +2362,7 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
     const uint32_t ox = (dw - vw) / 2u;
     const uint32_t oy = (dh - vh) / 2u;
 
-    id<MTLCommandBuffer> cb = [s.queue commandBufferWithUnretainedReferences];
+    id<MTLCommandBuffer> cb = [s.queue commandBuffer];
     if (!cb) return MetalError(evidence, "native-metal-present-cb");
 
     static int want_metalfx = -1;
@@ -3305,7 +3307,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       ++s.prof_rp;
       ++s.total_passes;
       // Make fallback textures resident once per pass
-      for (unsigned fi = 0; fi < 3; ++fi) s.UseResourceInPass(s.fallback_tex[fi], MTLResourceUsageSample);
+      for (unsigned fi = 0; fi < 3; ++fi) s.UseResourceInPass(s.fallback_tex[fi], MTLResourceUsageRead);
     }
 
     if (color) color->last_use = s.batch.sequence;
@@ -3316,7 +3318,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       s.UseResourceInPass(up.buffer, MTLResourceUsageRead);
     }
     for (uint32_t ti = 0; ti < bound_tex_count; ++ti) {
-      s.UseResourceInPass(bound_textures[ti], MTLResourceUsageSample);
+      s.UseResourceInPass(bound_textures[ti], MTLResourceUsageRead);
     }
 
     id<MTLRenderCommandEncoder> enc = s.batch.render_enc;
@@ -3375,18 +3377,20 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
         b.bound_stencil = r.stencil_ref;
       }
 
-      // Bind Argument Buffers 0..3
+      // Bind Argument Buffers 0..3 (separate VS & FS caches so depth_only never skips FS)
       const void* abuf_ptr = (__bridge const void*)arg_slice.buffer;
       for (unsigned ai = 0; ai < 4; ++ai) {
-        if (!valid || b.bound_arg_buf != abuf_ptr || b.bound_arg_off[ai] != arg_slice.offsets[ai]) {
+        if (!valid || b.bound_vs_arg_buf != abuf_ptr || b.bound_vs_arg_off[ai] != arg_slice.offsets[ai]) {
           [enc setVertexBuffer:arg_slice.buffer offset:arg_slice.offsets[ai] atIndex:ai];
-          if (!p->depth_only) {
-            [enc setFragmentBuffer:arg_slice.buffer offset:arg_slice.offsets[ai] atIndex:ai];
-          }
-          b.bound_arg_off[ai] = arg_slice.offsets[ai];
+          b.bound_vs_arg_off[ai] = arg_slice.offsets[ai];
+        }
+        if (!p->depth_only && (!valid || b.bound_fs_arg_buf != abuf_ptr || b.bound_fs_arg_off[ai] != arg_slice.offsets[ai])) {
+          [enc setFragmentBuffer:arg_slice.buffer offset:arg_slice.offsets[ai] atIndex:ai];
+          b.bound_fs_arg_off[ai] = arg_slice.offsets[ai];
         }
       }
-      b.bound_arg_buf = abuf_ptr;
+      b.bound_vs_arg_buf = abuf_ptr;
+      if (!p->depth_only) b.bound_fs_arg_buf = abuf_ptr;
 
       // Bind Push Constants (24 bytes = 3x GPU address) at fixed buffer(4)
       [enc setVertexBytes:push_constants length:24 atIndex:4];
