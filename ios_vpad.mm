@@ -16,11 +16,22 @@
 #include <pthread.h>
 #include <string>
 #include <time.h>
+#include <dlfcn.h>
 #include <type_traits>
 
 namespace {
 
-constexpr int kVPadConfigVersion = 9;
+static int vpadGetLiveToggle(const char* sym, int fallback) {
+    using GetFn = int (*)(void);
+    if (auto fn = reinterpret_cast<GetFn>(dlsym(RTLD_DEFAULT, sym))) return fn();
+    return fallback;
+}
+static void vpadSetLiveToggle(const char* sym, int val) {
+    using SetFn = void (*)(int);
+    if (auto fn = reinterpret_cast<SetFn>(dlsym(RTLD_DEFAULT, sym))) fn(val);
+}
+
+constexpr int kVPadConfigVersion = 11;
 
 enum VPadControlId {
     VPAD_CTL_LSTICK = 0,
@@ -193,26 +204,29 @@ static VPadItemConfig defaultItemFor(int idx) {
     c.accentHue = defaultHueFor(idx);
     c.action = defaultActionFor(idx);
 
-    // Clean Edge Console Layout (iPhone 17 874x402pt): center 100% open, shoulders tucked at outer edges,
-    // classic symmetric Xbox diamond Y / X B / A, compact R-Stick tucked beside diamond.
+    // Pro Ergonomic Layout v10 (iPhone 17 874x402pt):
+    // - Bigger thumb-friendly controls (+25-35%), D-Pad directly beside L-Stick
+    // - Wide symmetric Xbox diamond Y / X B / A with generous gaps
+    // - R-Stick full-sized when in STICK mode, automatically hidden when in SWIPE mode
+    // - MAP & START flank top-center PAD|EDIT pill (zero overlap with Metal HUD)
     switch (idx) {
-        case VPAD_CTL_LB:     c.nx = 0.072; c.ny = 0.280; c.scale = 1.00; break;
-        case VPAD_CTL_LT:     c.nx = 0.165; c.ny = 0.280; c.scale = 1.00; break;
-        case VPAD_CTL_DPAD:   c.nx = 0.075; c.ny = 0.460; c.scale = 1.00; break;
-        case VPAD_CTL_LSTICK: c.nx = 0.125; c.ny = 0.750; c.scale = 1.00; break;
+        case VPAD_CTL_LB:     c.nx = 0.076; c.ny = 0.355; c.scale = 1.00; break;
+        case VPAD_CTL_LT:     c.nx = 0.180; c.ny = 0.355; c.scale = 1.00; break;
+        case VPAD_CTL_LSTICK: c.nx = 0.112; c.ny = 0.735; c.scale = 1.00; break;
+        case VPAD_CTL_DPAD:   c.nx = 0.260; c.ny = 0.785; c.scale = 1.00; break;
 
-        case VPAD_CTL_RT:     c.nx = 0.822; c.ny = 0.390; c.scale = 1.00; break;
-        case VPAD_CTL_RB:     c.nx = 0.918; c.ny = 0.390; c.scale = 1.00; break;
-        case VPAD_CTL_Y:      c.nx = 0.862; c.ny = 0.555; c.scale = 1.00; break;
-        case VPAD_CTL_X:      c.nx = 0.796; c.ny = 0.685; c.scale = 1.00; break;
-        case VPAD_CTL_B:      c.nx = 0.928; c.ny = 0.685; c.scale = 1.00; break;
-        case VPAD_CTL_A:      c.nx = 0.862; c.ny = 0.815; c.scale = 1.00; break;
-        case VPAD_CTL_RSTICK: c.nx = 0.692; c.ny = 0.815; c.scale = 1.00; break;
+        case VPAD_CTL_RT:     c.nx = 0.795; c.ny = 0.310; c.scale = 1.00; break;
+        case VPAD_CTL_RB:     c.nx = 0.910; c.ny = 0.310; c.scale = 1.00; break;
+        case VPAD_CTL_Y:      c.nx = 0.847; c.ny = 0.495; c.scale = 1.00; break;
+        case VPAD_CTL_X:      c.nx = 0.768; c.ny = 0.655; c.scale = 1.00; break;
+        case VPAD_CTL_B:      c.nx = 0.926; c.ny = 0.655; c.scale = 1.00; break;
+        case VPAD_CTL_A:      c.nx = 0.847; c.ny = 0.815; c.scale = 1.00; break;
+        case VPAD_CTL_RSTICK: c.nx = 0.635; c.ny = 0.755; c.scale = 1.00; break;
 
-        case VPAD_CTL_L3:     c.nx = 0.235; c.ny = 0.905; c.scale = 1.00; break;
-        case VPAD_CTL_R3:     c.nx = 0.765; c.ny = 0.905; c.scale = 1.00; break;
-        case VPAD_CTL_BACK:   c.nx = 0.422; c.ny = 0.055; c.scale = 1.00; break;
-        case VPAD_CTL_START:  c.nx = 0.578; c.ny = 0.055; c.scale = 1.00; break;
+        case VPAD_CTL_L3:     c.nx = 0.360; c.ny = 0.895; c.scale = 1.00; break;
+        case VPAD_CTL_R3:     c.nx = 0.640; c.ny = 0.895; c.scale = 1.00; break;
+        case VPAD_CTL_BACK:   c.nx = 0.375; c.ny = 0.055; c.scale = 1.00; break;
+        case VPAD_CTL_START:  c.nx = 0.625; c.ny = 0.055; c.scale = 1.00; break;
         default:              c.nx = 0.500; c.ny = 0.500; break;
     }
     return c;
@@ -394,7 +408,7 @@ static void parseProfileDictLocked(NSDictionary* dict) {
         if ([e[@"ny"] respondsToSelector:@selector(doubleValue)])
             ic.ny = std::clamp((CGFloat)[e[@"ny"] doubleValue], (CGFloat)0.03, (CGFloat)0.96);
         if ([e[@"scale"] respondsToSelector:@selector(doubleValue)])
-            ic.scale = std::clamp((CGFloat)[e[@"scale"] doubleValue], (CGFloat)0.45, (CGFloat)2.0);
+            ic.scale = std::clamp((CGFloat)[e[@"scale"] doubleValue], (CGFloat)0.55, (CGFloat)2.2);
         if ([e[@"itemAlpha"] respondsToSelector:@selector(doubleValue)])
             ic.itemAlpha = std::clamp((CGFloat)[e[@"itemAlpha"] doubleValue], (CGFloat)0.15, (CGFloat)1.0);
         if ([e[@"hidden"] respondsToSelector:@selector(boolValue)])
@@ -1003,7 +1017,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         allow = p.enabled && !p.editMode && p.cameraSwipeEnabled;
     }
     if (!allow) return NO;
-    return (point.x >= self.bounds.size.width * 0.40) && CGRectContainsPoint(self.bounds, point);
+    return (point.x >= self.bounds.size.width * 0.42) && CGRectContainsPoint(self.bounds, point);
 }
 - (void)resetCameraPad {
     _camTouch = nil;
@@ -1155,6 +1169,20 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     return self;
 }
 
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent*)event {
+    (void)event;
+    if (_editing) return CGRectContainsPoint(self.bounds, point);
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    if (_cfg.shape == 0 && std::fabs(w - h) < 4.0) {
+        CGFloat r = std::min(w, h) * 0.5 + 6.0;
+        CGFloat dx = point.x - w * 0.5;
+        CGFloat dy = point.y - h * 0.5;
+        return (dx * dx + dy * dy) <= (r * r);
+    }
+    return CGRectContainsPoint(CGRectInset(self.bounds, -5.0, -5.0), point);
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect b = self.bounds;
@@ -1208,14 +1236,14 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     self.alpha = (editing && cfg.hidden) ? 0.24 : cfg.itemAlpha;
 
     NSString* label = actionLabel(cfg.action);
-    CGFloat fsize = 12.0;
-    if (_ctlId == VPAD_CTL_X || _ctlId == VPAD_CTL_A) fsize = 21.0;
-    else if (isFaceButtonId(_ctlId)) fsize = 18.5;
-    else if (isTriggerButtonId(_ctlId)) fsize = 14.5;
-    else if (_ctlId == VPAD_CTL_LB || _ctlId == VPAD_CTL_RB) fsize = 13.0;
-    else if (cfg.action == VPAD_ACT_GP_START) { label = @"START"; fsize = 9.5; }
-    else if (cfg.action == VPAD_ACT_GP_BACK)  { label = @"MAP";   fsize = 10.0; }
-    else if (_ctlId == VPAD_CTL_L3 || _ctlId == VPAD_CTL_R3) fsize = 10.0;
+    CGFloat fsize = 13.5;
+    if (_ctlId == VPAD_CTL_X || _ctlId == VPAD_CTL_A) fsize = 25.0;
+    else if (isFaceButtonId(_ctlId)) fsize = 22.0;
+    else if (isTriggerButtonId(_ctlId)) fsize = 17.0;
+    else if (_ctlId == VPAD_CTL_LB || _ctlId == VPAD_CTL_RB) fsize = 15.0;
+    else if (cfg.action == VPAD_ACT_GP_START) { label = @"START"; fsize = 11.5; }
+    else if (cfg.action == VPAD_ACT_GP_BACK)  { label = @"MAP";   fsize = 11.5; }
+    else if (_ctlId == VPAD_CTL_L3 || _ctlId == VPAD_CTL_R3) fsize = 11.5;
 
     _titleLbl.font = [UIFont systemFontOfSize:fsize weight:UIFontWeightBold];
     _titleLbl.text = label;
@@ -1854,9 +1882,13 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 @property (nonatomic, strong) UIButton* dynStickBtn;
 @property (nonatomic, strong) UIButton* camSwipeBtn;
 @property (nonatomic, strong) UIButton* hapticBtn;
+@property (nonatomic, strong) UIButton* metalFxBtn;
+@property (nonatomic, strong) UIButton* fpsMeterBtn;
+@property (nonatomic, strong) UIButton* metalHudBtn;
 @property (nonatomic, strong) UISlider* scaleSlider;
 @property (nonatomic, strong) UISlider* itemAlphaSlider;
 @property (nonatomic, strong) UISlider* masterAlphaSlider;
+@property (nonatomic, strong) UILabel* auxSliderLbl;
 @property (nonatomic, strong) UISlider* deadzoneSlider;
 @property (nonatomic, assign) int selectedCtl;
 + (instancetype)shared;
@@ -1885,22 +1917,22 @@ void naruto_ios_pause_sdl_audio(bool pause) {
             loadAllLocked();
         }
         _selectedCtl = VPAD_CTL_LT;
-        // Clean ergonomic size hierarchy (pt) for iPhone 17 landscape
-        _baseSizes[VPAD_CTL_LSTICK] = CGSizeMake(120, 120);
-        _baseSizes[VPAD_CTL_RSTICK] = CGSizeMake(78,  78);
-        _baseSizes[VPAD_CTL_DPAD]   = CGSizeMake(68,  68);
-        _baseSizes[VPAD_CTL_X]      = CGSizeMake(58,  58); // Main Attack
-        _baseSizes[VPAD_CTL_A]      = CGSizeMake(58,  58); // Jump
-        _baseSizes[VPAD_CTL_Y]      = CGSizeMake(54,  54); // Heavy Attack
-        _baseSizes[VPAD_CTL_B]      = CGSizeMake(54,  54); // Grab / Interact
-        _baseSizes[VPAD_CTL_LT]     = CGSizeMake(64,  32); // Chakra / Jutsu
-        _baseSizes[VPAD_CTL_RT]     = CGSizeMake(64,  32); // Sprint / Dash / Sub
-        _baseSizes[VPAD_CTL_LB]     = CGSizeMake(58,  30); // Block / Guard
-        _baseSizes[VPAD_CTL_RB]     = CGSizeMake(58,  30); // Shuriken
-        _baseSizes[VPAD_CTL_L3]     = CGSizeMake(36,  22);
-        _baseSizes[VPAD_CTL_R3]     = CGSizeMake(36,  22);
-        _baseSizes[VPAD_CTL_START]  = CGSizeMake(48,  20);
-        _baseSizes[VPAD_CTL_BACK]   = CGSizeMake(44,  20);
+        // Pro Large Ergonomic Size Hierarchy v10 (pt) for iPhone 17 landscape
+        _baseSizes[VPAD_CTL_LSTICK] = CGSizeMake(144, 144);
+        _baseSizes[VPAD_CTL_RSTICK] = CGSizeMake(116, 116);
+        _baseSizes[VPAD_CTL_DPAD]   = CGSizeMake(92,  92);
+        _baseSizes[VPAD_CTL_X]      = CGSizeMake(72,  72); // Main Attack
+        _baseSizes[VPAD_CTL_A]      = CGSizeMake(72,  72); // Jump
+        _baseSizes[VPAD_CTL_Y]      = CGSizeMake(68,  68); // Heavy Attack
+        _baseSizes[VPAD_CTL_B]      = CGSizeMake(68,  68); // Grab / Interact
+        _baseSizes[VPAD_CTL_LT]     = CGSizeMake(82,  42); // Chakra / Jutsu
+        _baseSizes[VPAD_CTL_RT]     = CGSizeMake(82,  42); // Sprint / Dash / Sub
+        _baseSizes[VPAD_CTL_LB]     = CGSizeMake(74,  38); // Block / Guard
+        _baseSizes[VPAD_CTL_RB]     = CGSizeMake(74,  38); // Shuriken
+        _baseSizes[VPAD_CTL_L3]     = CGSizeMake(48,  28);
+        _baseSizes[VPAD_CTL_R3]     = CGSizeMake(48,  28);
+        _baseSizes[VPAD_CTL_START]  = CGSizeMake(62,  26);
+        _baseSizes[VPAD_CTL_BACK]   = CGSizeMake(58,  26);
 
         [self buildUI];
 
@@ -1908,6 +1940,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         [nc addObserver:self selector:@selector(onSystemLayoutEvent:) name:UIDeviceOrientationDidChangeNotification object:nil];
         [nc addObserver:self selector:@selector(onSystemLayoutEvent:) name:GCControllerDidConnectNotification object:nil];
         [nc addObserver:self selector:@selector(onSystemLayoutEvent:) name:GCControllerDidDisconnectNotification object:nil];
+        [nc addObserver:self selector:@selector(onAppBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
         [nc addObserver:self selector:@selector(onAppResignOrBackground:) name:UIApplicationWillResignActiveNotification object:nil];
         [nc addObserver:self selector:@selector(onAppResignOrBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
     }
@@ -1921,9 +1954,17 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     });
 }
 
+- (void)onAppBecomeActive:(NSNotification*)note {
+    (void)note;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [UIApplication sharedApplication].idleTimerDisabled = YES;
+    });
+}
+
 - (void)onAppResignOrBackground:(NSNotification*)note {
     (void)note;
     dispatch_async(dispatch_get_main_queue(), ^{
+        [UIApplication sharedApplication].idleTimerDisabled = NO;
         [self releaseAllControls];
     });
 }
@@ -1986,24 +2027,24 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         [self.controlsLayer addSubview:_views[i]];
     }
 
-    // Clean 3B Compact Toolbar: PAD | EDIT only
-    self.topToolbar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 84, 22)];
-    self.topToolbar.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.72];
-    self.topToolbar.layer.cornerRadius = 11.0;
+    // Clean Centered Top Pill: PAD | EDIT (sits cleanly between MAP and START, clear of Metal HUD)
+    self.topToolbar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 96, 24)];
+    self.topToolbar.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.74];
+    self.topToolbar.layer.cornerRadius = 12.0;
     self.topToolbar.layer.borderWidth = 1.0;
-    self.topToolbar.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+    self.topToolbar.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
     self.topToolbar.exclusiveTouch = NO;
 
-    self.toggleBtn = [self makePill:@"PAD"  frame:CGRectMake(2,  1, 38, 20)
+    self.toggleBtn = [self makePill:@"PAD"  frame:CGRectMake(2,  1, 44, 22)
                               color:[UIColor colorWithWhite:0.94 alpha:0.95] action:@selector(onTogglePad) compact:YES];
-    self.studioBtn = [self makePill:@"EDIT" frame:CGRectMake(42, 1, 40, 20)
+    self.studioBtn = [self makePill:@"EDIT" frame:CGRectMake(48, 1, 46, 22)
                               color:hueColor(0, 0.96) action:@selector(onToggleStudio) compact:YES];
     [self.topToolbar addSubview:self.toggleBtn];
     [self.topToolbar addSubview:self.studioBtn];
     [self.containerView addSubview:self.topToolbar];
 
-    // Full multi-row Studio Customizer bar
-    CGFloat pw = 620, ph = 112;
+    // Full multi-row Studio Customizer & A19 Display Settings bar
+    CGFloat pw = 620, ph = 148;
     self.studioPanel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, pw, ph)];
     self.studioPanel.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.94];
     self.studioPanel.layer.cornerRadius = 12;
@@ -2049,7 +2090,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     UILabel* lSz = [[UILabel alloc] initWithFrame:CGRectMake(10, 76, 30, 22)];
     lSz.text = @"Sz"; lSz.textColor = [UIColor whiteColor]; lSz.font = [UIFont boldSystemFontOfSize:10];
     self.scaleSlider = [[UISlider alloc] initWithFrame:CGRectMake(38, 72, 92, 30)];
-    self.scaleSlider.minimumValue = 0.45f; self.scaleSlider.maximumValue = 2.0f;
+    self.scaleSlider.minimumValue = 0.55f; self.scaleSlider.maximumValue = 2.2f;
     [self.scaleSlider addTarget:self action:@selector(onScaleChanged:) forControlEvents:UIControlEventValueChanged];
 
     UILabel* lIA = [[UILabel alloc] initWithFrame:CGRectMake(136, 76, 32, 22)];
@@ -2064,21 +2105,37 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     self.masterAlphaSlider.minimumValue = 0.15f; self.masterAlphaSlider.maximumValue = 1.0f;
     [self.masterAlphaSlider addTarget:self action:@selector(onMasterAlphaChanged:) forControlEvents:UIControlEventValueChanged];
 
-    UILabel* lDZ = [[UILabel alloc] initWithFrame:CGRectMake(378, 76, 26, 22)];
-    lDZ.text = @"DZ"; lDZ.textColor = [UIColor whiteColor]; lDZ.font = [UIFont boldSystemFontOfSize:10];
-    self.deadzoneSlider = [[UISlider alloc] initWithFrame:CGRectMake(402, 72, 86, 30)];
-    self.deadzoneSlider.minimumValue = 0.0f; self.deadzoneSlider.maximumValue = 0.35f;
+    self.auxSliderLbl = [[UILabel alloc] initWithFrame:CGRectMake(374, 76, 32, 22)];
+    self.auxSliderLbl.text = @"Sens"; self.auxSliderLbl.textColor = [UIColor cyanColor];
+    self.auxSliderLbl.font = [UIFont boldSystemFontOfSize:10];
+    self.deadzoneSlider = [[UISlider alloc] initWithFrame:CGRectMake(406, 72, 82, 30)];
+    self.deadzoneSlider.minimumValue = 0.6f; self.deadzoneSlider.maximumValue = 3.2f;
     [self.deadzoneSlider addTarget:self action:@selector(onDeadzoneChanged:) forControlEvents:UIControlEventValueChanged];
 
     UIButton* saveBtn = [self makePill:@"Save & Exit" frame:CGRectMake(496, 74, 116, 28)
                                  color:[UIColor greenColor] action:@selector(onSaveAndExit) compact:NO];
+
+    // Divider + Row 4 (y = 114): Live A19 MetalFX, FPS Meter & Apple Metal HUD toggles
+    UIView* gfxDiv = [[UIView alloc] initWithFrame:CGRectMake(10, 108, 600, 1)];
+    gfxDiv.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
+    UILabel* lGfx = [[UILabel alloc] initWithFrame:CGRectMake(10, 114, 70, 26)];
+    lGfx.text = @"A19 GFX:";
+    lGfx.textColor = hueColor(0, 1.0);
+    lGfx.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightBold];
+    self.metalFxBtn  = [self makePill:@"MetalFX: OFF"   frame:CGRectMake(84,  114, 170, 26)
+                                color:[UIColor cyanColor] action:@selector(onToggleMetalFx) compact:NO];
+    self.fpsMeterBtn = [self makePill:@"FPS Meter: ON"  frame:CGRectMake(262, 114, 170, 26)
+                                color:hueColor(3, 1.0) action:@selector(onToggleFpsMeter) compact:NO];
+    self.metalHudBtn = [self makePill:@"Metal HUD: OFF" frame:CGRectMake(440, 114, 172, 26)
+                                color:hueColor(0, 1.0) action:@selector(onToggleMetalHud) compact:NO];
 
     for (UIView* sub in @[
         self.ctlPickerBtn, self.bindBtn, self.shapeBtn, self.colorBtn, self.infoLbl,
         self.toggleModeBtn, self.hideCtlBtn, self.lockCtlBtn,
         self.snapBtn, self.dynStickBtn, self.camSwipeBtn, self.hapticBtn, resetBtn,
         lSz, self.scaleSlider, lIA, self.itemAlphaSlider, lMA, self.masterAlphaSlider,
-        lDZ, self.deadzoneSlider, saveBtn
+        self.auxSliderLbl, self.deadzoneSlider, saveBtn,
+        gfxDiv, lGfx, self.metalFxBtn, self.fpsMeterBtn, self.metalHudBtn
     ]) {
         [self.studioPanel addSubview:sub];
     }
@@ -2163,20 +2220,45 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     else if (p.dynamicRightStick) stkLabel = @"Stk:R-DYN";
     [self.dynStickBtn setTitle:stkLabel forState:UIControlStateNormal];
 
-    [self.camSwipeBtn setTitle:(p.cameraSwipeEnabled
-        ? [NSString stringWithFormat:@"Cam:%.1fx", p.cameraSensitivity] : @"Cam:OFF")
+    [self.camSwipeBtn setTitle:(p.cameraSwipeEnabled ? @"Cam:SWIPE" : @"Cam:STICK")
                       forState:UIControlStateNormal];
-    [self.camSwipeBtn setTitleColor:(p.cameraSwipeEnabled ? [UIColor cyanColor] : [UIColor colorWithWhite:0.75 alpha:1.0])
+    [self.camSwipeBtn setTitleColor:(p.cameraSwipeEnabled ? [UIColor cyanColor] : hueColor(0, 1.0))
                            forState:UIControlStateNormal];
     [self.hapticBtn setTitle:(p.hapticsEnabled ? @"Vib:ON" : @"Vib:OFF") forState:UIControlStateNormal];
+    const bool fxOn = vpadGetLiveToggle("naruto_ios_get_metalfx_enabled", 0) != 0;
+    const bool fpsOn = vpadGetLiveToggle("naruto_ios_get_fps_meter_enabled", 1) != 0;
+    const bool mhudOn = vpadGetLiveToggle("naruto_ios_get_metal_hud_enabled", 0) != 0;
+    UIColor* dimCol = [UIColor colorWithWhite:0.62 alpha:1.0];
+    [self.metalFxBtn setTitle:(fxOn ? @"MetalFX: ON" : @"MetalFX: OFF") forState:UIControlStateNormal];
+    [self.metalFxBtn setTitleColor:(fxOn ? [UIColor cyanColor] : dimCol) forState:UIControlStateNormal];
+    self.metalFxBtn.layer.borderColor = [(fxOn ? [UIColor cyanColor] : dimCol) colorWithAlphaComponent:0.78].CGColor;
+    [self.fpsMeterBtn setTitle:(fpsOn ? @"FPS Meter: ON" : @"FPS Meter: OFF") forState:UIControlStateNormal];
+    [self.fpsMeterBtn setTitleColor:(fpsOn ? hueColor(3, 1.0) : dimCol) forState:UIControlStateNormal];
+    self.fpsMeterBtn.layer.borderColor = [(fpsOn ? hueColor(3, 1.0) : dimCol) colorWithAlphaComponent:0.78].CGColor;
+    [self.metalHudBtn setTitle:(mhudOn ? @"Metal HUD: ON" : @"Metal HUD: OFF") forState:UIControlStateNormal];
+    [self.metalHudBtn setTitleColor:(mhudOn ? hueColor(0, 1.0) : dimCol) forState:UIControlStateNormal];
+    self.metalHudBtn.layer.borderColor = [(mhudOn ? hueColor(0, 1.0) : dimCol) colorWithAlphaComponent:0.78].CGColor;
 
     self.scaleSlider.value = (float)ic.scale;
     self.itemAlphaSlider.value = (float)ic.itemAlpha;
     self.masterAlphaSlider.value = (float)p.masterOpacity;
-    self.deadzoneSlider.value = (float)p.stickDeadzone;
+    if (p.cameraSwipeEnabled) {
+        self.auxSliderLbl.text = @"Sens";
+        self.auxSliderLbl.textColor = [UIColor cyanColor];
+        self.deadzoneSlider.minimumValue = 0.6f;
+        self.deadzoneSlider.maximumValue = 3.2f;
+        self.deadzoneSlider.value = (float)p.cameraSensitivity;
+    } else {
+        self.auxSliderLbl.text = @"DZ";
+        self.auxSliderLbl.textColor = [UIColor whiteColor];
+        self.deadzoneSlider.minimumValue = 0.0f;
+        self.deadzoneSlider.maximumValue = 0.35f;
+        self.deadzoneSlider.value = (float)p.stickDeadzone;
+    }
 
-    self.infoLbl.text = [NSString stringWithFormat:@"%@ • x:%.2f y:%.2f s:%.2f",
-                         @(p.name.c_str()), ic.nx, ic.ny, ic.scale];
+    self.infoLbl.text = [NSString stringWithFormat:@"%@ • %@ • s:%.2f",
+                         p.cameraSwipeEnabled ? [NSString stringWithFormat:@"SWP %.1fx", p.cameraSensitivity] : @"R-STICK",
+                         [@(controlName(cIdx)) uppercaseString], ic.scale];
 }
 
 - (void)onTogglePad {
@@ -2316,25 +2398,20 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 
 - (void)onToggleCamSwipe {
     [self.cameraPadView resetCameraPad];
+    if ([_views[VPAD_CTL_RSTICK] isKindOfClass:[NarutoCustomStick class]]) {
+        [(NarutoCustomStick*)_views[VPAD_CTL_RSTICK] resetStick];
+    }
     {
         VPadLockGuard lock(g_vpadMtx);
         VPadProfile& p = activeProfileLocked();
+        p.cameraSwipeEnabled = !p.cameraSwipeEnabled;
         if (!p.cameraSwipeEnabled) {
-            p.cameraSwipeEnabled = true;
-            p.cameraSensitivity = 1.0;
-        } else if (p.cameraSensitivity < 1.35) {
-            p.cameraSensitivity = 1.5;
-        } else if (p.cameraSensitivity < 1.85) {
-            p.cameraSensitivity = 2.0;
-        } else if (p.cameraSensitivity < 2.35) {
-            p.cameraSensitivity = 2.5;
-        } else if (p.cameraSensitivity < 2.85) {
-            p.cameraSensitivity = 3.0;
-        } else {
-            p.cameraSwipeEnabled = false;
+            // Switching to STICK mode ensures R-Stick is visible immediately
+            p.items[VPAD_CTL_RSTICK].hidden = false;
         }
     }
     [self syncControlsToSelected];
+    [self refreshAll];
 }
 
 - (void)onToggleHaptic {
@@ -2347,6 +2424,27 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     if (!nowOn) {
         [[NarutoGameRumbleBridge shared] stopImmediate];
     }
+    [self syncControlsToSelected];
+}
+
+- (void)onToggleMetalFx {
+    int cur = vpadGetLiveToggle("naruto_ios_get_metalfx_enabled", 0);
+    vpadSetLiveToggle("naruto_ios_set_metalfx_enabled", cur ? 0 : 1);
+    [[NarutoGameRumbleBridge shared] tapLight];
+    [self syncControlsToSelected];
+}
+
+- (void)onToggleFpsMeter {
+    int cur = vpadGetLiveToggle("naruto_ios_get_fps_meter_enabled", 1);
+    vpadSetLiveToggle("naruto_ios_set_fps_meter_enabled", cur ? 0 : 1);
+    [[NarutoGameRumbleBridge shared] tapLight];
+    [self syncControlsToSelected];
+}
+
+- (void)onToggleMetalHud {
+    int cur = vpadGetLiveToggle("naruto_ios_get_metal_hud_enabled", 0);
+    vpadSetLiveToggle("naruto_ios_set_metal_hud_enabled", cur ? 0 : 1);
+    [[NarutoGameRumbleBridge shared] tapLight];
     [self syncControlsToSelected];
 }
 
@@ -2366,7 +2464,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     {
         VPadLockGuard lock(g_vpadMtx);
         activeProfileLocked().items[self.selectedCtl].scale =
-            std::clamp((CGFloat)sender.value, (CGFloat)0.45, (CGFloat)2.0);
+            std::clamp((CGFloat)sender.value, (CGFloat)0.55, (CGFloat)2.2);
     }
     [self syncControlsToSelected];
     [self refreshAll];
@@ -2393,9 +2491,14 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 - (void)onDeadzoneChanged:(UISlider*)sender {
     {
         VPadLockGuard lock(g_vpadMtx);
-        activeProfileLocked().stickDeadzone =
-            std::clamp((CGFloat)sender.value, (CGFloat)0.0, (CGFloat)0.35);
+        VPadProfile& p = activeProfileLocked();
+        if (p.cameraSwipeEnabled) {
+            p.cameraSensitivity = std::clamp((CGFloat)sender.value, (CGFloat)0.6, (CGFloat)3.2);
+        } else {
+            p.stickDeadzone = std::clamp((CGFloat)sender.value, (CGFloat)0.0, (CGFloat)0.35);
+        }
     }
+    [self syncControlsToSelected];
 }
 
 - (void)onSaveAndExit {
@@ -2416,17 +2519,17 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     UIEdgeInsets safe = UIEdgeInsetsZero;
     if (@available(iOS 11.0, *)) safe = self.containerView.safeAreaInsets;
     CGFloat topY = std::max((CGFloat)6.0, safe.top + 4.0);
-    CGFloat rightX = w - std::max((CGFloat)10.0, safe.right + 6.0);
 
-    self.topToolbar.center = CGPointMake(rightX - 42.0, topY + 11.0);
+    self.topToolbar.center = CGPointMake(w * 0.5, topY + 13.0);
 
     CGFloat panelScale = (w < 636.0) ? std::max((CGFloat)0.55, (w - 16.0) / 620.0) : 1.0;
     self.studioPanel.transform = CGAffineTransformMakeScale(panelScale, panelScale);
-    self.studioPanel.center = CGPointMake(w * 0.5, topY + 66.0 * panelScale);
+    self.studioPanel.center = CGPointMake(w * 0.5, topY + 104.0 * panelScale);
 
     bool enabled = true;
     bool editing = false;
     bool showGrid = false;
+    bool camSwipe = true;
     CGFloat masterOp = 0.72;
     VPadItemConfig snapCfg[VPAD_CTL_COUNT];
     {
@@ -2435,8 +2538,13 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         enabled = p.enabled;
         editing = p.editMode;
         showGrid = p.editMode && p.snapToGrid;
+        camSwipe = p.cameraSwipeEnabled;
         masterOp = p.masterOpacity;
         for (int i = 0; i < VPAD_CTL_COUNT; ++i) snapCfg[i] = p.items[i];
+    }
+    // Mutual exclusion: in SWIPE mode, Right Stick is automatically hidden (dim ghost in EDIT mode only)
+    if (camSwipe) {
+        snapCfg[VPAD_CTL_RSTICK].hidden = true;
     }
 
     self.editGridView.hidden = !showGrid;
@@ -2507,6 +2615,17 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         } else {
             [targetWin addSubview:self.containerView];
         }
+    }
+    [UIApplication sharedApplication].idleTimerDisabled = YES;
+    const int fpsOn = vpadGetLiveToggle("naruto_ios_get_fps_meter_enabled", 1);
+    if (!fpsOn) {
+        vpadSetLiveToggle("naruto_ios_set_fps_meter_enabled", 0);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (!vpadGetLiveToggle("naruto_ios_get_fps_meter_enabled", 1)) {
+                vpadSetLiveToggle("naruto_ios_set_fps_meter_enabled", 0);
+            }
+        });
     }
     ensureSDLVirtualJoystick(false);
     [self refreshAll];

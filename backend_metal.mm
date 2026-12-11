@@ -10,6 +10,8 @@
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <UIKit/UIKit.h>
+#import <objc/message.h>
 
 #include "gpu/backend/backend.h"
 #include "gpu/backend/lifecycle.h"
@@ -67,8 +69,244 @@ extern "C" void naruto_ios_gpu_leave(void);
 extern "C" void naruto_ios_gpu_wait_if_paused(void);
 extern "C" bool naruto_ios_gpu_is_paused(void);
 extern "C" void naruto_ios_note_frame_present(void);
+extern "C" void naruto_ios_set_fps_hud_enabled(bool enabled);
 extern "C" int naruto_ios_get_thermal_state(void);
 extern "C" const void* naruto_ios_ensure_metal_layer(const void* handle);
+extern "C" int naruto_ios_get_metalfx_enabled(void);
+extern "C" void naruto_ios_set_metalfx_enabled(int enabled);
+extern "C" int naruto_ios_get_metal_hud_enabled(void);
+extern "C" void naruto_ios_set_metal_hud_enabled(int enabled);
+extern "C" int naruto_ios_get_fps_meter_enabled(void);
+extern "C" void naruto_ios_set_fps_meter_enabled(int enabled);
+
+// ============================================================================
+// Live iOS Display & HUD Settings (MetalFX, FPS Meter, Apple Metal HUD)
+// Persisted to Documents/user/ios_toggles.cfg & applied live without restart.
+// ============================================================================
+namespace {
+
+std::mutex g_ios_toggle_mtx;
+std::atomic<int> g_ios_metalfx_on{-1};
+std::atomic<int> g_ios_metal_hud_on{-1};
+std::atomic<int> g_ios_fps_meter_on{-1};
+__weak CAMetalLayer* g_ios_active_metal_layer = nil;
+
+std::string ResolveIosTogglesPath() {
+  if (const char* home = std::getenv("HOME"); home && home[0]) {
+    std::filesystem::path dir = std::filesystem::path(home) / "Documents/user";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return (dir / "ios_toggles.cfg").string();
+  }
+  return "/tmp/ios_toggles.cfg";
+}
+
+void InitIosTogglesLocked() {
+  if (g_ios_metalfx_on.load(std::memory_order_relaxed) >= 0) return;
+  auto envBool = [](const char* name, int defVal) -> int {
+    const char* v = std::getenv(name);
+    if (!v || !v[0]) return defVal;
+    return (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') ? 1 : 0;
+  };
+  int fx = envBool("NARUTO_IOS_METALFX", 0);
+  int mhud = envBool("MTL_HUD_ENABLED", 0);
+  int fps = envBool("NARUTO_IOS_FPS_HUD", 1);
+
+  const std::string path = ResolveIosTogglesPath();
+  if (FILE* f = std::fopen(path.c_str(), "r")) {
+    char line[512];
+    while (std::fgets(line, sizeof(line), f)) {
+      char* s = line;
+      while (*s == ' ' || *s == '\t') ++s;
+      if (*s == '\0' || *s == '#' || *s == '\n' || *s == '\r') continue;
+      char* eq = std::strchr(s, '=');
+      if (!eq) continue;
+      *eq = '\0';
+      char* val = eq + 1;
+      char* end = val + std::strlen(val);
+      while (end > val && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+      const int on = (val[0] == '1' || val[0] == 't' || val[0] == 'T' || val[0] == 'y' || val[0] == 'Y') ? 1 : 0;
+      if (std::strcmp(s, "NARUTO_IOS_METALFX") == 0) fx = on;
+      else if (std::strcmp(s, "MTL_HUD_ENABLED") == 0) mhud = on;
+      else if (std::strcmp(s, "NARUTO_IOS_FPS_HUD") == 0) fps = on;
+    }
+    std::fclose(f);
+  }
+  g_ios_metalfx_on.store(fx, std::memory_order_release);
+  g_ios_metal_hud_on.store(mhud, std::memory_order_release);
+  g_ios_fps_meter_on.store(fps, std::memory_order_release);
+  naruto_ios_set_fps_hud_enabled(fps != 0);
+}
+
+void PersistIosTogglesLocked() {
+  const std::string path = ResolveIosTogglesPath();
+  std::vector<std::string> preserved;
+  if (FILE* f = std::fopen(path.c_str(), "r")) {
+    char line[512];
+    while (std::fgets(line, sizeof(line), f)) {
+      std::string s(line);
+      while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+      if (s.rfind("NARUTO_IOS_METALFX=", 0) == 0 ||
+          s.rfind("MTL_HUD_ENABLED=", 0) == 0 ||
+          s.rfind("NARUTO_IOS_FPS_HUD=", 0) == 0) {
+        continue;
+      }
+      if (!s.empty()) preserved.push_back(std::move(s));
+    }
+    std::fclose(f);
+  }
+  const std::string tmp = path + ".tmp";
+  if (FILE* f = std::fopen(tmp.c_str(), "w")) {
+    for (const auto& l : preserved) std::fprintf(f, "%s\n", l.c_str());
+    std::fprintf(f, "NARUTO_IOS_METALFX=%d\n", g_ios_metalfx_on.load(std::memory_order_relaxed) ? 1 : 0);
+    std::fprintf(f, "MTL_HUD_ENABLED=%d\n", g_ios_metal_hud_on.load(std::memory_order_relaxed) ? 1 : 0);
+    std::fprintf(f, "NARUTO_IOS_FPS_HUD=%d\n", g_ios_fps_meter_on.load(std::memory_order_relaxed) ? 1 : 0);
+    std::fclose(f);
+    std::rename(tmp.c_str(), path.c_str());
+  }
+}
+
+void ApplyMetalHudOnLayerRecursive(CALayer* layer, bool enabled) {
+  if (!layer) return;
+  if ([layer isKindOfClass:[CAMetalLayer class]]) {
+    SEL setHudSel = NSSelectorFromString(@"setDeveloperHUDProperties:");
+    if ([layer respondsToSelector:setHudSel]) {
+      NSDictionary* props = enabled ? @{@"mode": @"default"} : @{@"mode": @"disabled"};
+      ((void (*)(id, SEL, id))objc_msgSend)(layer, setHudSel, props);
+    }
+  }
+  for (CALayer* sub in layer.sublayers) {
+    ApplyMetalHudOnLayerRecursive(sub, enabled);
+  }
+}
+
+void ApplyMetalHudLive(CAMetalLayer* preferredLayer, bool enabled) {
+  CAMetalLayer* target = preferredLayer;
+  void (^applyBlock)(void) = ^{
+    bool applied = false;
+    if (target) {
+      SEL setHudSel = NSSelectorFromString(@"setDeveloperHUDProperties:");
+      if ([target respondsToSelector:setHudSel]) {
+        NSDictionary* props = enabled ? @{@"mode": @"default"} : @{@"mode": @"disabled"};
+        ((void (*)(id, SEL, id))objc_msgSend)(target, setHudSel, props);
+        applied = true;
+      }
+    }
+    if (!applied) {
+      if (@available(iOS 13.0, *)) {
+        for (UIScene* scene in [UIApplication sharedApplication].connectedScenes) {
+          if ([scene isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow* win in ((UIWindowScene*)scene).windows) {
+              ApplyMetalHudOnLayerRecursive(win.layer, enabled);
+            }
+          }
+        }
+      }
+    }
+  };
+  if ([NSThread isMainThread]) {
+    applyBlock();
+  } else {
+    dispatch_async(dispatch_get_main_queue(), applyBlock);
+  }
+}
+
+void ApplyFpsMeterLive(bool enabled) {
+  naruto_ios_set_fps_hud_enabled(enabled);
+  void (^applyBlock)(void) = ^{
+    Class perfCls = NSClassFromString(@"NarutoPerfPassthroughView");
+    if (!perfCls) return;
+    if (@available(iOS 13.0, *)) {
+      for (UIScene* scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+          for (UIWindow* win in ((UIWindowScene*)scene).windows) {
+            for (UIView* sub in win.subviews) {
+              if ([sub isKindOfClass:perfCls]) {
+                sub.hidden = !enabled;
+                sub.alpha = enabled ? 1.0 : 0.0;
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+  if ([NSThread isMainThread]) {
+    applyBlock();
+  } else {
+    dispatch_async(dispatch_get_main_queue(), applyBlock);
+  }
+}
+
+}  // namespace
+
+extern "C" __attribute__((visibility("default"), used)) int naruto_ios_get_metalfx_enabled(void) {
+  int v = g_ios_metalfx_on.load(std::memory_order_acquire);
+  if (v < 0) {
+    std::lock_guard lk(g_ios_toggle_mtx);
+    InitIosTogglesLocked();
+    v = g_ios_metalfx_on.load(std::memory_order_acquire);
+  }
+  return v ? 1 : 0;
+}
+
+extern "C" __attribute__((visibility("default"), used)) void naruto_ios_set_metalfx_enabled(int enabled) {
+  const int v = enabled ? 1 : 0;
+  std::lock_guard lk(g_ios_toggle_mtx);
+  InitIosTogglesLocked();
+  g_ios_metalfx_on.store(v, std::memory_order_release);
+  setenv("NARUTO_IOS_METALFX", v ? "1" : "0", 1);
+  PersistIosTogglesLocked();
+  std::fprintf(stderr, "[ios_settings] MetalFX -> %s\n", v ? "ON" : "OFF");
+}
+
+extern "C" __attribute__((visibility("default"), used)) int naruto_ios_get_metal_hud_enabled(void) {
+  int v = g_ios_metal_hud_on.load(std::memory_order_acquire);
+  if (v < 0) {
+    std::lock_guard lk(g_ios_toggle_mtx);
+    InitIosTogglesLocked();
+    v = g_ios_metal_hud_on.load(std::memory_order_acquire);
+  }
+  return v ? 1 : 0;
+}
+
+extern "C" __attribute__((visibility("default"), used)) void naruto_ios_set_metal_hud_enabled(int enabled) {
+  const int v = enabled ? 1 : 0;
+  CAMetalLayer* layer = nil;
+  {
+    std::lock_guard lk(g_ios_toggle_mtx);
+    InitIosTogglesLocked();
+    g_ios_metal_hud_on.store(v, std::memory_order_release);
+    setenv("MTL_HUD_ENABLED", v ? "1" : "0", 1);
+    PersistIosTogglesLocked();
+    layer = g_ios_active_metal_layer;
+  }
+  ApplyMetalHudLive(layer, v != 0);
+  std::fprintf(stderr, "[ios_settings] Metal HUD -> %s\n", v ? "ON" : "OFF");
+}
+
+extern "C" __attribute__((visibility("default"), used)) int naruto_ios_get_fps_meter_enabled(void) {
+  int v = g_ios_fps_meter_on.load(std::memory_order_acquire);
+  if (v < 0) {
+    std::lock_guard lk(g_ios_toggle_mtx);
+    InitIosTogglesLocked();
+    v = g_ios_fps_meter_on.load(std::memory_order_acquire);
+  }
+  return v ? 1 : 0;
+}
+
+extern "C" __attribute__((visibility("default"), used)) void naruto_ios_set_fps_meter_enabled(int enabled) {
+  const int v = enabled ? 1 : 0;
+  {
+    std::lock_guard lk(g_ios_toggle_mtx);
+    InitIosTogglesLocked();
+    g_ios_fps_meter_on.store(v, std::memory_order_release);
+    setenv("NARUTO_IOS_FPS_HUD", v ? "1" : "0", 1);
+    PersistIosTogglesLocked();
+  }
+  ApplyFpsMeterLive(v != 0);
+  std::fprintf(stderr, "[ios_settings] FPS Meter -> %s\n", v ? "ON" : "OFF");
+}
 
 namespace gpu::metal {
 namespace {
@@ -461,7 +699,9 @@ struct MetalPipelineObj {
 
 struct SwizzleViews {
   std::vector<std::pair<uint32_t, id<MTLTexture>>> views;
-  id<MTLTexture> Get(id<MTLTexture> base, const ComponentMapping& mapping) {
+  __unsafe_unretained id<MTLTexture> Get(__unsafe_unretained id<MTLTexture> base,
+                                         const ComponentMapping& mapping, bool* out_created = nullptr) {
+    if (out_created) *out_created = false;
     if (mapping == kIdentityMapping) return base;
     uint32_t key = 0;
     for (unsigned i = 0; i < 4; ++i) key |= uint32_t(mapping[i]) << (i * 3);
@@ -477,7 +717,8 @@ struct SwizzleViews {
                                                       swizzle:MetalSwizzleChannels(mapping)];
     if (!view) return base;
     views.emplace_back(key, view);
-    return view;
+    if (out_created) *out_created = true;
+    return views.back().second;
   }
   void Clear() { views.clear(); }
 };
@@ -514,7 +755,7 @@ struct ArgGroupKeyHash {
 };
 
 struct ArgGroupSlice {
-  id<MTLBuffer> buffer = nil;
+  __unsafe_unretained id<MTLBuffer> buffer = nil;
   NSUInteger offsets[4]{0, 0, 0, 0};
 };
 
@@ -706,6 +947,9 @@ struct Backend::State {
   id<MTLDevice> device = nil;
   id<MTLCommandQueue> queue = nil;
   id<MTLLibrary> library = nil;
+  id<MTLResidencySet> residency_set = nil;
+  bool residency_dirty = false;
+  bool use_unretained_cb = true;
   bool supports_bc = false;
   std::vector<uint8_t> bc_decode_scratch;
 
@@ -724,6 +968,10 @@ struct Backend::State {
   id<MTLTexture> fallback_tex[3]{nil, nil, nil};  // 2D, 3D, Cube
   MTLResourceID fallback_tex_id[3]{};
   MTLResourceID default_sampler_id{};
+  std::array<MTLResourceID, 32> default_set0_ids{};
+  std::array<MTLResourceID, 32> default_set1_ids{};
+  std::array<MTLResourceID, 32> default_set2_ids{};
+  std::array<MTLResourceID, 32> default_set3_ids{};
 
   uint64_t next_sequence = 1;
   uint64_t pending_sequence = 0;
@@ -769,6 +1017,8 @@ struct Backend::State {
     Surface* draw_depth_surf = nullptr;
     std::unordered_set<const void*> used_resources;
     std::unordered_map<ArgGroupKey, ArgGroupSlice, ArgGroupKeyHash> arg_groups;
+    bool has_default_arg_slice = false;
+    ArgGroupSlice default_arg_slice{};
 
     // Constant block reuse
     uint64_t vs_version = 0, ps_version = 0;
@@ -928,6 +1178,9 @@ struct Backend::State {
   };
   std::unordered_map<uint32_t, UiTexture> ui_textures;
   std::vector<UiTexture> retired_ui_textures;
+  id<MTLBuffer> ui_vbuf_ring[3]{nil, nil, nil};
+  id<MTLBuffer> ui_ibuf_ring[3]{nil, nil, nil};
+  uint32_t ui_ring_idx = 0;
   UiFrame ui_frame;
   uint64_t ui_texture_uploads = 0, ui_frames_drawn = 0, ui_draws_skipped = 0;
   bool UiFrameVisible() const {
@@ -945,6 +1198,40 @@ struct Backend::State {
 
   bool InFlight(uint64_t last_use) const {
     return last_use > completion->Completed();
+  }
+
+  void TrackResidency(id<MTLResource> res) {
+    if (!res) return;
+    if (@available(iOS 18.0, *)) {
+      if (residency_set) {
+        [residency_set addAllocation:res];
+        residency_dirty = true;
+      }
+    }
+  }
+
+  void UntrackResidency(id<MTLResource> res) {
+    if (!res) return;
+    if (@available(iOS 18.0, *)) {
+      if (residency_set) {
+        [residency_set removeAllocation:res];
+        residency_dirty = true;
+      }
+    }
+  }
+
+  void UntrackSwizzleViews(const SwizzleViews& sv) {
+    for (const auto& [_, v] : sv.views) UntrackResidency(v);
+  }
+
+  void CommitResidency() {
+    if (!residency_dirty) return;
+    if (@available(iOS 18.0, *)) {
+      if (residency_set) {
+        [residency_set commit];
+        residency_dirty = false;
+      }
+    }
   }
 
   void EndBlitEncoder() {
@@ -983,6 +1270,8 @@ struct Backend::State {
         if (page.size == kUploadPageBytes && free_pages.size() < 8) {
           page.used = 0;
           free_pages.push_back(std::move(page));
+        } else {
+          UntrackResidency(page.buffer);
         }
       }
       batches_in_flight.pop_front();
@@ -990,11 +1279,15 @@ struct Backend::State {
     std::erase_if(retired_surfaces, [&](const Surface& s) { return s.last_use <= completed; });
     std::erase_if(retired_textures, [&](const Texture& t) {
       if (t.last_use > completed) return false;
+      UntrackResidency(t.texture);
+      UntrackSwizzleViews(t.views);
       ++textures_released;
       return true;
     });
     std::erase_if(retired_sampled, [&](const Sampled& s) {
       if (s.last_use > completed) return false;
+      UntrackResidency(s.texture);
+      UntrackSwizzleViews(s.views);
       ++sampled_released;
       return true;
     });
@@ -1014,12 +1307,15 @@ struct Backend::State {
       return false;
     }
     @autoreleasepool {
-      id<MTLCommandBuffer> cb = [queue commandBuffer];
+      id<MTLCommandBuffer> cb = use_unretained_cb
+          ? [queue commandBufferWithUnretainedReferences]
+          : [queue commandBuffer];
       if (!cb) {
         reason = "native-metal-command-buffer";
         return false;
       }
       batch = Batch{};
+      batch.arg_groups.reserve(256);
       batch.sequence = next_sequence;
       batch.cmd_buf = cb;
       batch_open = true;
@@ -1033,13 +1329,22 @@ struct Backend::State {
     [cb addCompletedHandler:^(id<MTLCommandBuffer> doneCb) {
       const bool isErr = (doneCb.status == MTLCommandBufferStatusError);
       std::string msg;
-      if (isErr && doneCb.error) {
-        msg = doneCb.error.localizedDescription.UTF8String ?: "metal-error";
+      if (isErr) {
+        msg = (doneCb.error && doneCb.error.localizedDescription)
+                  ? doneCb.error.localizedDescription.UTF8String
+                  : "metal-error";
+        static std::atomic<uint32_t> s_gpu_errs{0};
+        const uint32_t n = s_gpu_errs.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 16u) {
+          std::fprintf(stderr, "[ios_metal][GPU ERR #%u] seq=%llu: %s\n",
+                       n, (unsigned long long)seq, msg.c_str());
+        }
       }
       comp->OnCompleted(seq, isErr, msg);
     }];
 
     bool committed = false;
+    CommitResidency();
     const bool authorized = failures->Authorize([&] {
       unproved_execution = true;
       comp->OnSubmitted(seq);
@@ -1105,6 +1410,7 @@ struct Backend::State {
       next.mapped = static_cast<uint8_t*>([buf contents]);
       next.gpu_address = [buf gpuAddress];
       next.size = alloc_sz;
+      TrackResidency(buf);
       ++upload_pages_created;
     }
     next.used = bytes;
@@ -1151,7 +1457,7 @@ struct Backend::State {
     return it->second;
   }
 
-  id<MTLSamplerState> GetSampler(const DrawTexture& t) {
+  __unsafe_unretained id<MTLSamplerState> GetSampler(const DrawTexture& t) {
     const float max_af = std::max(1.0f, std::min(16.0f, thermal_aniso_cap));
     const uint32_t af = t.anisotropic ? uint32_t(std::clamp(float(t.max_anisotropy), 1.0f, max_af)) : 1u;
     const float min_lod = t.min_lod;
@@ -1183,8 +1489,11 @@ struct Backend::State {
                   : (border_kind == 1) ? MTLSamplerBorderColorOpaqueBlack
                                        : MTLSamplerBorderColorTransparentBlack;
     id<MTLSamplerState> made = [device newSamplerStateWithDescriptor:d];
-    if (made) sampler_cache.emplace(key, made);
-    return made ? made : default_sampler;
+    if (made) {
+      auto [it, _] = sampler_cache.emplace(key, made);
+      return it->second;
+    }
+    return default_sampler;
   }
 
   id<MTLFunction> LoadFunction(const ShaderRef& ref) {
@@ -1636,9 +1945,20 @@ struct Backend::State {
     const UiFrame& f = ui_frame;
     const size_t vbytes = f.vertices.size() * sizeof(UiVertex);
     const size_t ibytes = f.indices.size() * sizeof(uint16_t);
-    id<MTLBuffer> vbuf = [device newBufferWithBytes:f.vertices.data() length:vbytes options:MTLResourceStorageModeShared];
-    id<MTLBuffer> ibuf = [device newBufferWithBytes:f.indices.data() length:ibytes options:MTLResourceStorageModeShared];
+    const uint32_t ridx = ui_ring_idx++ % 3u;
+    if (!ui_vbuf_ring[ridx] || ui_vbuf_ring[ridx].length < vbytes) {
+      const size_t cap = std::max(vbytes, size_t(65536));
+      ui_vbuf_ring[ridx] = [device newBufferWithLength:cap options:MTLResourceStorageModeShared];
+    }
+    if (!ui_ibuf_ring[ridx] || ui_ibuf_ring[ridx].length < ibytes) {
+      const size_t cap = std::max(ibytes, size_t(32768));
+      ui_ibuf_ring[ridx] = [device newBufferWithLength:cap options:MTLResourceStorageModeShared];
+    }
+    id<MTLBuffer> vbuf = ui_vbuf_ring[ridx];
+    id<MTLBuffer> ibuf = ui_ibuf_ring[ridx];
     if (!vbuf || !ibuf) return MetalError(evidence, "native-metal-ui-buffers");
+    std::memcpy([vbuf contents], f.vertices.data(), vbytes);
+    std::memcpy([ibuf contents], f.indices.data(), ibytes);
 
     @autoreleasepool {
       MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1754,12 +2074,14 @@ struct Backend::State {
       const double inv = 1.0 / double(prof_frames);
       const double fps = double(prof_frames) / dt_s;
       const uint32_t pso_n = prof_pso_new.exchange(0, std::memory_order_relaxed);
+      int has_rset = 0;
+      if (@available(iOS 18.0, *)) { has_rset = (residency_set != nil) ? 1 : 0; }
       std::fprintf(stderr,
                    "[ios_mtl_prof] fps=%.1f (%.1fms) | rp=%.1f draws=%.0f res=%.1f clr=%.1f | "
-                   "texUp=%.1f bufUp=%.1f | kept_d=%.1f kept_c=%.1f | psoNew=%u fx=%d\n",
+                   "texUp=%.1f bufUp=%.1f | kept_d=%.1f kept_c=%.1f | psoNew=%u fx=%d rset=%d\n",
                    fps, 1000.0 / fps, prof_rp * inv, prof_draws * inv, prof_resolves * inv,
                    prof_clears * inv, prof_tex_up * inv, prof_buf_up * inv,
-                   prof_kept_d * inv, prof_kept_c * inv, pso_n, used_metalfx ? 1 : 0);
+                   prof_kept_d * inv, prof_kept_c * inv, pso_n, used_metalfx ? 1 : 0, has_rset);
       if (archive_added.load(std::memory_order_relaxed) != archive_saved && pso_n == 0) {
         SaveBinaryArchive();
       }
@@ -1774,6 +2096,7 @@ struct Backend::State {
     if (!s || !s->completion) return;
     const uint64_t last = s->next_sequence - 1;
     if (last > 0) s->completion->WaitFor(last, std::chrono::milliseconds(500));
+    s->SaveBinaryArchive();
     std::fprintf(stderr, "[ios_metal] Lifecycle GPU drain done (seq=%llu)\n", (unsigned long long)last);
   }
 };
@@ -1805,6 +2128,27 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
     }
     state_->queue = [state_->device newCommandQueueWithMaxCommandBufferCount:64];
     if (!state_->queue) return fail("native-metal-queue-unavailable");
+    {
+      const char* env_ucb = std::getenv("NARUTO_IOS_UNRETAINED_CB");
+      state_->use_unretained_cb = !(env_ucb && env_ucb[0] == '0');
+    }
+    if (@available(iOS 18.0, *)) {
+      const char* env_rset = std::getenv("NARUTO_IOS_RESIDENCY_SET");
+      if (!env_rset || env_rset[0] != '0') {
+        MTLResidencySetDescriptor* rdesc = [MTLResidencySetDescriptor new];
+        rdesc.label = @"NarutoResidencySet";
+        rdesc.initialCapacity = 512;
+        NSError* rerr = nil;
+        state_->residency_set = [state_->device newResidencySetWithDescriptor:rdesc error:&rerr];
+        if (state_->residency_set) {
+          [state_->residency_set commit];
+          [state_->queue addResidencySet:state_->residency_set];
+        } else {
+          std::fprintf(stderr, "[ios_metal][WARN] MTLResidencySet unavailable: %s\n",
+                       rerr ? rerr.localizedDescription.UTF8String : "unknown");
+        }
+      }
+    }
 
     // Locate precompiled NarutoShaders.metallib inside the app bundle
     std::vector<std::string> candidates;
@@ -1887,6 +2231,13 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
       }
       state_->fallback_tex[i] = tex;
       state_->fallback_tex_id[i] = tex.gpuResourceID;
+      state_->TrackResidency(tex);
+    }
+    for (unsigned i = 0; i < 32; ++i) {
+      state_->default_set0_ids[i] = state_->fallback_tex_id[0];
+      state_->default_set1_ids[i] = state_->fallback_tex_id[1];
+      state_->default_set2_ids[i] = state_->fallback_tex_id[2];
+      state_->default_set3_ids[i] = state_->default_sampler_id;
     }
 
     state_->render_mode = mode;
@@ -1919,9 +2270,11 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 
     const std::string dev_name = state_->device.name ? state_->device.name.UTF8String : "Apple GPU";
-    std::fprintf(stderr, "[ios_metal] Native Metal 3 backend READY on %s (argbufTier=%ld, msaa=%u, bc=%d)\n",
+    int has_rset = 0;
+    if (@available(iOS 18.0, *)) { has_rset = (state_->residency_set != nil) ? 1 : 0; }
+    std::fprintf(stderr, "[ios_metal] Native Metal 3 v13.5 FINAL READY on %s (argbufTier=%ld, msaa=%u, bc=%d, rset=%d, unret=%d, afbc=1)\n",
                  dev_name.c_str(), (long)state_->device.argumentBuffersSupport, state_->render_mode.msaa_samples,
-                 state_->supports_bc ? 1 : 0);
+                 state_->supports_bc ? 1 : 0, has_rset, state_->use_unretained_cb ? 1 : 0);
     evidence = fmt::format("{{\"backend\":\"Native/Metal3\",\"device_name\":\"{}\",\"msaa_samples\":{},"
                            "\"argument_buffers_tier\":{},\"readiness_criteria_met\":true}}",
                            JsonText(dev_name), state_->render_mode.msaa_samples,
@@ -1976,6 +2329,17 @@ bool Backend::Shutdown(std::string& evidence) {
   state_->ui_textures.clear();
   state_->pipelines.clear();
   state_->pipeline_set.Clear();
+  for (unsigned i = 0; i < 3; ++i) {
+    state_->ui_vbuf_ring[i] = nil;
+    state_->ui_ibuf_ring[i] = nil;
+  }
+  if (@available(iOS 18.0, *)) {
+    if (state_->residency_set) {
+      if (state_->queue) [state_->queue removeResidencySet:state_->residency_set];
+      state_->residency_set = nil;
+    }
+  }
+  state_->residency_dirty = false;
   state_->fx_scaler = nil;
   state_->fx_input = nil;
   state_->fx_output = nil;
@@ -2256,7 +2620,7 @@ bool Backend::AttachWindow(const platform::NativeWindow& window, std::string& ev
   if (!layer) return MetalError(evidence, "native-metal-layer-null");
   layer.device = s.device;
   layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-  layer.framebufferOnly = NO;  // Allows UI / capture readbacks safely
+  layer.framebufferOnly = YES;  // Enables Apple A19 hardware AFBC lossless compression!
   layer.maximumDrawableCount = 3;
   layer.presentsWithTransaction = NO;
   layer.allowsNextDrawableTimeout = NO;
@@ -2264,6 +2628,13 @@ bool Backend::AttachWindow(const platform::NativeWindow& window, std::string& ev
   s.window = window;
   s.metal_layer = layer;
   s.present_mode = mode;
+  {
+    std::lock_guard lk(g_ios_toggle_mtx);
+    InitIosTogglesLocked();
+    g_ios_active_metal_layer = layer;
+  }
+  ApplyMetalHudLive(layer, naruto_ios_get_metal_hud_enabled() != 0);
+  ApplyFpsMeterLive(naruto_ios_get_fps_meter_enabled() != 0);
   uint32_t w = 0, h = 0;
   if (platform::ClientSize(window, w, h)) {
     s.swap_w = w;
@@ -2282,6 +2653,10 @@ bool Backend::DetachWindow(std::string& evidence) {
   if (!s.ready || s.owner_thread != rex::thread::current_thread_system_id())
     return MetalError(evidence, "native-detach-owner");
   if (!WaitIdle(evidence)) return false;
+  {
+    std::lock_guard lk(g_ios_toggle_mtx);
+    if (g_ios_active_metal_layer == s.metal_layer) g_ios_active_metal_layer = nil;
+  }
   s.metal_layer = nil;
   s.window = {};
   s.stages = {};
@@ -2469,6 +2844,16 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
     id<MTLTexture> back_tex = drawable.texture;
     dw = uint32_t(back_tex.width);
     dh = uint32_t(back_tex.height);
+    id<MTLTexture> render_tex = back_tex;
+    if (capture) {
+      MTLTextureDescriptor* cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                    width:dw height:dh mipmapped:NO];
+      cd.storageMode = MTLStorageModePrivate;
+      cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+      id<MTLTexture> cap_tex = [s.device newTextureWithDescriptor:cd];
+      if (!cap_tex) return MetalError(evidence, "native-present-capture-tex");
+      render_tex = cap_tex;
+    }
 
     // Recompute cached gamma ramp only when dirty
     if (s.gamma_ramp_dirty || std::fabs(s.cached_ramp_brightness - s.present_mode.brightness) > 1e-5f) {
@@ -2495,11 +2880,7 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
     id<MTLCommandBuffer> cb = [s.queue commandBuffer];
     if (!cb) return MetalError(evidence, "native-metal-present-cb");
 
-    static int want_metalfx = -1;
-    if (want_metalfx < 0) {
-      const char* v = std::getenv("NARUTO_IOS_METALFX");
-      want_metalfx = (v && v[0] == '1') ? 1 : 0;
-    }
+    const bool want_metalfx = (naruto_ios_get_metalfx_enabled() != 0);
     const bool use_fx = want_metalfx && (stage.width < vw || stage.height < vh) &&
                         s.EnsureMetalFx(stage.width, stage.height, vw, vh);
 
@@ -2532,7 +2913,7 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
 
       // Pass 3: Letterbox blit onto drawable
       MTLRenderPassDescriptor* rp3 = [MTLRenderPassDescriptor renderPassDescriptor];
-      rp3.colorAttachments[0].texture = back_tex;
+      rp3.colorAttachments[0].texture = render_tex;
       rp3.colorAttachments[0].loadAction = MTLLoadActionDontCare;
       rp3.colorAttachments[0].storeAction = MTLStoreActionStore;
       id<MTLRenderCommandEncoder> e3 = [cb renderCommandEncoderWithDescriptor:rp3];
@@ -2546,7 +2927,7 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
     } else {
       // Single-pass gamma + bilinear scale + letterbox bars directly into drawable!
       MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-      rp.colorAttachments[0].texture = back_tex;
+      rp.colorAttachments[0].texture = render_tex;
       rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
       rp.colorAttachments[0].storeAction = MTLStoreActionStore;
       id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
@@ -2561,7 +2942,7 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
     }
 
     const bool ui = s.UiFrameVisible();
-    if (ui && !s.DrawUi(cb, back_tex, dw, dh, evidence)) return false;
+    if (ui && !s.DrawUi(cb, render_tex, dw, dh, evidence)) return false;
 
     id<MTLBuffer> readback_buf = nil;
     const size_t readback_bytes = size_t(dw) * dh * 4;
@@ -2569,7 +2950,7 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
       readback_buf = [s.device newBufferWithLength:readback_bytes options:MTLResourceStorageModeShared];
       if (!readback_buf) return MetalError(evidence, "native-present-readback");
       id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-      [blit copyFromTexture:back_tex
+      [blit copyFromTexture:render_tex
                 sourceSlice:0 sourceLevel:0
                sourceOrigin:MTLOriginMake(0, 0, 0)
                  sourceSize:MTLSizeMake(dw, dh, 1)
@@ -2578,6 +2959,19 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
      destinationBytesPerRow:dw * 4u
    destinationBytesPerImage:readback_bytes];
       [blit endEncoding];
+      // Blit captured frame onto framebufferOnly drawable via shader pass
+      MTLRenderPassDescriptor* rp_cap = [MTLRenderPassDescriptor renderPassDescriptor];
+      rp_cap.colorAttachments[0].texture = back_tex;
+      rp_cap.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+      rp_cap.colorAttachments[0].storeAction = MTLStoreActionStore;
+      PresentParams cap_pp{{0.0f, 0.0f}, {1.0f, 1.0f}, {dw, dh}, {float(dw), float(dh)}};
+      id<MTLRenderCommandEncoder> enc_cap = [cb renderCommandEncoderWithDescriptor:rp_cap];
+      [enc_cap setRenderPipelineState:s.pso_present_blit];
+      [enc_cap setViewport:{0.0, 0.0, double(dw), double(dh), 0.0, 1.0}];
+      [enc_cap setFragmentTexture:render_tex atIndex:0];
+      [enc_cap setFragmentBytes:&cap_pp length:sizeof(cap_pp) atIndex:1];
+      [enc_cap drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [enc_cap endEncoding];
     }
 
     [cb presentDrawable:drawable];
@@ -2668,6 +3062,8 @@ bool Backend::ReleaseTexture(uint32_t key, std::string& evidence) {
       state_->retired_textures.push_back(std::move(it->second));
       ++state_->textures_retired;
     } else {
+      state_->UntrackResidency(it->second.texture);
+      state_->UntrackSwizzleViews(it->second.views);
       ++state_->textures_released;
     }
     state_->textures.erase(it);
@@ -2684,6 +3080,8 @@ bool Backend::ReleaseSampled(uint32_t address, std::string& evidence) {
       state_->retired_sampled.push_back(std::move(it->second));
       ++state_->sampled_retired;
     } else {
+      state_->UntrackResidency(it->second.texture);
+      state_->UntrackSwizzleViews(it->second.views);
       ++state_->sampled_released;
     }
     state_->sampled.erase(it);
@@ -2714,9 +3112,14 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
     auto& dest = s.textures[request.dest_key];
     if (!dest.texture || dest.width != host.dest_width || dest.height != host.dest_height ||
         dest.depth != depth || (sampled && !dest.render_target)) {
-      if (dest.texture && s.InFlight(dest.last_use)) {
-        s.retired_textures.push_back(std::move(dest));
-        ++s.textures_retired;
+      if (dest.texture) {
+        if (s.InFlight(dest.last_use)) {
+          s.retired_textures.push_back(std::move(dest));
+          ++s.textures_retired;
+        } else {
+          s.UntrackResidency(dest.texture);
+          s.UntrackSwizzleViews(dest.views);
+        }
       }
       dest = State::Texture{};
       MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
@@ -2726,6 +3129,7 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
       d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
       dest.texture = [s.device newTextureWithDescriptor:d];
       if (!dest.texture) return MetalError(evidence, "native-resolve-destination-create");
+      s.TrackResidency(dest.texture);
       dest.width = host.dest_width;
       dest.height = host.dest_height;
       dest.depth = depth;
@@ -2918,9 +3322,14 @@ bool Backend::UploadSampled(const DrawTexture& t, std::string& evidence) {
   @autoreleasepool {
     const bool busy = !recreate && (s.InFlight(entry.last_use) || (s.batch_open && entry.last_use == s.batch.sequence));
     if (recreate || busy) {
-      if (entry.texture && (s.InFlight(entry.last_use) || (s.batch_open && entry.last_use == s.batch.sequence))) {
-        s.retired_sampled.push_back(std::move(entry));
-        ++s.sampled_retired;
+      if (entry.texture) {
+        if (s.InFlight(entry.last_use) || (s.batch_open && entry.last_use == s.batch.sequence)) {
+          s.retired_sampled.push_back(std::move(entry));
+          ++s.sampled_retired;
+        } else {
+          s.UntrackResidency(entry.texture);
+          s.UntrackSwizzleViews(entry.views);
+        }
       }
       entry = State::Sampled{};
       profile::Timer create_time(profile::kEngineTextureCreate);
@@ -2938,6 +3347,7 @@ bool Backend::UploadSampled(const DrawTexture& t, std::string& evidence) {
         s.sampled.erase(t.key);
         return MetalError(evidence, "native-metal-texture-create");
       }
+      s.TrackResidency(entry.texture);
       entry.format = t.format;
       entry.width = t.width;
       entry.height = t.height;
@@ -3066,10 +3476,15 @@ bool Backend::UploadBuffer(const BufferUpload& u, std::string& evidence) {
         b.ring.push_back({b.buffer, b.last_use});
         b.buffer = fresh;
       } else {
-        // All 4 ring slots busy: copy via fresh buffer & retire old one
+        // All 4 ring slots busy: copy via fresh buffer & safely retire old one until GPU finishes
         id<MTLBuffer> fresh = [s.device newBufferWithLength:u.bytes options:MTLResourceStorageModeShared];
         if (!fresh) return MetalError(evidence, "native-metal-buffer-spill-create");
-        if (s.batch_open) s.batch.retained_objs.push_back(b.buffer);
+        State::Buffer retired;
+        retired.buffer = b.buffer;
+        retired.bytes = b.bytes;
+        retired.last_use = b.last_use;
+        s.retired_buffers.push_back(std::move(retired));
+        ++s.buffers_retired;
         b.buffer = fresh;
       }
       std::memcpy([b.buffer contents], u.ranges[0].second.data(), u.bytes);
@@ -3252,86 +3667,102 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
   if (!s.OpenBatch(reason)) return MetalError(evidence, reason);
   s.EndBlitEncoder();
 
-  @autoreleasepool {
+  {
     // Prepare shared constants + collect texture/sampler bindings for Tier 2 Argument Buffers
     auto shared = r.shared_constants;
-    std::fill(shared.begin(), shared.begin() + 256, 0);
-    std::fill(shared.begin() + 288, shared.begin() + 320, 0);
+    std::memset(shared.data(), 0, 256);
+    std::memset(shared.data() + 288, 0, 32);
     const auto& scale = s.render_mode.scale;
     const float inv_scale[2]{1.0f / scale.x, 1.0f / scale.y};
     std::memcpy(shared.data() + 280, inv_scale, 8);
 
-    std::array<MTLResourceID, 32> set0_ids, set2_ids, set3_ids;
-    for (unsigned i = 0; i < 32; ++i) {
-      set0_ids[i] = s.fallback_tex_id[0];
-      set2_ids[i] = s.fallback_tex_id[2];
-      set3_ids[i] = s.default_sampler_id;
-    }
-    uint32_t mask2d = 0, maskCube = 0, maskSmp = 0;
-    std::array<id<MTLTexture>, 24> bound_textures{};
+    bool use_rset = false;
+    if (@available(iOS 18.0, *)) { use_rset = (s.residency_set != nil); }
+    std::array<__unsafe_unretained id<MTLTexture>, 24> bound_textures{};
     uint32_t bound_tex_count = 0;
-
-    for (const auto& t : r.textures) {
-      if (t.reg >= 20) return MetalError(evidence, "native-draw-texture-register");
-      id<MTLTexture> view = nil;
-      if (t.resolved) {
-        auto it = s.textures.find(t.key);
-        if (it == s.textures.end() || !it->second.content_defined || !it->second.texture)
-          return MetalError(evidence, "native-draw-resolve-texture-undefined");
-        view = it->second.views.Get(it->second.texture, t.component_mapping);
-        it->second.last_use = s.batch.sequence;
-      } else {
-        auto it = s.sampled.find(t.key);
-        if (it == s.sampled.end() || it->second.version < t.version || !it->second.texture)
-          return MetalError(evidence, "native-draw-sampled-copy-stale");
-        view = it->second.views.Get(it->second.texture, t.component_mapping);
-        it->second.last_use = s.batch.sequence;
-      }
-      const uint32_t slot = t.reg + 1u;
-      if (t.cube) {
-        set2_ids[slot] = view.gpuResourceID;
-        maskCube |= (1u << slot);
-      } else {
-        set0_ids[slot] = view.gpuResourceID;
-        mask2d |= (1u << slot);
-      }
-      if (bound_tex_count < bound_textures.size()) bound_textures[bound_tex_count++] = view;
-
-      id<MTLSamplerState> smp = s.GetSampler(t);
-      set3_ids[slot] = smp.gpuResourceID;
-      maskSmp |= (1u << slot);
-
-      const uint32_t img_off = (t.reg < 16) ? ((t.cube ? 128u : 0u) + t.reg * 4u) : (288u + (t.reg - 16u) * 4u);
-      const uint32_t smp_off = (t.reg < 16) ? (192u + t.reg * 4u) : (304u + (t.reg - 16u) * 4u);
-      std::memcpy(shared.data() + img_off, &slot, 4);
-      std::memcpy(shared.data() + smp_off, &slot, 4);
-    }
-
-    // Lookup or allocate Argument Buffer group (4 x 256B = 1024B) inside current batch upload page
-    ArgGroupKey arg_key;
-    arg_key.words[0] = uint64_t(mask2d) | (uint64_t(maskCube) << 32);
-    arg_key.words[1] = uint64_t(maskSmp);
-    arg_key.count = 2;
-    for (uint32_t m = mask2d; m; m &= m - 1) arg_key.words[arg_key.count++] = set0_ids[std::countr_zero(m)]._impl;
-    for (uint32_t m = maskCube; m; m &= m - 1) arg_key.words[arg_key.count++] = set2_ids[std::countr_zero(m)]._impl;
-    for (uint32_t m = maskSmp; m; m &= m - 1) arg_key.words[arg_key.count++] = set3_ids[std::countr_zero(m)]._impl;
-
     ArgGroupSlice arg_slice;
-    if (auto it = s.batch.arg_groups.find(arg_key); it != s.batch.arg_groups.end()) {
-      arg_slice = it->second;
+
+    if (r.textures.empty()) {
+      if (!s.batch.has_default_arg_slice) {
+        State::UploadPage* apage = nullptr;
+        size_t aoff = 0;
+        if (!s.Upload(1024, apage, aoff)) return MetalError(evidence, "native-metal-argbuf-upload");
+        std::memcpy(apage->mapped + aoff + 0,   s.default_set0_ids.data(), 256);
+        std::memcpy(apage->mapped + aoff + 256, s.default_set1_ids.data(), 256);
+        std::memcpy(apage->mapped + aoff + 512, s.default_set2_ids.data(), 256);
+        std::memcpy(apage->mapped + aoff + 768, s.default_set3_ids.data(), 256);
+        s.batch.default_arg_slice.buffer = apage->buffer;
+        for (unsigned i = 0; i < 4; ++i) s.batch.default_arg_slice.offsets[i] = aoff + i * 256;
+        s.batch.has_default_arg_slice = true;
+      }
+      arg_slice = s.batch.default_arg_slice;
     } else {
-      State::UploadPage* apage = nullptr;
-      size_t aoff = 0;
-      if (!s.Upload(1024, apage, aoff)) return MetalError(evidence, "native-metal-argbuf-upload");
-      std::memcpy(apage->mapped + aoff + 0, set0_ids.data(), 256);
-      // Set 1 (3D textures): fill with 3D fallback ID
-      MTLResourceID* set1_dst = reinterpret_cast<MTLResourceID*>(apage->mapped + aoff + 256);
-      for (unsigned i = 0; i < 32; ++i) set1_dst[i] = s.fallback_tex_id[1];
-      std::memcpy(apage->mapped + aoff + 512, set2_ids.data(), 256);
-      std::memcpy(apage->mapped + aoff + 768, set3_ids.data(), 256);
-      arg_slice.buffer = apage->buffer;
-      for (unsigned i = 0; i < 4; ++i) arg_slice.offsets[i] = aoff + i * 256;
-      s.batch.arg_groups.emplace(arg_key, arg_slice);
+      auto set0_ids = s.default_set0_ids;
+      auto set2_ids = s.default_set2_ids;
+      auto set3_ids = s.default_set3_ids;
+      uint32_t mask2d = 0, maskCube = 0, maskSmp = 0;
+
+      for (const auto& t : r.textures) {
+        if (t.reg >= 20) return MetalError(evidence, "native-draw-texture-register");
+        __unsafe_unretained id<MTLTexture> view = nil;
+        bool view_created = false;
+        if (t.resolved) {
+          auto it = s.textures.find(t.key);
+          if (it == s.textures.end() || !it->second.content_defined || !it->second.texture)
+            return MetalError(evidence, "native-draw-resolve-texture-undefined");
+          view = it->second.views.Get(it->second.texture, t.component_mapping, &view_created);
+          it->second.last_use = s.batch.sequence;
+        } else {
+          auto it = s.sampled.find(t.key);
+          if (it == s.sampled.end() || it->second.version < t.version || !it->second.texture)
+            return MetalError(evidence, "native-draw-sampled-copy-stale");
+          view = it->second.views.Get(it->second.texture, t.component_mapping, &view_created);
+          it->second.last_use = s.batch.sequence;
+        }
+        if (view_created) s.TrackResidency(view);
+        const uint32_t slot = t.reg + 1u;
+        if (t.cube) {
+          set2_ids[slot] = view.gpuResourceID;
+          maskCube |= (1u << slot);
+        } else {
+          set0_ids[slot] = view.gpuResourceID;
+          mask2d |= (1u << slot);
+        }
+        if (!use_rset && bound_tex_count < bound_textures.size()) bound_textures[bound_tex_count++] = view;
+
+        __unsafe_unretained id<MTLSamplerState> smp = s.GetSampler(t);
+        set3_ids[slot] = smp.gpuResourceID;
+        maskSmp |= (1u << slot);
+
+        const uint32_t img_off = (t.reg < 16) ? ((t.cube ? 128u : 0u) + t.reg * 4u) : (288u + (t.reg - 16u) * 4u);
+        const uint32_t smp_off = (t.reg < 16) ? (192u + t.reg * 4u) : (304u + (t.reg - 16u) * 4u);
+        std::memcpy(shared.data() + img_off, &slot, 4);
+        std::memcpy(shared.data() + smp_off, &slot, 4);
+      }
+
+      // Lookup or allocate Argument Buffer group (4 x 256B = 1024B) inside current batch upload page
+      ArgGroupKey arg_key;
+      arg_key.words[0] = uint64_t(mask2d) | (uint64_t(maskCube) << 32);
+      arg_key.words[1] = uint64_t(maskSmp);
+      arg_key.count = 2;
+      for (uint32_t m = mask2d; m; m &= m - 1) arg_key.words[arg_key.count++] = set0_ids[std::countr_zero(m)]._impl;
+      for (uint32_t m = maskCube; m; m &= m - 1) arg_key.words[arg_key.count++] = set2_ids[std::countr_zero(m)]._impl;
+      for (uint32_t m = maskSmp; m; m &= m - 1) arg_key.words[arg_key.count++] = set3_ids[std::countr_zero(m)]._impl;
+
+      if (auto it = s.batch.arg_groups.find(arg_key); it != s.batch.arg_groups.end()) {
+        arg_slice = it->second;
+      } else {
+        State::UploadPage* apage = nullptr;
+        size_t aoff = 0;
+        if (!s.Upload(1024, apage, aoff)) return MetalError(evidence, "native-metal-argbuf-upload");
+        std::memcpy(apage->mapped + aoff + 0,   set0_ids.data(), 256);
+        std::memcpy(apage->mapped + aoff + 256, s.default_set1_ids.data(), 256);
+        std::memcpy(apage->mapped + aoff + 512, set2_ids.data(), 256);
+        std::memcpy(apage->mapped + aoff + 768, set3_ids.data(), 256);
+        arg_slice.buffer = apage->buffer;
+        for (unsigned i = 0; i < 4; ++i) arg_slice.offsets[i] = aoff + i * 256;
+        s.batch.arg_groups.emplace(arg_key, arg_slice);
+      }
     }
 
     // Allocate constants + inline vertex/index data in one contiguous UMA slice
@@ -3368,7 +3799,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
     s.batch.ps_version = r.ps_constants_version;
     const uint64_t push_constants[3]{s.batch.vs_constants, s.batch.ps_constants, gpu_base + sh_at};
 
-    std::array<id<MTLBuffer>, 8> streams{};
+    std::array<__unsafe_unretained id<MTLBuffer>, 8> streams{};
     std::array<NSUInteger, 8> stream_offsets{}, stream_strides{};
     for (size_t i = 0; i < r.streams.size(); ++i) {
       const auto& st = r.streams[i];
@@ -3388,7 +3819,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       }
     }
 
-    id<MTLBuffer> idx_buf = page->buffer;
+    __unsafe_unretained id<MTLBuffer> idx_buf = page->buffer;
     NSUInteger idx_off = base + idx_at;
     if (r.index_key) {
       auto it = s.buffers.find(r.index_key);
@@ -3418,6 +3849,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
     }
 
     if (!s.batch.draw_pass_active) {
+      @autoreleasepool {
       MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
       if (color) {
         rp.colorAttachments[0].texture = color->texture;
@@ -3454,24 +3886,29 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       s.batch.draw_color_surf = color;
       s.batch.draw_depth_surf = depth;
       s.batch.bindings_valid = false;
+      s.batch.bound_stream_count = 0;
       ++s.prof_rp;
       ++s.total_passes;
-      // Make fallback textures resident once per pass
-      for (unsigned fi = 0; fi < 3; ++fi) s.UseResourceInPass(s.fallback_tex[fi], MTLResourceUsageRead);
+      if (!use_rset) {
+        for (unsigned fi = 0; fi < 3; ++fi) s.UseResourceInPass(s.fallback_tex[fi], MTLResourceUsageRead);
+      }
+      } // @autoreleasepool
     }
 
     if (color) color->last_use = s.batch.sequence;
     if (depth) depth->last_use = s.batch.sequence;
 
-    // Make indirect resources (GPU-address constant pages + argument-buffer textures) resident!
-    for (const auto& up : s.batch.pages) {
-      s.UseResourceInPass(up.buffer, MTLResourceUsageRead);
-    }
-    for (uint32_t ti = 0; ti < bound_tex_count; ++ti) {
-      s.UseResourceInPass(bound_textures[ti], MTLResourceUsageRead);
+    // With iOS 18+ MTLResidencySet attached to queue, all indirect pages/textures are resident automatically!
+    if (!use_rset) {
+      for (const auto& up : s.batch.pages) {
+        s.UseResourceInPass(up.buffer, MTLResourceUsageRead);
+      }
+      for (uint32_t ti = 0; ti < bound_tex_count; ++ti) {
+        s.UseResourceInPass(bound_textures[ti], MTLResourceUsageRead);
+      }
     }
 
-    id<MTLRenderCommandEncoder> enc = s.batch.render_enc;
+    __unsafe_unretained id<MTLRenderCommandEncoder> enc = s.batch.render_enc;
     auto* p = static_cast<MetalPipelineObj*>(pipeline.get());
     auto& b = s.batch;
     const bool valid = b.bindings_valid;
@@ -3527,16 +3964,26 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
         b.bound_stencil = r.stencil_ref;
       }
 
-      // Bind Argument Buffers 0..3 (separate VS & FS caches so depth_only never skips FS)
+      // Bind Argument Buffers 0..3 using fast set*BufferOffset when staying in the same UploadPage
       const void* abuf_ptr = (__bridge const void*)arg_slice.buffer;
+      const bool vs_same_buf = valid && (b.bound_vs_arg_buf == abuf_ptr);
+      const bool fs_same_buf = valid && (b.bound_fs_arg_buf == abuf_ptr);
       for (unsigned ai = 0; ai < 4; ++ai) {
-        if (!valid || b.bound_vs_arg_buf != abuf_ptr || b.bound_vs_arg_off[ai] != arg_slice.offsets[ai]) {
+        if (!vs_same_buf) {
           [enc setVertexBuffer:arg_slice.buffer offset:arg_slice.offsets[ai] atIndex:ai];
           b.bound_vs_arg_off[ai] = arg_slice.offsets[ai];
+        } else if (b.bound_vs_arg_off[ai] != arg_slice.offsets[ai]) {
+          [enc setVertexBufferOffset:arg_slice.offsets[ai] atIndex:ai];
+          b.bound_vs_arg_off[ai] = arg_slice.offsets[ai];
         }
-        if (!p->depth_only && (!valid || b.bound_fs_arg_buf != abuf_ptr || b.bound_fs_arg_off[ai] != arg_slice.offsets[ai])) {
-          [enc setFragmentBuffer:arg_slice.buffer offset:arg_slice.offsets[ai] atIndex:ai];
-          b.bound_fs_arg_off[ai] = arg_slice.offsets[ai];
+        if (!p->depth_only) {
+          if (!fs_same_buf) {
+            [enc setFragmentBuffer:arg_slice.buffer offset:arg_slice.offsets[ai] atIndex:ai];
+            b.bound_fs_arg_off[ai] = arg_slice.offsets[ai];
+          } else if (b.bound_fs_arg_off[ai] != arg_slice.offsets[ai]) {
+            [enc setFragmentBufferOffset:arg_slice.offsets[ai] atIndex:ai];
+            b.bound_fs_arg_off[ai] = arg_slice.offsets[ai];
+          }
         }
       }
       b.bound_vs_arg_buf = abuf_ptr;
@@ -3548,19 +3995,25 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
         [enc setFragmentBytes:push_constants length:24 atIndex:4];
       }
 
-      // Bind Vertex Streams at buffer(8..15) with Metal 3 dynamic attributeStride
+      // Bind Vertex Streams at buffer(8..15) with Metal 3 dynamic attributeStride + fast offset updates
       for (size_t i = 0; i < r.streams.size(); ++i) {
         const void* sp = (__bridge const void*)streams[i];
-        if (!valid || i >= b.bound_stream_count || b.bound_streams[i] != sp ||
-            b.bound_offsets[i] != stream_offsets[i] || b.bound_strides[i] != stream_strides[i]) {
+        if (!valid || i >= b.bound_stream_count || b.bound_streams[i] != sp) {
           [enc setVertexBuffer:streams[i] offset:stream_offsets[i]
                attributeStride:stream_strides[i] atIndex:(8u + i)];
           b.bound_streams[i] = sp;
           b.bound_offsets[i] = stream_offsets[i];
           b.bound_strides[i] = stream_strides[i];
+        } else if (b.bound_offsets[i] != stream_offsets[i] || b.bound_strides[i] != stream_strides[i]) {
+          [enc setVertexBufferOffset:stream_offsets[i]
+                     attributeStride:stream_strides[i] atIndex:(8u + i)];
+          b.bound_offsets[i] = stream_offsets[i];
+          b.bound_strides[i] = stream_strides[i];
         }
       }
-      b.bound_stream_count = uint32_t(r.streams.size());
+      if (uint32_t(r.streams.size()) > b.bound_stream_count) {
+        b.bound_stream_count = uint32_t(r.streams.size());
+      }
 
       const MTLPrimitiveType prim = (r.topology == Topology::kTriangleStrip)
           ? MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle;

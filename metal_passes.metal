@@ -25,8 +25,8 @@ vertex FullscreenOut naruto_clear_vs(uint vid [[vertex_id]], constant ClearDepth
     return out;
 }
 
-fragment float4 naruto_clear_color_ps(constant float4& color [[buffer(0)]]) {
-    return color;
+fragment half4 naruto_clear_color_ps(constant float4& color [[buffer(0)]]) {
+    return half4(color);
 }
 
 struct PresentParams {
@@ -36,59 +36,59 @@ struct PresentParams {
     float2 extent;
 };
 
-static inline float3 apply_gamma_ramp(float3 rgb, constant uint4* ramp) {
-    uint3 idx = uint3(rint(saturate(rgb) * 255.0f));
-    return float3(float(ramp[idx.x].x), float(ramp[idx.y].y), float(ramp[idx.z].z)) * (1.0f / 1023.0f);
+static inline half3 apply_gamma_ramp(half3 rgb, constant uint4* ramp) {
+    uint3 idx = uint3(rint(saturate(rgb) * half(255.0h)));
+    return half3(half(ramp[idx.x].x), half(ramp[idx.y].y), half(ramp[idx.z].z)) * half(1.0h / 1023.0h);
 }
 
-fragment float4 naruto_present_ps(
+fragment half4 naruto_present_ps(
     FullscreenOut in [[stage_in]],
-    texture2d<float> source [[texture(0)]],
+    texture2d<half> source [[texture(0)]],
     constant uint4* ramp [[buffer(0)]],
     constant PresentParams& p [[buffer(1)]])
 {
     float2 rel = in.position.xy - p.origin;
     if (rel.x < 0.0f || rel.y < 0.0f || rel.x >= p.extent.x || rel.y >= p.extent.y) {
-        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+        return half4(0.0h, 0.0h, 0.0h, 1.0h);
     }
     float2 src = rel * p.scale - 0.5f;
     float2 base = floor(src);
-    float2 f = src - base;
+    half2 f = half2(src - base);
     int2 maxC = int2(p.size) - int2(1, 1);
     int2 c0 = clamp(int2(base), int2(0, 0), maxC);
     int2 c1 = clamp(int2(base) + int2(1, 1), int2(0, 0), maxC);
 
-    float3 s00 = apply_gamma_ramp(source.read(uint2(c0.x, c0.y), 0).rgb, ramp);
-    float3 s10 = apply_gamma_ramp(source.read(uint2(c1.x, c0.y), 0).rgb, ramp);
-    float3 s01 = apply_gamma_ramp(source.read(uint2(c0.x, c1.y), 0).rgb, ramp);
-    float3 s11 = apply_gamma_ramp(source.read(uint2(c1.x, c1.y), 0).rgb, ramp);
-    float3 top = mix(s00, s10, f.x);
-    float3 bot = mix(s01, s11, f.x);
-    return float4(mix(top, bot, f.y), 1.0f);
+    half3 s00 = apply_gamma_ramp(source.read(uint2(c0.x, c0.y), 0).rgb, ramp);
+    half3 s10 = apply_gamma_ramp(source.read(uint2(c1.x, c0.y), 0).rgb, ramp);
+    half3 s01 = apply_gamma_ramp(source.read(uint2(c0.x, c1.y), 0).rgb, ramp);
+    half3 s11 = apply_gamma_ramp(source.read(uint2(c1.x, c1.y), 0).rgb, ramp);
+    half3 top = mix(s00, s10, f.x);
+    half3 bot = mix(s01, s11, f.x);
+    return half4(mix(top, bot, f.y), 1.0h);
 }
 
-fragment float4 naruto_present_gamma_ps(
+fragment half4 naruto_present_gamma_ps(
     FullscreenOut in [[stage_in]],
-    texture2d<float> source [[texture(0)]],
+    texture2d<half> source [[texture(0)]],
     constant uint4* ramp [[buffer(0)]])
 {
     uint2 coord = uint2(in.position.xy);
-    float3 rgb = apply_gamma_ramp(source.read(coord, 0).rgb, ramp);
-    return float4(rgb, 1.0f);
+    half3 rgb = apply_gamma_ramp(source.read(coord, 0).rgb, ramp);
+    return half4(rgb, 1.0h);
 }
 
-fragment float4 naruto_present_blit_ps(
+fragment half4 naruto_present_blit_ps(
     FullscreenOut in [[stage_in]],
-    texture2d<float> source [[texture(0)]],
+    texture2d<half> source [[texture(0)]],
     constant PresentParams& p [[buffer(1)]])
 {
     float2 rel = in.position.xy - p.origin;
     if (rel.x < 0.0f || rel.y < 0.0f || rel.x >= p.extent.x || rel.y >= p.extent.y) {
-        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+        return half4(0.0h, 0.0h, 0.0h, 1.0h);
     }
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 uv = rel / p.extent;
-    return float4(source.sample(s, uv).rgb, 1.0f);
+    return half4(source.sample(s, uv).rgb, 1.0h);
 }
 
 struct ResolveParams {
@@ -119,32 +119,32 @@ fragment float naruto_depth_resolve_single_ps(
     return source.read(uint2(in.position.xy), 0);
 }
 
-fragment float4 naruto_sample_resolve_ps(
+fragment half4 naruto_sample_resolve_ps(
     FullscreenOut in [[stage_in]],
-    texture2d_ms<float> source [[texture(0)]],
+    texture2d_ms<half> source [[texture(0)]],
     constant ResolveParams& p [[buffer(0)]])
 {
     uint2 coord = uint2(in.position.xy);
     if (p.sample_index >= 0) {
         return source.read(coord, uint(p.sample_index));
     }
-    float4 sum = source.read(coord, 0);
+    half4 sum = source.read(coord, 0);
     for (uint i = 1; i < p.samples; ++i) {
         sum += source.read(coord, i);
     }
-    return sum / float(max(p.samples, 1u));
+    return sum / half(max(p.samples, 1u));
 }
 
 struct UiVertexIn {
     float2 pos   [[attribute(0)]];
     float2 uv    [[attribute(1)]];
-    float4 color [[attribute(2)]];
+    half4  color [[attribute(2)]];
 };
 
 struct UiVarying {
     float4 position [[position]];
     float2 uv;
-    float4 color;
+    half4  color;
 };
 
 vertex UiVarying naruto_ui_vs(
@@ -160,9 +160,9 @@ vertex UiVarying naruto_ui_vs(
     return out;
 }
 
-fragment float4 naruto_ui_ps(
+fragment half4 naruto_ui_ps(
     UiVarying in [[stage_in]],
-    texture2d<float> tex [[texture(0)]],
+    texture2d<half> tex [[texture(0)]],
     sampler smp [[sampler(0)]])
 {
     return tex.sample(smp, in.uv) * in.color;

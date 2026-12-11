@@ -5104,14 +5104,265 @@ def hook_ios_metal_backend(root: Path, pc: Path):
             '    target_sources(narutorise PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/backend/metal/backend_metal.mm")\n'
             '    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/backend/metal/backend_metal.mm" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")\n'
             '    target_compile_definitions(narutorise PRIVATE NARUTORISE_NATIVE_METAL=1)\n'
-            '    target_link_libraries(narutorise PRIVATE "-framework Metal" "-framework MetalFX" "-framework QuartzCore" "-framework Foundation")\n'
+            '    target_link_libraries(narutorise PRIVATE "-framework Metal" "-framework MetalFX" "-framework QuartzCore" "-framework Foundation" "-framework UIKit")\n'
             'endif()\n'
         )
     patch_file(cmakelists, patch_cmake_metal, tag='METAL_CMAKE_V1', is_cmake=True)
 
 
+
+
+def patch_ios_menu_polish(pc: Path):
+    """Polishes the upstream RmlUi launcher menu for iPhone (Option 2, v13.2 FINAL):
+    - Safely hides the useless QUIT button (display:none in RML/RCSS, never removing DOM nodes so C++ GetElementById stays safe)
+    - Replaces desktop keyboard prompts (Enter Confirm / Arrows Navigate) and version badge (v0.4.0-beta)
+      while explicitly excluding key-binding/key-name mapping C++ files
+    - Uses a dedicated C++ raw-string tokenizer so multi-literal C++ files can NEVER be corrupted
+    - Never overrides `body` background-color so transparent HUD/toast overlays over 3D gameplay stay 100% transparent
+    """
+    app_dir = pc / 'app'
+    if not app_dir.is_dir():
+        return
+
+    discovered_quit_ids: set[str] = {
+        'quit', 'btn-quit', 'quit-btn', 'quit-button', 'quit_button', 'menu-quit', 'action-quit',
+    }
+    excluded_label_files = {
+        'key_names.cpp', 'key_names.h', 'key_bindings.cpp', 'key_bindings.h',
+        'controls_text.cpp', 'controls_text.h', 'shortcut.cpp', 'shortcut.h',
+        'pad_input.cpp', 'pad_input.h', 'input_gate.cpp', 'input_gate.h',
+    }
+    touched_files = 0
+
+    def _inject_display_none_on_quit_tags(text: str) -> tuple[str, bool]:
+        changed = False
+        tag_re = re.compile(r'<([a-zA-Z][a-zA-Z0-9_-]*)([^<>]{0,400})>')
+
+        def repl(m: re.Match) -> str:
+            nonlocal changed
+            tag, attrs = m.group(1), m.group(2)
+            if tag.lower() not in ('button', 'div', 'li', 'span', 'a', 'input'):
+                return m.group(0)
+            id_m = re.search(r'\bid\s*=\s*"([^"]*quit[^"]*)"', attrs, re.IGNORECASE)
+            act_m = re.search(r'\b(?:data-[a-z0-9_-]+|name|class)\s*=\s*"[^"]*\bquit\b[^"]*"', attrs, re.IGNORECASE)
+            if not (id_m or act_m):
+                return m.group(0)
+            if id_m:
+                discovered_quit_ids.add(id_m.group(1).strip())
+            if 'display: none' in attrs or 'display:none' in attrs:
+                return m.group(0)
+            changed = True
+            if re.search(r'\bstyle\s*=\s*"', attrs, re.IGNORECASE):
+                new_attrs = re.sub(
+                    r'(\bstyle\s*=\s*")',
+                    r'\1display: none; ',
+                    attrs,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+            else:
+                new_attrs = attrs + ' style="display: none;"'
+            return f'<{tag}{new_attrs}>'
+
+        out = tag_re.sub(repl, text)
+        return out, changed
+
+    def _replace_pc_hints_and_version(text: str, is_cpp: bool, filename: str) -> tuple[str, bool]:
+        changed = False
+        pairs = [
+            ('Enter Confirm', 'Tap / A Confirm'),
+            ('Arrows Navigate', 'Touch / Pad Navigate'),
+            ('v0.4.0-beta', 'A19 Metal 3 • iOS'),
+        ]
+        if is_cpp:
+            if filename.lower() not in excluded_label_files:
+                pairs.extend([
+                    ('"Enter"', '"Tap / A"'),
+                    ('"Arrows"', '"Touch / Pad"'),
+                    ('"Arrow Keys"', '"Touch / Pad"'),
+                ])
+        else:
+            pairs.extend([
+                ('>Enter<', '>Tap / A<'),
+                ('>Arrows<', '>Touch / Pad<'),
+                ('>QUIT<', '><'),
+                ('>Quit<', '><'),
+            ])
+        out = text
+        for old, new in pairs:
+            if old in out:
+                out = out.replace(old, new)
+                changed = True
+        return out, changed
+
+    def _build_ios_rcss(unit: str) -> str:
+        quit_selectors = ', '.join(f'#{qid}' for qid in sorted(discovered_quit_ids))
+        return (
+            '\n/* NARUTO_IOS_A19_MENU_THEME_V2 */\n'
+            f'{quit_selectors}, .quit, .btn-quit, .quit-button {{\n'
+            '  display: none;\n'
+            '}\n'
+            'button, .menu-button, .nav-button, .action-button, .primary-button {\n'
+            f'  min-height: 46{unit};\n'
+            f'  padding-top: 10{unit};\n'
+            f'  padding-bottom: 10{unit};\n'
+            f'  border-radius: 10{unit};\n'
+            '}\n'
+            'button:hover, button:focus, button:active, .menu-button:focus, .menu-button:hover {\n'
+            '  border-color: #ff962e;\n'
+            '}\n'
+        )
+
+    def _inject_rcss_into_cpp_raw_strings(text: str) -> tuple[str, bool]:
+        """Safely scans individual C++ raw string literals R"delim(...)delim" without ever spanning across literals."""
+        if 'NARUTO_IOS_A19_MENU_THEME_V2' in text:
+            return text, False
+        start_re = re.compile(r'R"([A-Za-z0-9_]{0,16})\(')
+        out_chunks: list[str] = []
+        pos = 0
+        changed = False
+        n = len(text)
+        while pos < n:
+            m = start_re.search(text, pos)
+            if not m:
+                out_chunks.append(text[pos:])
+                break
+            delim = m.group(1)
+            body_start = m.end()
+            close_tok = f'){delim}"'
+            close_idx = text.find(close_tok, body_start)
+            if close_idx == -1:
+                out_chunks.append(text[pos:])
+                break
+            body = text[body_start:close_idx]
+            looks_like_rcss = (
+                '{' in body and '}' in body
+                and any(k in body for k in ('font-family:', 'background-color:', 'border-radius:', 'padding-top:'))
+                and '<rml' not in body.lower()
+                and '<body' not in body.lower()
+            )
+            out_chunks.append(text[pos:body_start])
+            if looks_like_rcss and not changed:
+                unit = 'dp' if re.search(r'\b\d+dp\b', body) else 'px'
+                out_chunks.append(body + _build_ios_rcss(unit))
+                changed = True
+            else:
+                out_chunks.append(body)
+            out_chunks.append(close_tok)
+            pos = close_idx + len(close_tok)
+        return ''.join(out_chunks), changed
+
+    # 1. Process standalone .rml files under app/
+    for rml in sorted(app_dir.rglob('*.rml')):
+        if any(part in ('generated', 'third_party', 'thirdparty', '.git') for part in rml.parts):
+            continue
+        raw = rml.read_text(encoding='utf-8', errors='replace')
+        if 'NARUTO_IOS_A19_MENU_RML_V2' in raw:
+            continue
+        updated, c1 = _inject_display_none_on_quit_tags(raw)
+        updated, c2 = _replace_pc_hints_and_version(updated, is_cpp=False, filename=rml.name)
+        if c1 or c2:
+            rml.write_text('<!-- NARUTO_IOS_A19_MENU_RML_V2 -->\n' + updated, encoding='utf-8')
+            touched_files += 1
+            print(f'[PATCH][MENU][OK] {rml.relative_to(app_dir)} (quit_hide={c1}, labels={c2})', flush=True)
+
+    # 2. Process menu C++ / header files (embedded RML/RCSS, localization, hints, version)
+    menu_dir = app_dir / 'src/menu'
+    if menu_dir.is_dir():
+        for src in sorted(menu_dir.rglob('*')):
+            if not src.is_file() or src.suffix.lower() not in ('.cpp', '.h', '.hpp', '.inc'):
+                continue
+            raw = src.read_text(encoding='utf-8', errors='replace')
+            if 'NARUTO_IOS_A19_MENU_SRC_V2' in raw:
+                continue
+            updated, c1 = _inject_display_none_on_quit_tags(raw)
+            updated, c2 = _replace_pc_hints_and_version(updated, is_cpp=True, filename=src.name)
+            updated, c3 = _inject_rcss_into_cpp_raw_strings(updated)
+            if c1 or c2 or c3:
+                src.write_text('/* NARUTO_IOS_A19_MENU_SRC_V2 */\n' + updated, encoding='utf-8')
+                touched_files += 1
+                print(f'[PATCH][MENU][OK] {src.relative_to(app_dir)} (quit={c1}, labels={c2}, rcss={c3})', flush=True)
+
+    # 3. Process standalone .rcss files under app/
+    for rcss in sorted(app_dir.rglob('*.rcss')):
+        if any(part in ('generated', 'third_party', 'thirdparty', '.git') for part in rcss.parts):
+            continue
+        raw = rcss.read_text(encoding='utf-8', errors='replace')
+        if 'NARUTO_IOS_A19_MENU_THEME_V2' in raw:
+            continue
+        unit = 'dp' if re.search(r'\b\d+dp\b', raw) else 'px'
+        rcss.write_text(raw + _build_ios_rcss(unit), encoding='utf-8')
+        touched_files += 1
+        print(f'[PATCH][MENU][OK] {rcss.relative_to(app_dir)} (unit={unit})', flush=True)
+
+    print(f'[PATCH][MENU] iOS menu polish complete (touched {touched_files} file(s), quit_ids={sorted(discovered_quit_ids)})', flush=True)
+
+
+def patch_ios_native_settings(pc: Path):
+    """Adds live MetalFX, FPS Meter, and Metal Performance HUD toggles directly into
+    the game's native RmlUi SETTINGS -> DISPLAY tab (app/src/menu/settings.cpp)."""
+    target = pc / 'app/src/menu/settings.cpp'
+    if not target.is_file():
+        print('[PATCH][SKIP] app/src/menu/settings.cpp not found', flush=True)
+        return
+
+    anchor = '    toggle("fullscreen", TextId::FullscreenLabel, TextId::FullscreenDescription, &GameConfig::fullscreen, false);'
+
+    def transform(text: str) -> str:
+        if anchor not in text:
+            print('[PATCH][WARN] Anchor not found in settings.cpp (fullscreen toggle)', flush=True)
+            return text
+        hdr = (
+            '#if defined(__APPLE__)\n'
+            '#include <TargetConditionals.h>\n'
+            '#if TARGET_OS_IPHONE\n'
+            '#include <dlfcn.h>\n'
+            '#endif\n'
+            '#endif\n'
+        )
+        ios_rows = (
+            anchor + '\n'
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '    {\n'
+            '      auto ios_get = [](const char* sym, int def_val) -> int {\n'
+            '        using Fn = int (*)(void);\n'
+            '        if (auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, sym))) return fn();\n'
+            '        return def_val;\n'
+            '      };\n'
+            '      auto ios_set = [](const char* sym, int val) {\n'
+            '        using Fn = void (*)(int);\n'
+            '        if (auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, sym))) fn(val);\n'
+            '      };\n'
+            '      auto add_ios_toggle = [&](const char* id, const char* label, const char* desc,\n'
+            '                                const char* get_sym, const char* set_sym, int def_val, const char* section_title) {\n'
+            '        const bool on = ios_get(get_sym, def_val) != 0;\n'
+            '        PanelRow row{id, label, Bool(on), desc, false, false, {Text("off"), Text("on")}, on ? 1 : 0,\n'
+            '            [this, id, set_sym, ios_set](int value) {\n'
+            '              ios_set(set_sym, value != 0 ? 1 : 0);\n'
+            '              Redraw(id);\n'
+            '            }, {}};\n'
+            '        if (section_title) row.section = section_title;\n'
+            '        rows.push_back(std::move(row));\n'
+            '      };\n'
+            '      add_ios_toggle("ios_metalfx", "MetalFX Spatial Upscaling",\n'
+            '          "Apple MetalFX hardware spatial upscaler for sharper 3D output on iPhone.",\n'
+            '          "naruto_ios_get_metalfx_enabled", "naruto_ios_set_metalfx_enabled", 0, "Apple A19 / Metal 3");\n'
+            '      add_ios_toggle("ios_fps_meter", "FPS Meter",\n'
+            '          "Show or hide the compact bottom-center FPS counter overlay.",\n'
+            '          "naruto_ios_get_fps_meter_enabled", "naruto_ios_set_fps_meter_enabled", 1, nullptr);\n'
+            '      add_ios_toggle("ios_metal_hud", "Metal Performance HUD",\n'
+            '          "Show or hide Apple\'s native Metal Performance HUD in the top-right corner.",\n'
+            '          "naruto_ios_get_metal_hud_enabled", "naruto_ios_set_metal_hud_enabled", 0, nullptr);\n'
+            '    }\n'
+            '#endif'
+        )
+        return hdr + text.replace(anchor, ios_rows, 1)
+
+    patch_file(target, transform, tag='IOS_NATIVE_SETTINGS_V1')
+
+
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v13.0 NATIVE METAL 3 + METALFX + VPAD9 + VULKAN FALLBACK)...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v13.5 FINAL NATIVE METAL 3 + LIVE GFX/HUD SETTINGS + RESIDENCYSET + UNRET-CB + ZERO-ARC + AFBC + FP16 + VPAD11 + IOS MENU)...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)
@@ -5139,4 +5390,6 @@ def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
     hook_ios_vpad(root, pc)
     hook_ios_perf_hud(root, pc)
     hook_ios_metal_backend(root, pc)
+    patch_ios_menu_polish(pc)
+    patch_ios_native_settings(pc)
     return {'perf_counters_stubbed': perf_stubbed}
