@@ -20,7 +20,7 @@
 
 namespace {
 
-constexpr int kVPadConfigVersion = 5;
+constexpr int kVPadConfigVersion = 7;
 
 enum VPadControlId {
     VPAD_CTL_LSTICK = 0,
@@ -83,8 +83,8 @@ struct VPadItemConfig {
     CGFloat itemAlpha;
     bool hidden;
     bool locked;
-    bool toggleMode; // Hybrid Tap/Hold when true (quick tap latches, hold >= 240ms releases on lift)
-    int shape;       // 0 = circle/capsule, 1 = rounded rect
+    bool toggleMode; // Hybrid Tap/Hold when true (quick tap <240ms latches, hold >=240ms releases on lift)
+    int shape;       // 0 = circle/capsule/cross, 1 = rounded rect
     int accentHue;   // 0 = orange, 1 = cyan, 2 = crimson, 3 = emerald, 4 = gold, 5 = slate
     int action;      // VPadActionKind
 };
@@ -100,7 +100,7 @@ struct VPadProfile {
     bool autoCenterStick = true;
     bool hapticsEnabled = true;
     bool cameraSwipeEnabled = true;
-    CGFloat masterOpacity = 0.68;
+    CGFloat masterOpacity = 0.72;
     CGFloat stickDeadzone = 0.07;
     VPadItemConfig items[VPAD_CTL_COUNT];
 };
@@ -154,73 +154,70 @@ static int defaultActionFor(int idx) {
 
 static int defaultShapeFor(int idx) {
     switch (idx) {
-        case VPAD_CTL_LSTICK:
-        case VPAD_CTL_RSTICK:
-        case VPAD_CTL_A:
-        case VPAD_CTL_B:
-        case VPAD_CTL_X:
-        case VPAD_CTL_Y:
-        case VPAD_CTL_LT:
-        case VPAD_CTL_RT:
-        case VPAD_CTL_LB:
-        case VPAD_CTL_RB:
-        case VPAD_CTL_START:
-        case VPAD_CTL_BACK:
-            return 0; // circle or capsule
+        case VPAD_CTL_L3:
+        case VPAD_CTL_R3:
+            return 1; // compact rounded rect
         default:
-            return 1; // rounded rect
+            return 0; // circle / capsule / sculpted console cross
     }
 }
 
 static int defaultHueFor(int idx) {
     switch (idx) {
-        case VPAD_CTL_A:      return 3; // leaf emerald
-        case VPAD_CTL_B:      return 2; // sharingan crimson
-        case VPAD_CTL_X:      return 1; // chakra cyan
-        case VPAD_CTL_Y:      return 4; // kunai gold
-        case VPAD_CTL_LT:     return 1; // chakra cyan
-        case VPAD_CTL_RT:     return 0; // shinobi orange
+        case VPAD_CTL_A:      return 3; // leaf emerald (Jump)
+        case VPAD_CTL_B:      return 2; // sharingan crimson (Grab/Interact)
+        case VPAD_CTL_X:      return 1; // chakra cyan (Main Attack)
+        case VPAD_CTL_Y:      return 4; // kunai gold (Heavy Attack)
+        case VPAD_CTL_LT:     return 1; // chakra cyan (Chakra/Jutsu)
+        case VPAD_CTL_RT:     return 0; // shinobi orange (Dash/Substitution)
         case VPAD_CTL_LSTICK: return 0; // shinobi orange
         case VPAD_CTL_RSTICK: return 1; // chakra cyan
-        default:              return 5; // silver-slate
+        default:              return 5; // brushed silver-slate
     }
 }
 
+// Tailored Naruto: Rise of a Ninja layout (iPhone 17 874x402pt):
+// - Big L-Stick + Real Cross D-Pad
+// - Ergonomic Right-Thumb Action Arc: X (Main Attack) biggest, A (Jump) big, Y/B crisp
+// - Symmetric Triggers/Shoulders: LT (Chakra/Jutsu, Hybrid Tap/Hold ON) & RT (Dash/Sub) big and close,
+//   LB (Block) & RB (Shuriken) cleanly above them, zero overlap with Naruto HUD, Metal HUD, or FPS pill.
 static VPadItemConfig defaultItemFor(int idx) {
     VPadItemConfig c{};
     c.scale = 1.0;
     c.itemAlpha = 1.0;
     c.hidden = false;
     c.locked = false;
-    c.toggleMode = false;
+    c.toggleMode = (idx == VPAD_CTL_LT); // LT hybrid tap/hold makes 2-thumb Jutsu seals effortless
     c.shape = defaultShapeFor(idx);
     c.accentHue = defaultHueFor(idx);
     c.action = defaultActionFor(idx);
 
     switch (idx) {
-        case VPAD_CTL_LSTICK: c.nx = 0.13; c.ny = 0.72; c.scale = 1.00; break;
-        case VPAD_CTL_RSTICK: c.nx = 0.72; c.ny = 0.77; c.scale = 0.88; break;
-        case VPAD_CTL_DPAD:   c.nx = 0.12; c.ny = 0.42; c.scale = 0.84; break;
-        case VPAD_CTL_A:      c.nx = 0.88; c.ny = 0.82; c.scale = 1.00; break;
-        case VPAD_CTL_B:      c.nx = 0.94; c.ny = 0.67; c.scale = 1.00; break;
-        case VPAD_CTL_X:      c.nx = 0.82; c.ny = 0.67; c.scale = 1.00; break;
-        case VPAD_CTL_Y:      c.nx = 0.88; c.ny = 0.52; c.scale = 1.00; break;
-        case VPAD_CTL_LT:     c.nx = 0.11; c.ny = 0.16; c.scale = 1.00; break;
-        case VPAD_CTL_LB:     c.nx = 0.22; c.ny = 0.16; c.scale = 0.95; break;
-        case VPAD_CTL_RT:     c.nx = 0.89; c.ny = 0.16; c.scale = 1.00; break;
-        case VPAD_CTL_RB:     c.nx = 0.78; c.ny = 0.16; c.scale = 0.95; break;
-        case VPAD_CTL_L3:     c.nx = 0.27; c.ny = 0.88; c.scale = 0.82; break;
-        case VPAD_CTL_R3:     c.nx = 0.60; c.ny = 0.88; c.scale = 0.82; break;
-        case VPAD_CTL_BACK:   c.nx = 0.44; c.ny = 0.10; c.scale = 0.90; break;
-        case VPAD_CTL_START:  c.nx = 0.56; c.ny = 0.10; c.scale = 0.90; break;
-        default:              c.nx = 0.50; c.ny = 0.50; break;
+        case VPAD_CTL_LSTICK: c.nx = 0.125; c.ny = 0.735; c.scale = 1.00; break;
+        case VPAD_CTL_DPAD:   c.nx = 0.090; c.ny = 0.430; c.scale = 1.00; break;
+        case VPAD_CTL_LT:     c.nx = 0.245; c.ny = 0.465; c.scale = 1.00; break;
+        case VPAD_CTL_LB:     c.nx = 0.305; c.ny = 0.320; c.scale = 1.00; break;
+
+        case VPAD_CTL_X:      c.nx = 0.805; c.ny = 0.725; c.scale = 1.00; break;
+        case VPAD_CTL_A:      c.nx = 0.895; c.ny = 0.825; c.scale = 1.00; break;
+        case VPAD_CTL_Y:      c.nx = 0.855; c.ny = 0.545; c.scale = 1.00; break;
+        case VPAD_CTL_B:      c.nx = 0.942; c.ny = 0.655; c.scale = 1.00; break;
+        case VPAD_CTL_RT:     c.nx = 0.745; c.ny = 0.465; c.scale = 1.00; break;
+        case VPAD_CTL_RB:     c.nx = 0.695; c.ny = 0.320; c.scale = 1.00; break;
+        case VPAD_CTL_RSTICK: c.nx = 0.680; c.ny = 0.785; c.scale = 1.00; break;
+
+        case VPAD_CTL_L3:     c.nx = 0.255; c.ny = 0.915; c.scale = 1.00; break;
+        case VPAD_CTL_R3:     c.nx = 0.775; c.ny = 0.925; c.scale = 1.00; break;
+        case VPAD_CTL_BACK:   c.nx = 0.452; c.ny = 0.068; c.scale = 1.00; break;
+        case VPAD_CTL_START:  c.nx = 0.548; c.ny = 0.068; c.scale = 1.00; break;
+        default:              c.nx = 0.500; c.ny = 0.500; break;
     }
     return c;
 }
 
 static void resetProfileLocked() {
     VPadProfile& p = vpadState().profile;
-    p.name = "Shinobi";
+    p.name = "Shinobi Pro";
     p.enabled = true;
     p.editMode = false;
     p.snapToGrid = true;
@@ -230,7 +227,7 @@ static void resetProfileLocked() {
     p.autoCenterStick = true;
     p.hapticsEnabled = true;
     p.cameraSwipeEnabled = true;
-    p.masterOpacity = 0.68;
+    p.masterOpacity = 0.72;
     p.stickDeadzone = 0.07;
     for (int i = 0; i < VPAD_CTL_COUNT; ++i) {
         p.items[i] = defaultItemFor(i);
@@ -325,11 +322,11 @@ static SDL_Scancode actionToScancode(int act) {
 static UIColor* hueColor(int hue, CGFloat alpha) {
     switch (hue % 6) {
         case 0: return [UIColor colorWithRed:1.00 green:0.55 blue:0.15 alpha:alpha]; // shinobi orange
-        case 1: return [UIColor colorWithRed:0.20 green:0.82 blue:1.00 alpha:alpha]; // chakra cyan
-        case 2: return [UIColor colorWithRed:0.98 green:0.28 blue:0.35 alpha:alpha]; // sharingan crimson
-        case 3: return [UIColor colorWithRed:0.22 green:0.90 blue:0.52 alpha:alpha]; // leaf emerald
-        case 4: return [UIColor colorWithRed:1.00 green:0.83 blue:0.24 alpha:alpha]; // kunai gold
-        default:return [UIColor colorWithRed:0.78 green:0.82 blue:0.90 alpha:alpha]; // silver-slate
+        case 1: return [UIColor colorWithRed:0.20 green:0.84 blue:1.00 alpha:alpha]; // chakra cyan
+        case 2: return [UIColor colorWithRed:0.98 green:0.30 blue:0.36 alpha:alpha]; // sharingan crimson
+        case 3: return [UIColor colorWithRed:0.24 green:0.92 blue:0.54 alpha:alpha]; // leaf emerald
+        case 4: return [UIColor colorWithRed:1.00 green:0.84 blue:0.26 alpha:alpha]; // kunai gold
+        default:return [UIColor colorWithRed:0.80 green:0.84 blue:0.92 alpha:alpha]; // silver-slate
     }
 }
 
@@ -489,6 +486,13 @@ static void loadAllLocked() {
 static bool isHapticsEnabledFast() {
     VPadLockGuard lock(g_vpadMtx);
     return activeProfileLocked().hapticsEnabled;
+}
+
+static UITouch* pickFreshTouch(NSSet<UITouch*>* touches) {
+    for (UITouch* t in touches) {
+        if (t.phase == UITouchPhaseBegan) return t;
+    }
+    return [touches anyObject];
 }
 
 } // namespace
@@ -886,7 +890,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 }
 
 // ============================================================================
-// Lightweight UIKit Touch Views (v12.7 MAXOPT: zero shadowRadius, zero path churn)
+// Pro Multi-Touch UIKit Views (v12.8: exclusiveTouch=NO, zero shadowRadius)
 // ============================================================================
 @protocol NarutoVPadEditDelegate <NSObject>
 - (void)vpadControlSelected:(int)ctlId;
@@ -897,6 +901,14 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 @end
 
 @implementation NarutoVPadPassThroughView
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.multipleTouchEnabled = YES;
+        self.exclusiveTouch = NO;
+    }
+    return self;
+}
 - (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event {
     for (UIView* sub in [self.subviews reverseObjectEnumerator]) {
         if (sub.hidden || sub.alpha < 0.01 || !sub.userInteractionEnabled) continue;
@@ -997,7 +1009,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     (void)event;
     if (_camTouch) return;
-    UITouch* t = [touches anyObject];
+    UITouch* t = pickFreshTouch(touches);
     if (!t) return;
     _camTouch = t;
     _lastPt = [t locationInView:self];
@@ -1055,7 +1067,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 }
 @end
 
-// Clean 4A Custom Button: single crisp label, no secondary subtitles, zero shadowRadius
+// Pro Button: TRUE multitouch (exclusiveTouch=NO), crisp inner rim, hybrid latch indicator, zero shadowRadius
 @interface NarutoCustomButton : UIView
 @property (nonatomic, assign) int ctlId;
 @property (nonatomic, weak) id<NarutoVPadEditDelegate> editDelegate;
@@ -1065,6 +1077,8 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 @end
 
 @implementation NarutoCustomButton {
+    CALayer* _innerRim;
+    CALayer* _latchDot;
     UILabel* _titleLbl;
     VPadItemConfig _cfg;
     BOOL _editing;
@@ -1080,11 +1094,21 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     self = [super initWithFrame:CGRectZero];
     if (self) {
         _ctlId = ctlId;
-        self.multipleTouchEnabled = NO;
-        self.exclusiveTouch = YES;
+        self.multipleTouchEnabled = YES;
+        self.exclusiveTouch = NO;
         self.layer.shadowOpacity = 0.0f;
         self.layer.shadowRadius = 0.0f;
         self.layer.masksToBounds = YES;
+
+        _innerRim = [CALayer layer];
+        _innerRim.backgroundColor = [UIColor clearColor].CGColor;
+        _innerRim.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
+        _innerRim.borderWidth = 0.9;
+        [self.layer addSublayer:_innerRim];
+
+        _latchDot = [CALayer layer];
+        _latchDot.hidden = YES;
+        [self.layer addSublayer:_latchDot];
 
         _titleLbl = [[UILabel alloc] initWithFrame:CGRectZero];
         _titleLbl.textAlignment = NSTextAlignmentCenter;
@@ -1098,13 +1122,19 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    _titleLbl.frame = CGRectInset(self.bounds, 4, 2);
-    CGFloat minDim = std::min(self.bounds.size.width, self.bounds.size.height);
-    if (_cfg.shape == 0) {
-        self.layer.cornerRadius = minDim * 0.5;
-    } else {
-        self.layer.cornerRadius = std::min((CGFloat)10.0, minDim * 0.28);
-    }
+    CGRect b = self.bounds;
+    _titleLbl.frame = CGRectInset(b, 4, 2);
+    CGFloat minDim = std::min(b.size.width, b.size.height);
+    CGFloat cr = (_cfg.shape == 0) ? (minDim * 0.5) : std::min((CGFloat)10.0, minDim * 0.28);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.layer.cornerRadius = cr;
+    CGRect rimRect = CGRectInset(b, 3.0, 3.0);
+    _innerRim.frame = rimRect;
+    _innerRim.cornerRadius = std::max((CGFloat)2.0, cr - 3.0);
+    _latchDot.frame = CGRectMake(b.size.width * 0.5 - 3.0, 5.0, 6.0, 6.0);
+    _latchDot.cornerRadius = 3.0;
+    [CATransaction commit];
 }
 
 - (void)updateAppearance {
@@ -1116,17 +1146,22 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         self.backgroundColor = [accent colorWithAlphaComponent:0.38];
         self.layer.borderColor = [UIColor whiteColor].CGColor;
         self.layer.borderWidth = 2.2;
+        self.layer.transform = CATransform3DIdentity;
     } else if (active) {
-        self.backgroundColor = [accent colorWithAlphaComponent:0.62];
-        self.layer.borderColor = accent.CGColor;
-        self.layer.borderWidth = 2.0;
+        self.backgroundColor = [accent colorWithAlphaComponent:_latched ? 0.52 : 0.66];
+        self.layer.borderColor = (_latched ? [UIColor whiteColor] : accent).CGColor;
+        self.layer.borderWidth = 2.2;
+        self.layer.transform = _pressed ? CATransform3DMakeScale(0.94, 0.94, 1.0) : CATransform3DIdentity;
     } else {
-        self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.56];
-        self.layer.borderColor = [accent colorWithAlphaComponent:0.82].CGColor;
-        self.layer.borderWidth = 1.5;
+        self.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.10 alpha:0.56];
+        self.layer.borderColor = [accent colorWithAlphaComponent:0.86].CGColor;
+        self.layer.borderWidth = isFaceButtonId(_ctlId) || isTriggerButtonId(_ctlId) ? 1.8 : 1.4;
+        self.layer.transform = CATransform3DIdentity;
     }
+    _latchDot.hidden = !_latched;
+    _latchDot.backgroundColor = [UIColor whiteColor].CGColor;
     [CATransaction commit];
-    _titleLbl.textColor = active ? [UIColor whiteColor] : [UIColor colorWithWhite:0.96 alpha:0.96];
+    _titleLbl.textColor = active ? [UIColor whiteColor] : [UIColor colorWithWhite:0.97 alpha:0.96];
 }
 
 - (void)applyVisualConfig:(const VPadItemConfig&)cfg selected:(BOOL)selected editing:(BOOL)editing {
@@ -1137,16 +1172,16 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     self.hidden = (!editing && cfg.hidden);
     self.alpha = (editing && cfg.hidden) ? 0.24 : cfg.itemAlpha;
 
-    // Clean 4A labels: primary symbol only, zero cluttered combat subtitles
     NSString* label = actionLabel(cfg.action);
-    CGFloat fsize = isFaceButtonId(_ctlId) ? 18.0 : (isTriggerButtonId(_ctlId) ? 13.0 : 11.5);
-    if (cfg.action == VPAD_ACT_GP_START) {
-        label = @"START";
-        fsize = 9.5;
-    } else if (cfg.action == VPAD_ACT_GP_BACK) {
-        label = @"MAP";
-        fsize = 10.0;
-    }
+    CGFloat fsize = 12.0;
+    if (_ctlId == VPAD_CTL_X || _ctlId == VPAD_CTL_A) fsize = 21.0;
+    else if (isFaceButtonId(_ctlId)) fsize = 18.5;
+    else if (isTriggerButtonId(_ctlId)) fsize = 14.5;
+    else if (_ctlId == VPAD_CTL_LB || _ctlId == VPAD_CTL_RB) fsize = 13.0;
+    else if (cfg.action == VPAD_ACT_GP_START) { label = @"START"; fsize = 9.5; }
+    else if (cfg.action == VPAD_ACT_GP_BACK)  { label = @"MAP";   fsize = 10.0; }
+    else if (_ctlId == VPAD_CTL_L3 || _ctlId == VPAD_CTL_R3) fsize = 10.0;
+
     _titleLbl.font = [UIFont systemFontOfSize:fsize weight:UIFontWeightBold];
     _titleLbl.text = label;
     [self updateAppearance];
@@ -1165,7 +1200,8 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     (void)event;
-    UITouch* t = [touches anyObject];
+    if (_activeTouch) return;
+    UITouch* t = pickFreshTouch(touches);
     if (!t) return;
     if (_editing) {
         [self.editDelegate vpadControlSelected:_ctlId];
@@ -1182,6 +1218,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         _latched = NO;
         _pressed = NO;
         vpadApplyAction(_cfg.action, false);
+        [[NarutoGameRumbleBridge shared] tapLight];
         [self updateAppearance];
         return;
     }
@@ -1202,7 +1239,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     (void)event;
-    if (_activeTouch && ![touches containsObject:_activeTouch]) return;
+    if (!_activeTouch || ![touches containsObject:_activeTouch]) return;
     _activeTouch = nil;
     if (_editing) return;
     if (_cfg.toggleMode && _pressed) {
@@ -1222,8 +1259,8 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 }
 
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    (void)touches;
     (void)event;
+    if (_activeTouch && ![touches containsObject:_activeTouch]) return;
     if (_editing) {
         _activeTouch = nil;
         return;
@@ -1233,7 +1270,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 
 @end
 
-// v12.7 MAXOPT Custom Stick: zero shadowRadius, zero per-move CGPath rebuilding (pure knob translation)
+// Pro Analog Stick: TRUE multitouch (exclusiveTouch=NO), static compass ticks (built once), zero shadowRadius
 @interface NarutoCustomStick : UIView
 @property (nonatomic, assign) int ctlId;
 @property (nonatomic, assign) int axisX;
@@ -1246,7 +1283,9 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 
 @implementation NarutoCustomStick {
     CALayer* _ringLayer;
+    CAShapeLayer* _ticksLayer;
     CALayer* _knobLayer;
+    CALayer* _knobCoreLayer;
     VPadItemConfig _cfg;
     BOOL _editing;
     BOOL _selected;
@@ -1261,22 +1300,35 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         _ctlId = ctlId;
         _axisX = ax;
         _axisY = ay;
-        self.multipleTouchEnabled = NO;
-        self.exclusiveTouch = YES;
+        self.multipleTouchEnabled = YES;
+        self.exclusiveTouch = NO;
         self.backgroundColor = [UIColor clearColor];
 
         _ringLayer = [CALayer layer];
-        _ringLayer.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.42].CGColor;
-        _ringLayer.borderWidth = 1.6;
+        _ringLayer.backgroundColor = [UIColor colorWithRed:0.05 green:0.06 blue:0.09 alpha:0.44].CGColor;
+        _ringLayer.borderWidth = 1.8;
         _ringLayer.shadowOpacity = 0.0f;
         _ringLayer.shadowRadius = 0.0f;
         [self.layer addSublayer:_ringLayer];
 
+        _ticksLayer = [CAShapeLayer layer];
+        _ticksLayer.fillColor = nil;
+        _ticksLayer.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+        _ticksLayer.lineWidth = 1.4;
+        _ticksLayer.lineCap = kCALineCapRound;
+        [self.layer addSublayer:_ticksLayer];
+
         _knobLayer = [CALayer layer];
-        _knobLayer.borderWidth = 1.8;
+        _knobLayer.borderWidth = 2.0;
         _knobLayer.shadowOpacity = 0.0f;
         _knobLayer.shadowRadius = 0.0f;
         [self.layer addSublayer:_knobLayer];
+
+        _knobCoreLayer = [CALayer layer];
+        _knobCoreLayer.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
+        _knobCoreLayer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
+        _knobCoreLayer.borderWidth = 1.0;
+        [_knobLayer addSublayer:_knobCoreLayer];
     }
     return self;
 }
@@ -1285,15 +1337,33 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     [super layoutSubviews];
     CGRect b = self.bounds;
     CGFloat minDim = std::min(b.size.width, b.size.height);
+    if (minDim < 10.0) return;
+    CGFloat cx = b.size.width * 0.5;
+    CGFloat cy = b.size.height * 0.5;
+    CGFloat rOuter = minDim * 0.5 - 5.0;
+    CGFloat rInner = minDim * 0.5 - 12.0;
     CGFloat knobDim = minDim * 0.42;
+    CGFloat coreDim = knobDim * 0.48;
+
+    UIBezierPath* ticks = [UIBezierPath bezierPath];
+    // 4 crisp directional compass ticks (N/S/E/W) — static, never rebuilt on touch move
+    [ticks moveToPoint:CGPointMake(cx, cy - rOuter)]; [ticks addLineToPoint:CGPointMake(cx, cy - rInner)];
+    [ticks moveToPoint:CGPointMake(cx, cy + rOuter)]; [ticks addLineToPoint:CGPointMake(cx, cy + rInner)];
+    [ticks moveToPoint:CGPointMake(cx - rOuter, cy)]; [ticks addLineToPoint:CGPointMake(cx - rInner, cy)];
+    [ticks moveToPoint:CGPointMake(cx + rOuter, cy)]; [ticks addLineToPoint:CGPointMake(cx + rInner, cy)];
+
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _ringLayer.frame = b;
     _ringLayer.cornerRadius = (_cfg.shape == 0) ? (minDim * 0.5) : std::min((CGFloat)18.0, minDim * 0.25);
+    _ticksLayer.frame = b;
+    _ticksLayer.path = ticks.CGPath;
     _knobLayer.bounds = CGRectMake(0, 0, knobDim, knobDim);
     _knobLayer.cornerRadius = knobDim * 0.5;
+    _knobCoreLayer.frame = CGRectMake((knobDim - coreDim) * 0.5, (knobDim - coreDim) * 0.5, coreDim, coreDim);
+    _knobCoreLayer.cornerRadius = coreDim * 0.5;
     if (!_activeTouch) {
-        _originInSelf = CGPointMake(b.size.width * 0.5, b.size.height * 0.5);
+        _originInSelf = CGPointMake(cx, cy);
         _knobLayer.position = _originInSelf;
     }
     [CATransaction commit];
@@ -1312,8 +1382,9 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     [CATransaction setDisableActions:YES];
     _ringLayer.borderColor = (editing && selected)
         ? [UIColor whiteColor].CGColor
-        : [accent colorWithAlphaComponent:0.78].CGColor;
-    _ringLayer.borderWidth = (editing && selected) ? 2.2 : 1.6;
+        : [accent colorWithAlphaComponent:0.80].CGColor;
+    _ringLayer.borderWidth = (editing && selected) ? 2.4 : 1.8;
+    _ticksLayer.strokeColor = [accent colorWithAlphaComponent:0.35].CGColor;
     _knobLayer.backgroundColor = [accent colorWithAlphaComponent:0.50].CGColor;
     _knobLayer.borderColor = accent.CGColor;
     [CATransaction commit];
@@ -1374,7 +1445,8 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     (void)event;
-    UITouch* t = [touches anyObject];
+    if (_activeTouch) return;
+    UITouch* t = pickFreshTouch(touches);
     if (!t) return;
     if (_editing) {
         [self.editDelegate vpadControlSelected:_ctlId];
@@ -1412,7 +1484,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     (void)event;
-    if (_activeTouch && ![touches containsObject:_activeTouch]) return;
+    if (!_activeTouch || ![touches containsObject:_activeTouch]) return;
     if (_editing) {
         _activeTouch = nil;
         return;
@@ -1426,7 +1498,8 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 
 @end
 
-// Clean 8-Way D-Pad: crisp arrows, zero shadowRadius
+// Real Console Cross (+) D-Pad: precision sculpted vector cross, individual arm highlights,
+// subtle center pivot dimple, TRUE multitouch (exclusiveTouch=NO), zero shadowRadius.
 @interface NarutoCustomDpad : UIView
 @property (nonatomic, assign) int ctlId;
 @property (nonatomic, weak) id<NarutoVPadEditDelegate> editDelegate;
@@ -1436,7 +1509,10 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 @end
 
 @implementation NarutoCustomDpad {
-    UILabel* _arrows[4]; // U, D, L, R
+    CAShapeLayer* _crossLayer;
+    CAShapeLayer* _armHi[4];    // Up, Down, Left, Right highlight segments
+    CAShapeLayer* _chevrons[4]; // Clean vector directional chevrons
+    CALayer* _pivotDot;
     VPadItemConfig _cfg;
     BOOL _editing;
     BOOL _selected;
@@ -1450,41 +1526,154 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     if (self) {
         _ctlId = ctlId;
         _hatMask = SDL_HAT_CENTERED;
-        self.multipleTouchEnabled = NO;
-        self.exclusiveTouch = YES;
-        self.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.46];
-        self.layer.borderWidth = 1.5;
-        self.layer.shadowOpacity = 0.0f;
-        self.layer.shadowRadius = 0.0f;
-        self.layer.masksToBounds = YES;
+        self.multipleTouchEnabled = YES;
+        self.exclusiveTouch = NO;
+        self.backgroundColor = [UIColor clearColor];
 
-        NSArray<NSString*>* glyphs = @[@"▲", @"▼", @"◄", @"►"];
+        _crossLayer = [CAShapeLayer layer];
+        _crossLayer.fillColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.10 alpha:0.62].CGColor;
+        _crossLayer.lineWidth = 1.6;
+        _crossLayer.lineJoin = kCALineJoinRound;
+        _crossLayer.shadowOpacity = 0.0f;
+        _crossLayer.shadowRadius = 0.0f;
+        [self.layer addSublayer:_crossLayer];
+
         for (int i = 0; i < 4; ++i) {
-            UILabel* l = [[UILabel alloc] initWithFrame:CGRectZero];
-            l.text = glyphs[i];
-            l.textAlignment = NSTextAlignmentCenter;
-            l.font = [UIFont systemFontOfSize:14 weight:UIFontWeightBold];
-            l.textColor = [UIColor colorWithWhite:0.92 alpha:0.90];
-            l.userInteractionEnabled = NO;
-            [self addSubview:l];
-            _arrows[i] = l;
+            CAShapeLayer* hi = [CAShapeLayer layer];
+            hi.opacity = 0.0f;
+            hi.strokeColor = nil;
+            [self.layer addSublayer:hi];
+            _armHi[i] = hi;
+
+            CAShapeLayer* ch = [CAShapeLayer layer];
+            ch.fillColor = nil;
+            ch.strokeColor = [UIColor colorWithWhite:0.92 alpha:0.86].CGColor;
+            ch.lineWidth = 1.9;
+            ch.lineCap = kCALineCapRound;
+            ch.lineJoin = kCALineJoinRound;
+            [self.layer addSublayer:ch];
+            _chevrons[i] = ch;
         }
+
+        _pivotDot = [CALayer layer];
+        _pivotDot.backgroundColor = [UIColor colorWithWhite:0.03 alpha:0.55].CGColor;
+        _pivotDot.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+        _pivotDot.borderWidth = 1.0;
+        [self.layer addSublayer:_pivotDot];
     }
     return self;
 }
 
+- (CGPathRef)buildCrossPathInBounds:(CGRect)b {
+    CGFloat w = b.size.width;
+    CGFloat h = b.size.height;
+    CGFloat s = std::min(w, h);
+    CGFloat ox = (w - s) * 0.5;
+    CGFloat oy = (h - s) * 0.5;
+    CGFloat arm = s * 0.34;
+    CGFloat a0 = (s - arm) * 0.5;
+    CGFloat a1 = a0 + arm;
+    CGFloat r = std::min((CGFloat)7.0, arm * 0.24);
+
+    // 12-vertex sculpted console cross (+) with rounded outer corners
+    CGPoint p[12] = {
+        {ox + a0, oy},         // 0: top-left
+        {ox + a1, oy},         // 1: top-right
+        {ox + a1, oy + a0},    // 2: inner top-right
+        {ox + s,  oy + a0},    // 3: right-top
+        {ox + s,  oy + a1},    // 4: right-bottom
+        {ox + a1, oy + a1},    // 5: inner bottom-right
+        {ox + a1, oy + s},     // 6: bottom-right
+        {ox + a0, oy + s},     // 7: bottom-left
+        {ox + a0, oy + a1},    // 8: inner bottom-left
+        {ox,      oy + a1},    // 9: left-bottom
+        {ox,      oy + a0},    // 10: left-top
+        {ox + a0, oy + a0},    // 11: inner top-left
+    };
+
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathMoveToPoint(path, nullptr, (p[11].x + p[0].x) * 0.5, (p[11].y + p[0].y) * 0.5);
+    for (int i = 0; i < 12; ++i) {
+        CGPoint curr = p[i];
+        CGPoint next = p[(i + 1) % 12];
+        bool isInner = (i == 2 || i == 5 || i == 8 || i == 11);
+        CGFloat rad = isInner ? (r * 0.55) : r;
+        CGPathAddArcToPoint(path, nullptr, curr.x, curr.y, next.x, next.y, rad);
+    }
+    CGPathCloseSubpath(path);
+    return path;
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGFloat w = self.bounds.size.width;
-    CGFloat h = self.bounds.size.height;
-    CGFloat minDim = std::min(w, h);
-    self.layer.cornerRadius = (_cfg.shape == 0) ? (minDim * 0.5) : std::min((CGFloat)16.0, minDim * 0.24);
-    CGFloat cw = w / 3.0;
-    CGFloat ch = h / 3.0;
-    _arrows[0].frame = CGRectMake(cw, 0, cw, ch);        // Up
-    _arrows[1].frame = CGRectMake(cw, ch * 2.0, cw, ch); // Down
-    _arrows[2].frame = CGRectMake(0, ch, cw, ch);        // Left
-    _arrows[3].frame = CGRectMake(cw * 2.0, ch, cw, ch); // Right
+    CGRect b = self.bounds;
+    CGFloat w = b.size.width;
+    CGFloat h = b.size.height;
+    CGFloat s = std::min(w, h);
+    if (s < 16.0) return;
+
+    CGFloat ox = (w - s) * 0.5;
+    CGFloat oy = (h - s) * 0.5;
+    CGFloat arm = s * 0.34;
+    CGFloat a0 = (s - arm) * 0.5;
+    CGFloat a1 = a0 + arm;
+    CGFloat pad = 2.5;
+    CGFloat cr = std::min((CGFloat)6.0, arm * 0.22);
+
+    CGPathRef crossPath = [self buildCrossPathInBounds:b];
+
+    // Arm highlight rects: Up, Down, Left, Right
+    CGRect hiRects[4] = {
+        CGRectMake(ox + a0 + pad, oy + pad, arm - pad * 2, a0 - pad),
+        CGRectMake(ox + a0 + pad, oy + a1,  arm - pad * 2, a0 - pad),
+        CGRectMake(ox + pad,      oy + a0 + pad, a0 - pad, arm - pad * 2),
+        CGRectMake(ox + a1,       oy + a0 + pad, a0 - pad, arm - pad * 2),
+    };
+
+    // Clean minimalist chevrons centered on each arm
+    CGFloat cx = w * 0.5;
+    CGFloat cy = h * 0.5;
+    CGFloat armCenter = a0 * 0.52;
+    CGFloat chW = arm * 0.23;
+    CGFloat chH = arm * 0.14;
+
+    UIBezierPath* chPaths[4];
+    // Up chevron
+    chPaths[0] = [UIBezierPath bezierPath];
+    [chPaths[0] moveToPoint:CGPointMake(cx - chW, oy + armCenter + chH)];
+    [chPaths[0] addLineToPoint:CGPointMake(cx, oy + armCenter - chH)];
+    [chPaths[0] addLineToPoint:CGPointMake(cx + chW, oy + armCenter + chH)];
+    // Down chevron
+    chPaths[1] = [UIBezierPath bezierPath];
+    [chPaths[1] moveToPoint:CGPointMake(cx - chW, oy + s - armCenter - chH)];
+    [chPaths[1] addLineToPoint:CGPointMake(cx, oy + s - armCenter + chH)];
+    [chPaths[1] addLineToPoint:CGPointMake(cx + chW, oy + s - armCenter - chH)];
+    // Left chevron
+    chPaths[2] = [UIBezierPath bezierPath];
+    [chPaths[2] moveToPoint:CGPointMake(ox + armCenter + chH, cy - chW)];
+    [chPaths[2] addLineToPoint:CGPointMake(ox + armCenter - chH, cy)];
+    [chPaths[2] addLineToPoint:CGPointMake(ox + armCenter + chH, cy + chW)];
+    // Right chevron
+    chPaths[3] = [UIBezierPath bezierPath];
+    [chPaths[3] moveToPoint:CGPointMake(ox + s - armCenter - chH, cy - chW)];
+    [chPaths[3] addLineToPoint:CGPointMake(ox + s - armCenter + chH, cy)];
+    [chPaths[3] addLineToPoint:CGPointMake(ox + s - armCenter - chH, cy + chW)];
+
+    CGFloat dotD = arm * 0.44;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _crossLayer.frame = b;
+    _crossLayer.path = crossPath;
+    for (int i = 0; i < 4; ++i) {
+        _armHi[i].frame = b;
+        _armHi[i].path = [UIBezierPath bezierPathWithRoundedRect:hiRects[i] cornerRadius:cr].CGPath;
+        _chevrons[i].frame = b;
+        _chevrons[i].path = chPaths[i].CGPath;
+    }
+    _pivotDot.frame = CGRectMake(cx - dotD * 0.5, cy - dotD * 0.5, dotD, dotD);
+    _pivotDot.cornerRadius = dotD * 0.5;
+    [CATransaction commit];
+    CGPathRelease(crossPath);
 }
 
 - (void)applyVisualConfig:(const VPadItemConfig&)cfg selected:(BOOL)selected editing:(BOOL)editing {
@@ -1498,10 +1687,13 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     UIColor* accent = hueColor(cfg.accentHue, 1.0);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    self.layer.borderColor = (editing && selected)
+    _crossLayer.strokeColor = (editing && selected)
         ? [UIColor whiteColor].CGColor
-        : [accent colorWithAlphaComponent:0.75].CGColor;
-    self.layer.borderWidth = (editing && selected) ? 2.2 : 1.5;
+        : [accent colorWithAlphaComponent:0.84].CGColor;
+    _crossLayer.lineWidth = (editing && selected) ? 2.3 : 1.6;
+    for (int i = 0; i < 4; ++i) {
+        _armHi[i].fillColor = [accent colorWithAlphaComponent:0.55].CGColor;
+    }
     [CATransaction commit];
     [self setNeedsLayout];
 }
@@ -1515,12 +1707,21 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     vpadSetButton(13, (mask & SDL_HAT_LEFT) != 0);
     vpadSetButton(14, (mask & SDL_HAT_RIGHT) != 0);
 
-    UIColor* hi = hueColor(_cfg.accentHue, 1.0);
-    UIColor* lo = [UIColor colorWithWhite:0.90 alpha:0.85];
-    _arrows[0].textColor = (mask & SDL_HAT_UP)    ? hi : lo;
-    _arrows[1].textColor = (mask & SDL_HAT_DOWN)  ? hi : lo;
-    _arrows[2].textColor = (mask & SDL_HAT_LEFT)  ? hi : lo;
-    _arrows[3].textColor = (mask & SDL_HAT_RIGHT) ? hi : lo;
+    bool active[4] = {
+        (mask & SDL_HAT_UP) != 0,
+        (mask & SDL_HAT_DOWN) != 0,
+        (mask & SDL_HAT_LEFT) != 0,
+        (mask & SDL_HAT_RIGHT) != 0,
+    };
+    CGColorRef hiStroke = [UIColor whiteColor].CGColor;
+    CGColorRef loStroke = [UIColor colorWithWhite:0.90 alpha:0.82].CGColor;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (int i = 0; i < 4; ++i) {
+        _armHi[i].opacity = active[i] ? 1.0f : 0.0f;
+        _chevrons[i].strokeColor = active[i] ? hiStroke : loStroke;
+    }
+    [CATransaction commit];
 }
 
 - (void)resetHat {
@@ -1533,22 +1734,23 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     CGFloat cy = self.bounds.size.height * 0.5;
     CGFloat dx = pt.x - cx;
     CGFloat dy = pt.y - cy;
-    CGFloat dz = std::min(cx, cy) * 0.22;
+    CGFloat dz = std::min(cx, cy) * 0.18;
     if (std::hypot(dx, dy) < dz) {
         [self applyHatMask:SDL_HAT_CENTERED];
         return;
     }
     Uint8 mask = SDL_HAT_CENTERED;
-    if (dy < -dz * 0.7) mask |= SDL_HAT_UP;
-    else if (dy > dz * 0.7) mask |= SDL_HAT_DOWN;
-    if (dx < -dz * 0.7) mask |= SDL_HAT_LEFT;
-    else if (dx > dz * 0.7) mask |= SDL_HAT_RIGHT;
+    if (dy < -dz * 0.65) mask |= SDL_HAT_UP;
+    else if (dy > dz * 0.65) mask |= SDL_HAT_DOWN;
+    if (dx < -dz * 0.65) mask |= SDL_HAT_LEFT;
+    else if (dx > dz * 0.65) mask |= SDL_HAT_RIGHT;
     [self applyHatMask:mask];
 }
 
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     (void)event;
-    UITouch* t = [touches anyObject];
+    if (_activeTouch) return;
+    UITouch* t = pickFreshTouch(touches);
     if (!t) return;
     if (_editing) {
         [self.editDelegate vpadControlSelected:_ctlId];
@@ -1579,7 +1781,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     (void)event;
-    if (_activeTouch && ![touches containsObject:_activeTouch]) return;
+    if (!_activeTouch || ![touches containsObject:_activeTouch]) return;
     if (_editing) {
         _activeTouch = nil;
         return;
@@ -1648,21 +1850,22 @@ void naruto_ios_pause_sdl_audio(bool pause) {
             loadAllLocked();
         }
         _selectedCtl = VPAD_CTL_LT;
-        _baseSizes[VPAD_CTL_LSTICK] = CGSizeMake(124, 124);
-        _baseSizes[VPAD_CTL_RSTICK] = CGSizeMake(112, 112);
-        _baseSizes[VPAD_CTL_DPAD]   = CGSizeMake(108, 108);
-        _baseSizes[VPAD_CTL_A]      = CGSizeMake(54, 54);
-        _baseSizes[VPAD_CTL_B]      = CGSizeMake(54, 54);
-        _baseSizes[VPAD_CTL_X]      = CGSizeMake(54, 54);
-        _baseSizes[VPAD_CTL_Y]      = CGSizeMake(54, 54);
-        _baseSizes[VPAD_CTL_LB]     = CGSizeMake(62, 32);
-        _baseSizes[VPAD_CTL_RB]     = CGSizeMake(62, 32);
-        _baseSizes[VPAD_CTL_LT]     = CGSizeMake(66, 36);
-        _baseSizes[VPAD_CTL_RT]     = CGSizeMake(66, 36);
-        _baseSizes[VPAD_CTL_L3]     = CGSizeMake(42, 30);
-        _baseSizes[VPAD_CTL_R3]     = CGSizeMake(42, 30);
-        _baseSizes[VPAD_CTL_START]  = CGSizeMake(56, 26);
-        _baseSizes[VPAD_CTL_BACK]   = CGSizeMake(56, 26);
+        // Naruto: Rise of a Ninja ergonomic size hierarchy (pt)
+        _baseSizes[VPAD_CTL_LSTICK] = CGSizeMake(134, 134);
+        _baseSizes[VPAD_CTL_RSTICK] = CGSizeMake(98,  98);
+        _baseSizes[VPAD_CTL_DPAD]   = CGSizeMake(84,  84);
+        _baseSizes[VPAD_CTL_X]      = CGSizeMake(68,  68); // Main Attack (biggest)
+        _baseSizes[VPAD_CTL_A]      = CGSizeMake(64,  64); // Jump (big)
+        _baseSizes[VPAD_CTL_Y]      = CGSizeMake(58,  58); // Heavy Attack
+        _baseSizes[VPAD_CTL_B]      = CGSizeMake(58,  58); // Grab / Interact
+        _baseSizes[VPAD_CTL_LT]     = CGSizeMake(76,  42); // Chakra / Jutsu
+        _baseSizes[VPAD_CTL_RT]     = CGSizeMake(76,  42); // Sprint / Dash / Sub
+        _baseSizes[VPAD_CTL_LB]     = CGSizeMake(66,  36); // Block / Guard
+        _baseSizes[VPAD_CTL_RB]     = CGSizeMake(66,  36); // Shuriken
+        _baseSizes[VPAD_CTL_L3]     = CGSizeMake(40,  26);
+        _baseSizes[VPAD_CTL_R3]     = CGSizeMake(40,  26);
+        _baseSizes[VPAD_CTL_START]  = CGSizeMake(54,  24);
+        _baseSizes[VPAD_CTL_BACK]   = CGSizeMake(54,  24);
 
         [self buildUI];
 
@@ -1693,6 +1896,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 - (UIButton*)makePill:(NSString*)title frame:(CGRect)frame color:(UIColor*)color action:(SEL)sel compact:(BOOL)compact {
     UIButton* b = [UIButton buttonWithType:UIButtonTypeCustom];
     b.frame = frame;
+    b.exclusiveTouch = NO;
     b.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.86];
     b.layer.cornerRadius = compact ? 8.0 : 7.0;
     b.layer.borderWidth = 1.0;
@@ -1753,6 +1957,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     self.topToolbar.layer.cornerRadius = 11.0;
     self.topToolbar.layer.borderWidth = 1.0;
     self.topToolbar.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+    self.topToolbar.exclusiveTouch = NO;
 
     self.toggleBtn = [self makePill:@"PAD"  frame:CGRectMake(2,  1, 38, 20)
                               color:[UIColor colorWithWhite:0.94 alpha:0.95] action:@selector(onTogglePad) compact:YES];
@@ -1786,8 +1991,8 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     self.infoLbl.textAlignment = NSTextAlignmentRight;
     self.infoLbl.text = @"Drag item • Tap to edit";
 
-    // Row 2 (y = 40) — 8 pills cleanly spaced across 620pt
-    self.toggleModeBtn = [self makePill:@"Hyb:OFF"  frame:CGRectMake(8,   40, 74, 26)
+    // Row 2 (y = 40)
+    self.toggleModeBtn = [self makePill:@"Hyb:ON"   frame:CGRectMake(8,   40, 74, 26)
                                   color:[UIColor whiteColor] action:@selector(onToggleMode) compact:NO];
     self.hideCtlBtn    = [self makePill:@"Show:YES" frame:CGRectMake(87,  40, 72, 26)
                                   color:[UIColor whiteColor] action:@selector(onToggleHideCtl) compact:NO];
@@ -2171,7 +2376,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     bool enabled = true;
     bool editing = false;
     bool showGrid = false;
-    CGFloat masterOp = 0.68;
+    CGFloat masterOp = 0.72;
     VPadItemConfig snapCfg[VPAD_CTL_COUNT];
     {
         VPadLockGuard lock(g_vpadMtx);

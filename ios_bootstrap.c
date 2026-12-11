@@ -51,14 +51,16 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
         FILE *tmpl = fopen(env_path, "w");
         if (tmpl) {
             fputs(
-                "# Optional low-level overrides for Naruto Rise iOS (A19 v12.7 MAXOPT)\n"
+                "# Optional low-level overrides for Naruto Rise iOS (A19 v12.11 TBDR+UMA)\n"
                 "# Resolution, MSAA, FPS limit and VSync are controlled directly inside the game's DISPLAY / QUALITY menus.\n"
                 "# Remove '#' from any line and relaunch in LiveContainer (no IPA rebuild needed):\n"
                 "# NARUTO_IOS_METAL_SCALE=2.0   # CAMetalLayer UI scale (default 2.0, native 3.0)\n"
                 "# NARUTO_IOS_VSYNC=0           # set 0 to force Vulkan IMMEDIATE present mode\n"
                 "# NARUTO_IOS_MASK_SUBOPTIMAL=0 # set 0 to disable steady-state SUBOPTIMAL mask\n"
                 "# MTL_HUD_ENABLED=1\n"
-                "# MVK_CONFIG_USE_MTLHEAP=0     # set 0 if any texture/alloc glitch (default 2)\n"
+                "# MVK_CONFIG_USE_MTLHEAP=0     # set 0 to test disabling MTLHeap (default 2)\n"
+                "# MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0 # set 0 to test disabling arg buffers (default 1)\n"
+                "# NARUTO_IOS_DROP_DEPTH_STORE=1 # set 1 to test dropping depth/stencil storeOp (TBDR test)\n"
                 "# MVK_CONFIG_FAST_MATH_ENABLED=2 # set 2 if any shadow glitch (default 1)\n"
                 "# MVK_CONFIG_FULL_IMAGE_VIEW_SWIZZLE=1 # set 1 if any color/icon swapped (default 0)\n"
                 "# MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=0 # keep 0 (1 causes black screen)\n"
@@ -116,7 +118,7 @@ static void write_a19_default_toml(const char *cfg_path, const char *user_dir,
     FILE *f = fopen(cfg_path, "w");
     if (!f) return;
     fprintf(f,
-        "# Auto-generated for iOS (Apple A19 v12.7 MAXOPT)\n"
+        "# Auto-generated for iOS (Apple A19 v12.11 TBDR+UMA)\n"
         "user_data_root = \"%s\"\n"
         "cache_root = \"%s\"\n"
         "custom_game_root = \"%s\"\n"
@@ -129,7 +131,13 @@ static void write_a19_default_toml(const char *cfg_path, const char *user_dir,
         "max_frame_latency = 2\n"
         "skip_intro_videos = true\n"
         "resolution_scale = 1\n"
-        "msaa_samples = 1\n"
+        "draw_resolution_scale_x = 1\n"
+        "draw_resolution_scale_y = 1\n"
+        "msaa_samples = 0\n"
+        "anisotropic_override = 3\n"
+        "present_effect = \"bilinear\"\n"
+        "swap_post_effect = \"none\"\n"
+        "present_dither = false\n"
         "transparency_antialiasing = false\n"
         "log_level = \"error\"\n"
         "log_verbose = false\n",
@@ -158,6 +166,7 @@ static void naruto_ios_a19_bootstrap(void) {
     setenv("MVK_CONFIG_MAX_ACTIVE_METAL_COMMAND_BUFFERS_PER_QUEUE", "64", 1);
 
     setenv("NARUTO_IOS_VSYNC", "1", 0);
+    setenv("REX_NATIVE_HITCH_LOG", "0", 0);
 
     /* 2. Поведение SDL3/iOS */
     setenv("SDL_IOS_HIDE_HOME_INDICATOR", "2", 1);
@@ -193,7 +202,7 @@ static void naruto_ios_a19_bootstrap(void) {
     snprintf(cache_dir, sizeof(cache_dir), "%s/cache", user_dir);
     snprintf(logs_dir, sizeof(logs_dir), "%s/logs", user_dir);
     snprintf(cfg_path, sizeof(cfg_path), "%s/narutorise.toml", user_dir);
-    snprintf(cfg_stamp, sizeof(cfg_stamp), "%s/.a19_toml_v12_7", user_dir);
+    snprintf(cfg_stamp, sizeof(cfg_stamp), "%s/.a19_toml_v12_11", user_dir);
     snprintf(loc_path, sizeof(loc_path), "%s/data_location.json", docs);
     snprintf(toggles_path, sizeof(toggles_path), "%s/ios_toggles.cfg", user_dir);
     snprintf(env_path, sizeof(env_path), "%s/ios_env.txt", user_dir);
@@ -217,7 +226,7 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         setvbuf(stdout, NULL, _IOFBF, 16384);
         setvbuf(stderr, NULL, _IOLBF, 0);
-        fprintf(stderr, "[ios_bootstrap] v12.7-maxopt qos=UI msaa_default=1 prefill=0 hw_swiz=1 argbuf=1 mtlheap=2 cmd_pool=1 fast_math=1\n");
+        fprintf(stderr, "[ios_bootstrap] v12.11-tbdr-uma qos=SMART msaa=DEFAULT(4x/2x) effect=bilinear hitch=0 prefill=0 hw_swiz=1 argbuf=1 mtlheap=2 cmd_pool=1 fast_math=1\n");
     }
 
     /* 5. Одноразовый сброс кеша пайплайнов при смене флагов MoltenVK */
@@ -251,9 +260,9 @@ static void naruto_ios_a19_bootstrap(void) {
         write_a19_default_toml(cfg_path, user_dir, cache_dir, game_dir);
         FILE *cs = fopen(cfg_stamp, "w");
         if (cs) {
-            fputs("v12_7\n", cs);
+            fputs("v12_11\n", cs);
             fclose(cs);
         }
-        fprintf(stderr, "[ios_bootstrap] Wrote A19 v12.7 default narutorise.toml (msaa_samples=1)\n");
+        fprintf(stderr, "[ios_bootstrap] Wrote A19 v12.11 default narutorise.toml (msaa=default 4x, effect=bilinear, post=none)\n");
     }
 }

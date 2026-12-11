@@ -1,4 +1,4 @@
-// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v12.7 MAXOPT).
+// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v12.11 TBDR+UMA).
 // Self-contained, ARC-enabled, zero CAMetalLayer swizzle, zero background timer when FPS is OFF.
 // Resolution & FPS cap are controlled natively via the game's own DISPLAY / QUALITY settings.
 #import <Foundation/Foundation.h>
@@ -328,7 +328,7 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         pill.layer.borderWidth = 1.0;
         pill.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
         pill.userInteractionEnabled = YES;
-        pill.exclusiveTouch = YES;
+        pill.exclusiveTouch = NO;
 
         UILabel* lbl = [[UILabel alloc] initWithFrame:pill.bounds];
         lbl.font = [UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightSemibold];
@@ -350,7 +350,7 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         panel.layer.cornerRadius = 11.0;
         panel.layer.borderWidth = 1.0;
         panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
-        panel.exclusiveTouch = YES;
+        panel.exclusiveTouch = NO;
         panel.hidden = !self.panelExpanded;
 
         self.wideButton = [self makeToggleButton:@selector(onToggleWide:)];

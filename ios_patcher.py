@@ -1201,7 +1201,7 @@ def patch_platform_posix(pc: Path):
                 old_qos,
                 '\n#if TARGET_OS_IPHONE\n'
                 '  pthread_set_qos_class_self_np(\n'
-                '      priority == ThreadPriority::kLowest ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0);\n'
+                '      priority == ThreadPriority::kLowest ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT, 0);\n'
                 '#else\n'
                 '  pthread_set_qos_class_self_np(\n'
                 '      priority == ThreadPriority::kLowest ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT, 0);\n'
@@ -1283,7 +1283,7 @@ def patch_platform_posix(pc: Path):
             text = prefix + text
         return text
 
-    patch_file(target, transform, tag='PLATFORM_POSIX_V6')
+    patch_file(target, transform, tag='PLATFORM_POSIX_V7')
 
 
 def patch_app_entry(pc: Path):
@@ -2206,12 +2206,188 @@ def patch_plume_fps_hook(plume: Path):
             'std::atomic<PFN_vkQueueSubmit> g_real_vkQueueSubmit{nullptr};\n'
             'std::atomic<PFN_vkWaitForFences> g_real_vkWaitForFences{nullptr};\n'
             'std::atomic<PFN_vkGetFenceStatus> g_real_vkGetFenceStatus{nullptr};\n'
-
+            'std::atomic<PFN_vkCreateImage> g_real_vkCreateImage{nullptr};\n'
+            'std::atomic<PFN_vkCreateRenderPass> g_real_vkCreateRenderPass{nullptr};\n'
+            'std::atomic<PFN_vkCmdBeginRenderPass> g_real_vkCmdBeginRenderPass{nullptr};\n'
+            'std::atomic<PFN_vkCmdDraw> g_real_vkCmdDraw{nullptr};\n'
+            'std::atomic<PFN_vkCmdDrawIndexed> g_real_vkCmdDrawIndexed{nullptr};\n'
+            'std::atomic<PFN_vkCmdDrawIndirect> g_real_vkCmdDrawIndirect{nullptr};\n'
+            'std::atomic<PFN_vkCmdDrawIndexedIndirect> g_real_vkCmdDrawIndexedIndirect{nullptr};\n'
+            'std::atomic<PFN_vkCmdDispatch> g_real_vkCmdDispatch{nullptr};\n'
+            'std::atomic<PFN_vkCmdPipelineBarrier> g_real_vkCmdPipelineBarrier{nullptr};\n'
+            'std::atomic<PFN_vkCmdCopyImage> g_real_vkCmdCopyImage{nullptr};\n'
+            'std::atomic<PFN_vkCmdCopyImageToBuffer> g_real_vkCmdCopyImageToBuffer{nullptr};\n'
+            'std::atomic<PFN_vkCmdBlitImage> g_real_vkCmdBlitImage{nullptr};\n'
+            'std::atomic<PFN_vkCmdResolveImage> g_real_vkCmdResolveImage{nullptr};\n'
+            'std::atomic<PFN_vkCmdCopyBuffer> g_real_vkCmdCopyBuffer{nullptr};\n'
+            'std::atomic<PFN_vkCreateGraphicsPipelines> g_real_vkCreateGraphicsPipelines{nullptr};\n'
+            '#if defined(VK_KHR_swapchain)\n'
+            'std::atomic<PFN_vkQueuePresentKHR> g_real_vkQueuePresentKHR{nullptr};\n'
+            'std::atomic<PFN_vkAcquireNextImageKHR> g_real_vkAcquireNextImageKHR{nullptr};\n'
+            'std::atomic<PFN_vkCreateSwapchainKHR> g_real_vkCreateSwapchainKHR{nullptr};\n'
+            '#endif\n'
+            '#if defined(VK_VERSION_1_2)\n'
+            'std::atomic<PFN_vkWaitSemaphores> g_real_vkWaitSemaphores{nullptr};\n'
+            'std::atomic<PFN_vkCreateRenderPass2> g_real_vkCreateRenderPass2{nullptr};\n'
+            'std::atomic<PFN_vkCmdBeginRenderPass2> g_real_vkCmdBeginRenderPass2{nullptr};\n'
+            '#endif\n'
+            '#if defined(VK_KHR_timeline_semaphore)\n'
+            'std::atomic<PFN_vkWaitSemaphoresKHR> g_real_vkWaitSemaphoresKHR{nullptr};\n'
+            '#endif\n'
+            '#if defined(VK_VERSION_1_3)\n'
+            'std::atomic<PFN_vkQueueSubmit2> g_real_vkQueueSubmit2{nullptr};\n'
+            'std::atomic<PFN_vkCmdBeginRendering> g_real_vkCmdBeginRendering{nullptr};\n'
+            'std::atomic<PFN_vkCmdPipelineBarrier2> g_real_vkCmdPipelineBarrier2{nullptr};\n'
+            '#endif\n'
+            '#if defined(VK_KHR_synchronization2)\n'
+            'std::atomic<PFN_vkQueueSubmit2KHR> g_real_vkQueueSubmit2KHR{nullptr};\n'
+            'std::atomic<PFN_vkCmdPipelineBarrier2KHR> g_real_vkCmdPipelineBarrier2KHR{nullptr};\n'
+            '#endif\n'
+            '#if defined(VK_KHR_dynamic_rendering)\n'
+            'std::atomic<PFN_vkCmdBeginRenderingKHR> g_real_vkCmdBeginRenderingKHR{nullptr};\n'
+            '#endif\n'
             'std::atomic<uint32_t> g_lastSwapchainW{0};\n'
             'std::atomic<uint32_t> g_lastSwapchainH{0};\n'
             'std::atomic<uint32_t> g_swapchainCreateCount{0};\n'
             'std::atomic<uint32_t> g_suboptimalMaskLogs{0};\n'
             'std::atomic<uint32_t> g_outOfDateLogs{0};\n'
+            'std::atomic<uint32_t> g_msaaImgDiagLogs{0};\n'
+            'std::atomic<uint32_t> g_msaaImgTotal{0};\n'
+            'std::atomic<uint32_t> g_rpCreateLogs{0};\n'
+            '// Lightweight per-window Vulkan profiler counters (flushed every 120 frames)\n'
+            'std::atomic<uint32_t> g_profFrames{0};\n'
+            'std::atomic<uint64_t> g_profWinStartNs{0};\n'
+            'std::atomic<uint64_t> g_profSubmitNs{0};\n'
+            'std::atomic<uint64_t> g_profWaitNs{0};\n'
+            'std::atomic<uint64_t> g_profAcqNs{0};\n'
+            'std::atomic<uint64_t> g_profPresNs{0};\n'
+            'std::atomic<uint32_t> g_profSubmits{0};\n'
+            'std::atomic<uint32_t> g_profRPasses{0};\n'
+            'std::atomic<uint32_t> g_profDynRPasses{0};\n'
+            'std::atomic<uint32_t> g_profDraws{0};\n'
+            'std::atomic<uint32_t> g_profDispatches{0};\n'
+            'std::atomic<uint32_t> g_profBarriers{0};\n'
+            'std::atomic<uint32_t> g_profCopies{0};\n'
+            'std::atomic<uint32_t> g_profReadbacks{0};\n'
+            'std::atomic<uint32_t> g_profBlits{0};\n'
+            'std::atomic<uint32_t> g_profResolves{0};\n'
+            'std::atomic<uint32_t> g_profCLoad{0};\n'
+            'std::atomic<uint32_t> g_profCStore{0};\n'
+            'std::atomic<uint32_t> g_profDLoad{0};\n'
+            'std::atomic<uint32_t> g_profDStore{0};\n'
+            'std::atomic<uint32_t> g_profRpResolve{0};\n'
+            'std::atomic<uint32_t> g_profBufCopies{0};\n'
+            'std::atomic<uint32_t> g_profPsoNew{0};\n'
+            '// Lock-free RenderPass metadata cache (256 slots)\n'
+            'constexpr uint32_t kRpCacheMask = 255u;\n'
+            'std::atomic<uint64_t> g_rpCacheKeys[256];\n'
+            'std::atomic<uint32_t> g_rpCacheFlags[256];\n'
+            'enum : uint32_t {\n'
+            '  kRpFlagCLoad   = 1u << 0,\n'
+            '  kRpFlagCStore  = 1u << 1,\n'
+            '  kRpFlagDLoad   = 1u << 2,\n'
+            '  kRpFlagDStore  = 1u << 3,\n'
+            '  kRpFlagResolve = 1u << 4,\n'
+            '  kRpFlagMsaa    = 1u << 5,\n'
+            '};\n'
+            'inline bool naruto_ios_drop_depth_store() {\n'
+            '  static int cached = -1;\n'
+            '  if (cached < 0) {\n'
+            '    const char* v = std::getenv("NARUTO_IOS_DROP_DEPTH_STORE");\n'
+            '    cached = (v && v[0] == \'1\') ? 1 : 0;\n'
+            '  }\n'
+            '  return cached != 0;\n'
+            '}\n'
+            'inline bool naruto_ios_is_depth_format(VkFormat fmt) {\n'
+            '  switch (fmt) {\n'
+            '    case VK_FORMAT_D16_UNORM:\n'
+            '    case VK_FORMAT_X8_D24_UNORM_PACK32:\n'
+            '    case VK_FORMAT_D32_SFLOAT:\n'
+            '    case VK_FORMAT_S8_UINT:\n'
+            '    case VK_FORMAT_D16_UNORM_S8_UINT:\n'
+            '    case VK_FORMAT_D24_UNORM_S8_UINT:\n'
+            '    case VK_FORMAT_D32_SFLOAT_S8_UINT:\n'
+            '      return true;\n'
+            '    default:\n'
+            '      return false;\n'
+            '  }\n'
+            '}\n'
+            'inline void naruto_ios_rp_cache_put(VkRenderPass rp, uint32_t flags) {\n'
+            '  const uint64_t k = reinterpret_cast<uint64_t>(rp);\n'
+            '  if (k == 0) return;\n'
+            '  uint32_t idx = static_cast<uint32_t>((k ^ (k >> 16)) & kRpCacheMask);\n'
+            '  for (uint32_t i = 0; i < 8u; ++i) {\n'
+            '    const uint32_t slot = (idx + i) & kRpCacheMask;\n'
+            '    const uint64_t cur = g_rpCacheKeys[slot].load(std::memory_order_relaxed);\n'
+            '    if (cur == 0 || cur == k || i == 7u) {\n'
+            '      g_rpCacheFlags[slot].store(flags, std::memory_order_release);\n'
+            '      g_rpCacheKeys[slot].store(k, std::memory_order_release);\n'
+            '      return;\n'
+            '    }\n'
+            '  }\n'
+            '}\n'
+            'inline void naruto_ios_rp_cache_note_begin(VkRenderPass rp) {\n'
+            '  const uint64_t k = reinterpret_cast<uint64_t>(rp);\n'
+            '  if (k == 0) return;\n'
+            '  uint32_t idx = static_cast<uint32_t>((k ^ (k >> 16)) & kRpCacheMask);\n'
+            '  for (uint32_t i = 0; i < 8u; ++i) {\n'
+            '    const uint32_t slot = (idx + i) & kRpCacheMask;\n'
+            '    if (g_rpCacheKeys[slot].load(std::memory_order_acquire) == k) {\n'
+            '      const uint32_t f = g_rpCacheFlags[slot].load(std::memory_order_acquire);\n'
+            '      if (f & kRpFlagCLoad)   g_profCLoad.fetch_add(1, std::memory_order_relaxed);\n'
+            '      if (f & kRpFlagCStore)  g_profCStore.fetch_add(1, std::memory_order_relaxed);\n'
+            '      if (f & kRpFlagDLoad)   g_profDLoad.fetch_add(1, std::memory_order_relaxed);\n'
+            '      if (f & kRpFlagDStore)  g_profDStore.fetch_add(1, std::memory_order_relaxed);\n'
+            '      if (f & kRpFlagResolve) g_profRpResolve.fetch_add(1, std::memory_order_relaxed);\n'
+            '      return;\n'
+            '    }\n'
+            '  }\n'
+            '}\n'
+            'inline void naruto_ios_prof_on_present() {\n'
+            '  const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);\n'
+            '  uint64_t startNs = g_profWinStartNs.load(std::memory_order_relaxed);\n'
+            '  if (startNs == 0) {\n'
+            '    g_profWinStartNs.compare_exchange_strong(startNs, nowNs, std::memory_order_relaxed);\n'
+            '    return;\n'
+            '  }\n'
+            '  const uint32_t f = g_profFrames.fetch_add(1, std::memory_order_relaxed) + 1;\n'
+            '  if (f < 120u && (nowNs - startNs) < 3000000000ULL) return;\n'
+            '  if (!g_profWinStartNs.compare_exchange_strong(startNs, nowNs, std::memory_order_acq_rel)) return;\n'
+            '  const uint32_t frames = g_profFrames.exchange(0, std::memory_order_relaxed);\n'
+            '  const double dtSec = static_cast<double>(nowNs - startNs) / 1e9;\n'
+            '  if (frames == 0 || dtSec <= 0.05) return;\n'
+            '  const double invF = 1.0 / static_cast<double>(frames);\n'
+            '  const double fps = static_cast<double>(frames) / dtSec;\n'
+            '  const double subMs  = (static_cast<double>(g_profSubmitNs.exchange(0, std::memory_order_relaxed)) / 1e6) * invF;\n'
+            '  const double waitMs = (static_cast<double>(g_profWaitNs.exchange(0, std::memory_order_relaxed)) / 1e6) * invF;\n'
+            '  const double acqMs  = (static_cast<double>(g_profAcqNs.exchange(0, std::memory_order_relaxed)) / 1e6) * invF;\n'
+            '  const double presMs = (static_cast<double>(g_profPresNs.exchange(0, std::memory_order_relaxed)) / 1e6) * invF;\n'
+            '  const double sub    = static_cast<double>(g_profSubmits.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const double rp     = static_cast<double>(g_profRPasses.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const double dynRp  = static_cast<double>(g_profDynRPasses.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const double draws  = static_cast<double>(g_profDraws.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const double disp   = static_cast<double>(g_profDispatches.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const double bar    = static_cast<double>(g_profBarriers.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const double copy   = static_cast<double>(g_profCopies.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const double rb     = static_cast<double>(g_profReadbacks.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const double blit   = static_cast<double>(g_profBlits.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const double res    = static_cast<double>(g_profResolves.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const double cLoad  = static_cast<double>(g_profCLoad.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const double cStore = static_cast<double>(g_profCStore.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const double dLoad  = static_cast<double>(g_profDLoad.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const double dStore = static_cast<double>(g_profDStore.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const double rpRes  = static_cast<double>(g_profRpResolve.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const double bufCp  = static_cast<double>(g_profBufCopies.exchange(0, std::memory_order_relaxed)) * invF;\n'
+            '  const uint32_t psoN = g_profPsoNew.exchange(0, std::memory_order_relaxed);\n'
+            '  const uint32_t msaaCnt = g_msaaImgTotal.load(std::memory_order_relaxed);\n'
+            '  std::fprintf(stderr,\n'
+            '               "[ios_vk_prof] fps=%.1f (%.1fms) | cpu: sub=%.1fms wait=%.1fms acq=%.1fms pres=%.1fms | "\n'
+            '               "frame: sub=%.1f rp=%.1f(dyn=%.1f) draws=%.0f disp=%.1f bar=%.1f copy=%.1f bcp=%.1f rb=%.1f blit=%.1f res=%.1f | "\n'
+            '               "tbdr: cL=%.1f cS=%.1f dL=%.1f dS=%.1f rpRes=%.1f psoNew=%u msaaImgs=%u\\n",\n'
+            '               fps, 1000.0 / fps, subMs, waitMs, acqMs, presMs,\n'
+            '               sub, rp, dynRp, draws, disp, bar, copy, bufCp, rb, blit, res,\n'
+            '               cLoad, cStore, dLoad, dStore, rpRes, psoN, msaaCnt);\n'
+            '}\n'
             'inline void naruto_ios_boost_render_thread_once() {\n'
             '  thread_local bool boosted = false;\n'
             '  if (__builtin_expect(!boosted, 0)) {\n'
@@ -2219,23 +2395,6 @@ def patch_plume_fps_hook(plume: Path):
             '    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);\n'
             '  }\n'
             '}\n'
-            '#if defined(VK_KHR_swapchain)\n'
-            'std::atomic<PFN_vkQueuePresentKHR> g_real_vkQueuePresentKHR{nullptr};\n'
-            'std::atomic<PFN_vkAcquireNextImageKHR> g_real_vkAcquireNextImageKHR{nullptr};\n'
-            'std::atomic<PFN_vkCreateSwapchainKHR> g_real_vkCreateSwapchainKHR{nullptr};\n'
-            '#endif\n'
-            '#if defined(VK_VERSION_1_3)\n'
-            'std::atomic<PFN_vkQueueSubmit2> g_real_vkQueueSubmit2{nullptr};\n'
-            '#endif\n'
-            '#if defined(VK_KHR_synchronization2)\n'
-            'std::atomic<PFN_vkQueueSubmit2KHR> g_real_vkQueueSubmit2KHR{nullptr};\n'
-            '#endif\n'
-            '#if defined(VK_VERSION_1_2)\n'
-            'std::atomic<PFN_vkWaitSemaphores> g_real_vkWaitSemaphores{nullptr};\n'
-            '#endif\n'
-            '#if defined(VK_KHR_timeline_semaphore)\n'
-            'std::atomic<PFN_vkWaitSemaphoresKHR> g_real_vkWaitSemaphoresKHR{nullptr};\n'
-            '#endif\n'
             'bool naruto_ios_should_mask_suboptimal() {\n'
             '  static int cached = -1;\n'
             '  if (cached < 0) {\n'
@@ -2328,8 +2487,11 @@ def patch_plume_fps_hook(plume: Path):
             '  }\n'
             '  naruto_ios_boost_render_thread_once();\n'
             '  naruto_ios_gpu_enter();\n'
+            '  const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);\n'
             '  auto fn = g_real_vkQueueSubmit.load(std::memory_order_acquire);\n'
             '  VkResult r = fn ? fn(queue, submitCount, pSubmits, fence) : VK_ERROR_DEVICE_LOST;\n'
+            '  g_profSubmitNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);\n'
+            '  g_profSubmits.fetch_add(1, std::memory_order_relaxed);\n'
             '  naruto_ios_gpu_leave();\n'
             '  return r;\n'
             '}\n'
@@ -2338,8 +2500,11 @@ def patch_plume_fps_hook(plume: Path):
             '    VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence) {\n'
             '  naruto_ios_boost_render_thread_once();\n'
             '  naruto_ios_gpu_enter();\n'
+            '  const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);\n'
             '  auto fn = g_real_vkQueueSubmit2.load(std::memory_order_acquire);\n'
             '  VkResult r = fn ? fn(queue, submitCount, pSubmits, fence) : VK_ERROR_DEVICE_LOST;\n'
+            '  g_profSubmitNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);\n'
+            '  g_profSubmits.fetch_add(1, std::memory_order_relaxed);\n'
             '  naruto_ios_gpu_leave();\n'
             '  return r;\n'
             '}\n'
@@ -2349,8 +2514,11 @@ def patch_plume_fps_hook(plume: Path):
             '    VkQueue queue, uint32_t submitCount, const VkSubmitInfo2KHR* pSubmits, VkFence fence) {\n'
             '  naruto_ios_boost_render_thread_once();\n'
             '  naruto_ios_gpu_enter();\n'
+            '  const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);\n'
             '  auto fn = g_real_vkQueueSubmit2KHR.load(std::memory_order_acquire);\n'
             '  VkResult r = fn ? fn(queue, submitCount, pSubmits, fence) : VK_ERROR_DEVICE_LOST;\n'
+            '  g_profSubmitNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);\n'
+            '  g_profSubmits.fetch_add(1, std::memory_order_relaxed);\n'
             '  naruto_ios_gpu_leave();\n'
             '  return r;\n'
             '}\n'
@@ -2360,8 +2528,10 @@ def patch_plume_fps_hook(plume: Path):
             '    VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {\n'
             '  naruto_ios_boost_render_thread_once();\n'
             '  naruto_ios_gpu_enter();\n'
+            '  const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);\n'
             '  auto fn = g_real_vkQueuePresentKHR.load(std::memory_order_acquire);\n'
             '  VkResult r = fn ? fn(queue, pPresentInfo) : VK_ERROR_DEVICE_LOST;\n'
+            '  g_profPresNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);\n'
             '  naruto_ios_gpu_leave();\n'
             '  if (r == VK_SUBOPTIMAL_KHR && naruto_ios_should_mask_suboptimal()) {\n'
             '    const uint32_t n = g_suboptimalMaskLogs.fetch_add(1, std::memory_order_relaxed) + 1;\n'
@@ -2377,6 +2547,7 @@ def patch_plume_fps_hook(plume: Path):
             '  }\n'
             '  if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {\n'
             '    naruto_ios_note_frame_present();\n'
+            '    naruto_ios_prof_on_present();\n'
             '  }\n'
             '  return r;\n'
             '}\n'
@@ -2384,8 +2555,10 @@ def patch_plume_fps_hook(plume: Path):
             '    VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,\n'
             '    VkSemaphore semaphore, VkFence fence, uint32_t* pImageIndex) {\n'
             '  if (__builtin_expect(naruto_ios_gpu_is_paused(), 0)) naruto_ios_gpu_wait_if_paused();\n'
+            '  const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);\n'
             '  auto fn = g_real_vkAcquireNextImageKHR.load(std::memory_order_acquire);\n'
             '  VkResult r = fn ? fn(device, swapchain, timeout, semaphore, fence, pImageIndex) : VK_ERROR_DEVICE_LOST;\n'
+            '  g_profAcqNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);\n'
             '  if (r == VK_SUBOPTIMAL_KHR && naruto_ios_should_mask_suboptimal()) {\n'
             '    const uint32_t n = g_suboptimalMaskLogs.fetch_add(1, std::memory_order_relaxed) + 1;\n'
             '    if (n <= 5u) {\n'
@@ -2477,7 +2650,11 @@ def patch_plume_fps_hook(plume: Path):
             '  for (;;) {\n'
             '    naruto_ios_gpu_wait_if_paused();\n'
             '    const uint64_t ep = naruto_ios_gpu_pause_epoch();\n'
+            '    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);\n'
             '    VkResult r = fn(device, fenceCount, pFences, waitAll, timeout);\n'
+            '    if (timeout > 0) {\n'
+            '      g_profWaitNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);\n'
+            '    }\n'
             '    if (r == VK_TIMEOUT && (naruto_ios_gpu_is_paused() || naruto_ios_gpu_pause_epoch() != ep)) {\n'
             '      continue;\n'
             '    }\n'
@@ -2492,7 +2669,11 @@ def patch_plume_fps_hook(plume: Path):
             '  for (;;) {\n'
             '    naruto_ios_gpu_wait_if_paused();\n'
             '    const uint64_t ep = naruto_ios_gpu_pause_epoch();\n'
+            '    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);\n'
             '    VkResult r = fn(device, pWaitInfo, timeout);\n'
+            '    if (timeout > 0) {\n'
+            '      g_profWaitNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);\n'
+            '    }\n'
             '    if (r == VK_TIMEOUT && (naruto_ios_gpu_is_paused() || naruto_ios_gpu_pause_epoch() != ep)) {\n'
             '      continue;\n'
             '    }\n'
@@ -2508,7 +2689,11 @@ def patch_plume_fps_hook(plume: Path):
             '  for (;;) {\n'
             '    naruto_ios_gpu_wait_if_paused();\n'
             '    const uint64_t ep = naruto_ios_gpu_pause_epoch();\n'
+            '    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);\n'
             '    VkResult r = fn(device, pWaitInfo, timeout);\n'
+            '    if (timeout > 0) {\n'
+            '      g_profWaitNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);\n'
+            '    }\n'
             '    if (r == VK_TIMEOUT && (naruto_ios_gpu_is_paused() || naruto_ios_gpu_pause_epoch() != ep)) {\n'
             '      continue;\n'
             '    }\n'
@@ -2525,6 +2710,303 @@ def patch_plume_fps_hook(plume: Path):
             '  if (__builtin_expect(naruto_ios_gpu_is_paused(), 0)) naruto_ios_gpu_wait_if_paused();\n'
             '  auto fn = g_real_vkQueueWaitIdle.load(std::memory_order_acquire);\n'
             '  return fn ? fn(queue) : VK_ERROR_DEVICE_LOST;\n'
+            '}\n'
+            'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkCreateImage(\n'
+            '    VkDevice device, const VkImageCreateInfo* pCreateInfo,\n'
+            '    const VkAllocationCallbacks* pAllocator, VkImage* pImage) {\n'
+            '  auto fn = g_real_vkCreateImage.load(std::memory_order_acquire);\n'
+            '  if (!fn) return VK_ERROR_DEVICE_LOST;\n'
+            '  if (pCreateInfo) {\n'
+            '    const uint32_t samples = static_cast<uint32_t>(pCreateInfo->samples);\n'
+            '    if (samples > 1u) g_msaaImgTotal.fetch_add(1, std::memory_order_relaxed);\n'
+            '    const bool isAttachment = (pCreateInfo->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;\n'
+            '    if (samples > 1u || (isAttachment && pCreateInfo->extent.width >= 256u)) {\n'
+            '      const uint32_t n = g_msaaImgDiagLogs.fetch_add(1, std::memory_order_relaxed) + 1;\n'
+            '      if (n <= 24u) {\n'
+            '        std::fprintf(stderr, "[ios_msaa] vkCreateImage #%u %ux%u fmt=%d samples=%ux usage=0x%x\\n",\n'
+            '                     n, pCreateInfo->extent.width, pCreateInfo->extent.height,\n'
+            '                     static_cast<int>(pCreateInfo->format), samples,\n'
+            '                     static_cast<unsigned>(pCreateInfo->usage));\n'
+            '      }\n'
+            '    }\n'
+            '  }\n'
+            '  return fn(device, pCreateInfo, pAllocator, pImage);\n'
+            '}\n'
+            'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkCreateRenderPass(\n'
+            '    VkDevice device, const VkRenderPassCreateInfo* pCreateInfo,\n'
+            '    const VkAllocationCallbacks* pAllocator, VkRenderPass* pRenderPass) {\n'
+            '  auto fn = g_real_vkCreateRenderPass.load(std::memory_order_acquire);\n'
+            '  if (!fn) return VK_ERROR_DEVICE_LOST;\n'
+            '  const VkRenderPassCreateInfo* useCi = pCreateInfo;\n'
+            '  VkRenderPassCreateInfo modCi;\n'
+            '  std::vector<VkAttachmentDescription> modAtts;\n'
+            '  uint32_t flags = 0;\n'
+            '  uint32_t maxSamples = 1u;\n'
+            '  if (pCreateInfo && pCreateInfo->attachmentCount > 0 && pCreateInfo->pAttachments) {\n'
+            '    const bool dropDepth = naruto_ios_drop_depth_store();\n'
+            '    if (dropDepth) {\n'
+            '      modCi = *pCreateInfo;\n'
+            '      modAtts.assign(pCreateInfo->pAttachments, pCreateInfo->pAttachments + pCreateInfo->attachmentCount);\n'
+            '      for (auto& a : modAtts) {\n'
+            '        if (naruto_ios_is_depth_format(a.format)) {\n'
+            '          a.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;\n'
+            '          a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;\n'
+            '        }\n'
+            '      }\n'
+            '      modCi.pAttachments = modAtts.data();\n'
+            '      useCi = &modCi;\n'
+            '    }\n'
+            '    for (uint32_t i = 0; i < useCi->attachmentCount; ++i) {\n'
+            '      const auto& a = useCi->pAttachments[i];\n'
+            '      const uint32_t s = static_cast<uint32_t>(a.samples);\n'
+            '      if (s > maxSamples) maxSamples = s;\n'
+            '      if (s > 1u) flags |= kRpFlagMsaa;\n'
+            '      const bool isDepth = naruto_ios_is_depth_format(a.format);\n'
+            '      if (isDepth) {\n'
+            '        if (a.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) flags |= kRpFlagDLoad;\n'
+            '        if (a.storeOp == VK_ATTACHMENT_STORE_OP_STORE) flags |= kRpFlagDStore;\n'
+            '      } else {\n'
+            '        if (a.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) flags |= kRpFlagCLoad;\n'
+            '        if (a.storeOp == VK_ATTACHMENT_STORE_OP_STORE) flags |= kRpFlagCStore;\n'
+            '      }\n'
+            '    }\n'
+            '    if (useCi->pSubpasses) {\n'
+            '      for (uint32_t i = 0; i < useCi->subpassCount; ++i) {\n'
+            '        if (useCi->pSubpasses[i].pResolveAttachments != nullptr) flags |= kRpFlagResolve;\n'
+            '      }\n'
+            '    }\n'
+            '  }\n'
+            '  VkResult r = fn(device, useCi, pAllocator, pRenderPass);\n'
+            '  if (r == VK_SUCCESS && pRenderPass && *pRenderPass != VK_NULL_HANDLE) {\n'
+            '    naruto_ios_rp_cache_put(*pRenderPass, flags);\n'
+            '    const uint32_t n = g_rpCreateLogs.fetch_add(1, std::memory_order_relaxed) + 1;\n'
+            '    if (n <= 24u && useCi) {\n'
+            '      std::fprintf(stderr, "[ios_rp] create #%u atts=%u sub=%u maxSamples=%ux cL=%d cS=%d dL=%d dS=%d res=%d\\n",\n'
+            '                   n, useCi->attachmentCount, useCi->subpassCount, maxSamples,\n'
+            '                   (flags & kRpFlagCLoad) ? 1 : 0, (flags & kRpFlagCStore) ? 1 : 0,\n'
+            '                   (flags & kRpFlagDLoad) ? 1 : 0, (flags & kRpFlagDStore) ? 1 : 0,\n'
+            '                   (flags & kRpFlagResolve) ? 1 : 0);\n'
+            '    }\n'
+            '  }\n'
+            '  return r;\n'
+            '}\n'
+            '#if defined(VK_VERSION_1_2)\n'
+            'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkCreateRenderPass2(\n'
+            '    VkDevice device, const VkRenderPassCreateInfo2* pCreateInfo,\n'
+            '    const VkAllocationCallbacks* pAllocator, VkRenderPass* pRenderPass) {\n'
+            '  auto fn = g_real_vkCreateRenderPass2.load(std::memory_order_acquire);\n'
+            '  if (!fn) return VK_ERROR_DEVICE_LOST;\n'
+            '  uint32_t flags = 0;\n'
+            '  uint32_t maxSamples = 1u;\n'
+            '  if (pCreateInfo && pCreateInfo->pAttachments) {\n'
+            '    for (uint32_t i = 0; i < pCreateInfo->attachmentCount; ++i) {\n'
+            '      const auto& a = pCreateInfo->pAttachments[i];\n'
+            '      const uint32_t s = static_cast<uint32_t>(a.samples);\n'
+            '      if (s > maxSamples) maxSamples = s;\n'
+            '      if (s > 1u) flags |= kRpFlagMsaa;\n'
+            '      const bool isDepth = naruto_ios_is_depth_format(a.format);\n'
+            '      if (isDepth) {\n'
+            '        if (a.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) flags |= kRpFlagDLoad;\n'
+            '        if (a.storeOp == VK_ATTACHMENT_STORE_OP_STORE) flags |= kRpFlagDStore;\n'
+            '      } else {\n'
+            '        if (a.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) flags |= kRpFlagCLoad;\n'
+            '        if (a.storeOp == VK_ATTACHMENT_STORE_OP_STORE) flags |= kRpFlagCStore;\n'
+            '      }\n'
+            '    }\n'
+            '    if (pCreateInfo->pSubpasses) {\n'
+            '      for (uint32_t i = 0; i < pCreateInfo->subpassCount; ++i) {\n'
+            '        if (pCreateInfo->pSubpasses[i].pResolveAttachments != nullptr) flags |= kRpFlagResolve;\n'
+            '      }\n'
+            '    }\n'
+            '  }\n'
+            '  VkResult r = fn(device, pCreateInfo, pAllocator, pRenderPass);\n'
+            '  if (r == VK_SUCCESS && pRenderPass && *pRenderPass != VK_NULL_HANDLE) {\n'
+            '    naruto_ios_rp_cache_put(*pRenderPass, flags);\n'
+            '    const uint32_t n = g_rpCreateLogs.fetch_add(1, std::memory_order_relaxed) + 1;\n'
+            '    if (n <= 24u && pCreateInfo) {\n'
+            '      std::fprintf(stderr, "[ios_rp] create2 #%u atts=%u sub=%u maxSamples=%ux cL=%d cS=%d dL=%d dS=%d res=%d\\n",\n'
+            '                   n, pCreateInfo->attachmentCount, pCreateInfo->subpassCount, maxSamples,\n'
+            '                   (flags & kRpFlagCLoad) ? 1 : 0, (flags & kRpFlagCStore) ? 1 : 0,\n'
+            '                   (flags & kRpFlagDLoad) ? 1 : 0, (flags & kRpFlagDStore) ? 1 : 0,\n'
+            '                   (flags & kRpFlagResolve) ? 1 : 0);\n'
+            '    }\n'
+            '  }\n'
+            '  return r;\n'
+            '}\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdBeginRenderPass2(\n'
+            '    VkCommandBuffer cmd, const VkRenderPassBeginInfo* pRenderPassBegin, const VkSubpassBeginInfo* pSubpassBeginInfo) {\n'
+            '  g_profRPasses.fetch_add(1, std::memory_order_relaxed);\n'
+            '  if (pRenderPassBegin) naruto_ios_rp_cache_note_begin(pRenderPassBegin->renderPass);\n'
+            '  auto fn = g_real_vkCmdBeginRenderPass2.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(cmd, pRenderPassBegin, pSubpassBeginInfo);\n'
+            '}\n'
+            '#endif\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdBeginRenderPass(\n'
+            '    VkCommandBuffer cmd, const VkRenderPassBeginInfo* pRenderPassBegin, VkSubpassContents contents) {\n'
+            '  g_profRPasses.fetch_add(1, std::memory_order_relaxed);\n'
+            '  if (pRenderPassBegin) naruto_ios_rp_cache_note_begin(pRenderPassBegin->renderPass);\n'
+            '  auto fn = g_real_vkCmdBeginRenderPass.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(cmd, pRenderPassBegin, contents);\n'
+            '}\n'
+            '#if defined(VK_VERSION_1_3) || defined(VK_KHR_dynamic_rendering)\n'
+            'inline void naruto_ios_account_dynamic_rendering(const VkRenderingInfo* pInfo) {\n'
+            '  g_profRPasses.fetch_add(1, std::memory_order_relaxed);\n'
+            '  g_profDynRPasses.fetch_add(1, std::memory_order_relaxed);\n'
+            '  if (!pInfo) return;\n'
+            '  bool cL = false, cS = false, res = false;\n'
+            '  for (uint32_t i = 0; i < pInfo->colorAttachmentCount; ++i) {\n'
+            '    const auto& a = pInfo->pColorAttachments[i];\n'
+            '    if (a.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) cL = true;\n'
+            '    if (a.storeOp == VK_ATTACHMENT_STORE_OP_STORE) cS = true;\n'
+            '    if (a.resolveMode != VK_RESOLVE_MODE_NONE && a.resolveImageView != VK_NULL_HANDLE) res = true;\n'
+            '  }\n'
+            '  if (cL) g_profCLoad.fetch_add(1, std::memory_order_relaxed);\n'
+            '  if (cS) g_profCStore.fetch_add(1, std::memory_order_relaxed);\n'
+            '  if (res) g_profRpResolve.fetch_add(1, std::memory_order_relaxed);\n'
+            '  if (pInfo->pDepthAttachment) {\n'
+            '    if (pInfo->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) g_profDLoad.fetch_add(1, std::memory_order_relaxed);\n'
+            '    if (pInfo->pDepthAttachment->storeOp == VK_ATTACHMENT_STORE_OP_STORE) g_profDStore.fetch_add(1, std::memory_order_relaxed);\n'
+            '  }\n'
+            '}\n'
+            '#endif\n'
+            '#if defined(VK_VERSION_1_3)\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* pInfo) {\n'
+            '  const VkRenderingInfo* useInfo = pInfo;\n'
+            '  VkRenderingInfo modInfo;\n'
+            '  VkRenderingAttachmentInfo modDepth, modStencil;\n'
+            '  if (pInfo && naruto_ios_drop_depth_store() && (pInfo->pDepthAttachment || pInfo->pStencilAttachment)) {\n'
+            '    modInfo = *pInfo;\n'
+            '    if (pInfo->pDepthAttachment) {\n'
+            '      modDepth = *pInfo->pDepthAttachment;\n'
+            '      modDepth.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;\n'
+            '      modInfo.pDepthAttachment = &modDepth;\n'
+            '    }\n'
+            '    if (pInfo->pStencilAttachment) {\n'
+            '      modStencil = *pInfo->pStencilAttachment;\n'
+            '      modStencil.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;\n'
+            '      modInfo.pStencilAttachment = &modStencil;\n'
+            '    }\n'
+            '    useInfo = &modInfo;\n'
+            '  }\n'
+            '  naruto_ios_account_dynamic_rendering(useInfo);\n'
+            '  auto fn = g_real_vkCmdBeginRendering.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(cmd, useInfo);\n'
+            '}\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo* pDep) {\n'
+            '  g_profBarriers.fetch_add(1, std::memory_order_relaxed);\n'
+            '  auto fn = g_real_vkCmdPipelineBarrier2.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(cmd, pDep);\n'
+            '}\n'
+            '#endif\n'
+            '#if defined(VK_KHR_dynamic_rendering)\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdBeginRenderingKHR(VkCommandBuffer cmd, const VkRenderingInfoKHR* pInfo) {\n'
+            '  const VkRenderingInfoKHR* useInfo = pInfo;\n'
+            '  VkRenderingInfoKHR modInfo;\n'
+            '  VkRenderingAttachmentInfoKHR modDepth, modStencil;\n'
+            '  if (pInfo && naruto_ios_drop_depth_store() && (pInfo->pDepthAttachment || pInfo->pStencilAttachment)) {\n'
+            '    modInfo = *pInfo;\n'
+            '    if (pInfo->pDepthAttachment) {\n'
+            '      modDepth = *pInfo->pDepthAttachment;\n'
+            '      modDepth.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;\n'
+            '      modInfo.pDepthAttachment = &modDepth;\n'
+            '    }\n'
+            '    if (pInfo->pStencilAttachment) {\n'
+            '      modStencil = *pInfo->pStencilAttachment;\n'
+            '      modStencil.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;\n'
+            '      modInfo.pStencilAttachment = &modStencil;\n'
+            '    }\n'
+            '    useInfo = &modInfo;\n'
+            '  }\n'
+            '  naruto_ios_account_dynamic_rendering(useInfo);\n'
+            '  auto fn = g_real_vkCmdBeginRenderingKHR.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(cmd, useInfo);\n'
+            '}\n'
+            '#endif\n'
+            '#if defined(VK_KHR_synchronization2)\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdPipelineBarrier2KHR(VkCommandBuffer cmd, const VkDependencyInfoKHR* pDep) {\n'
+            '  g_profBarriers.fetch_add(1, std::memory_order_relaxed);\n'
+            '  auto fn = g_real_vkCmdPipelineBarrier2KHR.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(cmd, pDep);\n'
+            '}\n'
+            '#endif\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdDraw(\n'
+            '    VkCommandBuffer cmd, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {\n'
+            '  g_profDraws.fetch_add(1, std::memory_order_relaxed);\n'
+            '  auto fn = g_real_vkCmdDraw.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(cmd, vc, ic, fv, fi);\n'
+            '}\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdDrawIndexed(\n'
+            '    VkCommandBuffer cmd, uint32_t idxC, uint32_t instC, uint32_t fIdx, int32_t vOff, uint32_t fInst) {\n'
+            '  g_profDraws.fetch_add(1, std::memory_order_relaxed);\n'
+            '  auto fn = g_real_vkCmdDrawIndexed.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(cmd, idxC, instC, fIdx, vOff, fInst);\n'
+            '}\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdDrawIndirect(\n'
+            '    VkCommandBuffer cmd, VkBuffer buf, VkDeviceSize off, uint32_t dc, uint32_t stride) {\n'
+            '  g_profDraws.fetch_add(dc ? dc : 1u, std::memory_order_relaxed);\n'
+            '  auto fn = g_real_vkCmdDrawIndirect.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(cmd, buf, off, dc, stride);\n'
+            '}\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdDrawIndexedIndirect(\n'
+            '    VkCommandBuffer cmd, VkBuffer buf, VkDeviceSize off, uint32_t dc, uint32_t stride) {\n'
+            '  g_profDraws.fetch_add(dc ? dc : 1u, std::memory_order_relaxed);\n'
+            '  auto fn = g_real_vkCmdDrawIndexedIndirect.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(cmd, buf, off, dc, stride);\n'
+            '}\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdDispatch(\n'
+            '    VkCommandBuffer cmd, uint32_t gx, uint32_t gy, uint32_t gz) {\n'
+            '  g_profDispatches.fetch_add(1, std::memory_order_relaxed);\n'
+            '  auto fn = g_real_vkCmdDispatch.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(cmd, gx, gy, gz);\n'
+            '}\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdPipelineBarrier(\n'
+            '    VkCommandBuffer cmd, VkPipelineStageFlags srcMask, VkPipelineStageFlags dstMask, VkDependencyFlags depFlags,\n'
+            '    uint32_t memCount, const VkMemoryBarrier* pMem, uint32_t bufCount, const VkBufferMemoryBarrier* pBuf,\n'
+            '    uint32_t imgCount, const VkImageMemoryBarrier* pImg) {\n'
+            '  g_profBarriers.fetch_add(1, std::memory_order_relaxed);\n'
+            '  auto fn = g_real_vkCmdPipelineBarrier.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(cmd, srcMask, dstMask, depFlags, memCount, pMem, bufCount, pBuf, imgCount, pImg);\n'
+            '}\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdCopyImage(\n'
+            '    VkCommandBuffer cmd, VkImage src, VkImageLayout srcL, VkImage dst, VkImageLayout dstL,\n'
+            '    uint32_t regCount, const VkImageCopy* pRegs) {\n'
+            '  g_profCopies.fetch_add(1, std::memory_order_relaxed);\n'
+            '  auto fn = g_real_vkCmdCopyImage.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(cmd, src, srcL, dst, dstL, regCount, pRegs);\n'
+            '}\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdCopyImageToBuffer(\n'
+            '    VkCommandBuffer cmd, VkImage src, VkImageLayout srcL, VkBuffer dst,\n'
+            '    uint32_t regCount, const VkBufferImageCopy* pRegs) {\n'
+            '  g_profReadbacks.fetch_add(1, std::memory_order_relaxed);\n'
+            '  auto fn = g_real_vkCmdCopyImageToBuffer.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(cmd, src, srcL, dst, regCount, pRegs);\n'
+            '}\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdBlitImage(\n'
+            '    VkCommandBuffer cmd, VkImage src, VkImageLayout srcL, VkImage dst, VkImageLayout dstL,\n'
+            '    uint32_t regCount, const VkImageBlit* pRegs, VkFilter filter) {\n'
+            '  g_profBlits.fetch_add(1, std::memory_order_relaxed);\n'
+            '  auto fn = g_real_vkCmdBlitImage.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(cmd, src, srcL, dst, dstL, regCount, pRegs, filter);\n'
+            '}\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdResolveImage(\n'
+            '    VkCommandBuffer cmd, VkImage src, VkImageLayout srcL, VkImage dst, VkImageLayout dstL,\n'
+            '    uint32_t regCount, const VkImageResolve* pRegs) {\n'
+            '  g_profResolves.fetch_add(1, std::memory_order_relaxed);\n'
+            '  auto fn = g_real_vkCmdResolveImage.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(cmd, src, srcL, dst, dstL, regCount, pRegs);\n'
+            '}\n'
+            'VKAPI_ATTR void VKAPI_CALL naruto_ios_proxy_vkCmdCopyBuffer(\n'
+            '    VkCommandBuffer cmd, VkBuffer src, VkBuffer dst, uint32_t regCount, const VkBufferCopy* pRegs) {\n'
+            '  g_profBufCopies.fetch_add(1, std::memory_order_relaxed);\n'
+            '  auto fn = g_real_vkCmdCopyBuffer.load(std::memory_order_acquire);\n'
+            '  if (fn) fn(cmd, src, dst, regCount, pRegs);\n'
+            '}\n'
+            'VKAPI_ATTR VkResult VKAPI_CALL naruto_ios_proxy_vkCreateGraphicsPipelines(\n'
+            '    VkDevice dev, VkPipelineCache cache, uint32_t createInfoCount,\n'
+            '    const VkGraphicsPipelineCreateInfo* pCreateInfos, const VkAllocationCallbacks* pAlloc, VkPipeline* pPipes) {\n'
+            '  g_profPsoNew.fetch_add(createInfoCount, std::memory_order_relaxed);\n'
+            '  auto fn = g_real_vkCreateGraphicsPipelines.load(std::memory_order_acquire);\n'
+            '  return fn ? fn(dev, cache, createInfoCount, pCreateInfos, pAlloc, pPipes) : VK_ERROR_DEVICE_LOST;\n'
             '}\n'
             'VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL naruto_ios_proxy_vkGetDeviceProcAddr(VkDevice device, const char* pName);\n'
             'VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL naruto_ios_proxy_vkGetInstanceProcAddr(VkInstance instance, const char* pName);\n'
@@ -2565,6 +3047,66 @@ def patch_plume_fps_hook(plume: Path):
             '    g_real_vkGetFenceStatus.store(reinterpret_cast<PFN_vkGetFenceStatus>(realFn), std::memory_order_release);\n'
             '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkGetFenceStatus);\n'
             '  }\n'
+            '  if (std::strcmp(pName, "vkCreateImage") == 0) {\n'
+            '    g_real_vkCreateImage.store(reinterpret_cast<PFN_vkCreateImage>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCreateImage);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCreateRenderPass") == 0) {\n'
+            '    g_real_vkCreateRenderPass.store(reinterpret_cast<PFN_vkCreateRenderPass>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCreateRenderPass);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCmdBeginRenderPass") == 0) {\n'
+            '    g_real_vkCmdBeginRenderPass.store(reinterpret_cast<PFN_vkCmdBeginRenderPass>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCmdBeginRenderPass);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCmdDraw") == 0) {\n'
+            '    g_real_vkCmdDraw.store(reinterpret_cast<PFN_vkCmdDraw>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCmdDraw);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCmdDrawIndexed") == 0) {\n'
+            '    g_real_vkCmdDrawIndexed.store(reinterpret_cast<PFN_vkCmdDrawIndexed>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCmdDrawIndexed);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCmdDrawIndirect") == 0) {\n'
+            '    g_real_vkCmdDrawIndirect.store(reinterpret_cast<PFN_vkCmdDrawIndirect>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCmdDrawIndirect);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCmdDrawIndexedIndirect") == 0) {\n'
+            '    g_real_vkCmdDrawIndexedIndirect.store(reinterpret_cast<PFN_vkCmdDrawIndexedIndirect>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCmdDrawIndexedIndirect);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCmdDispatch") == 0) {\n'
+            '    g_real_vkCmdDispatch.store(reinterpret_cast<PFN_vkCmdDispatch>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCmdDispatch);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCmdPipelineBarrier") == 0) {\n'
+            '    g_real_vkCmdPipelineBarrier.store(reinterpret_cast<PFN_vkCmdPipelineBarrier>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCmdPipelineBarrier);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCmdCopyImage") == 0) {\n'
+            '    g_real_vkCmdCopyImage.store(reinterpret_cast<PFN_vkCmdCopyImage>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCmdCopyImage);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCmdCopyImageToBuffer") == 0) {\n'
+            '    g_real_vkCmdCopyImageToBuffer.store(reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCmdCopyImageToBuffer);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCmdBlitImage") == 0) {\n'
+            '    g_real_vkCmdBlitImage.store(reinterpret_cast<PFN_vkCmdBlitImage>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCmdBlitImage);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCmdResolveImage") == 0) {\n'
+            '    g_real_vkCmdResolveImage.store(reinterpret_cast<PFN_vkCmdResolveImage>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCmdResolveImage);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCmdCopyBuffer") == 0) {\n'
+            '    g_real_vkCmdCopyBuffer.store(reinterpret_cast<PFN_vkCmdCopyBuffer>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCmdCopyBuffer);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCreateGraphicsPipelines") == 0) {\n'
+            '    g_real_vkCreateGraphicsPipelines.store(reinterpret_cast<PFN_vkCreateGraphicsPipelines>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCreateGraphicsPipelines);\n'
+            '  }\n'
             '#if defined(VK_KHR_swapchain)\n'
             '  if (std::strcmp(pName, "vkQueuePresentKHR") == 0) {\n'
             '    g_real_vkQueuePresentKHR.store(reinterpret_cast<PFN_vkQueuePresentKHR>(realFn), std::memory_order_release);\n'
@@ -2579,10 +3121,38 @@ def patch_plume_fps_hook(plume: Path):
             '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCreateSwapchainKHR);\n'
             '  }\n'
             '#endif\n'
+            '#if defined(VK_VERSION_1_2)\n'
+            '  if (std::strcmp(pName, "vkWaitSemaphores") == 0) {\n'
+            '    g_real_vkWaitSemaphores.store(reinterpret_cast<PFN_vkWaitSemaphores>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkWaitSemaphores);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCreateRenderPass2") == 0) {\n'
+            '    g_real_vkCreateRenderPass2.store(reinterpret_cast<PFN_vkCreateRenderPass2>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCreateRenderPass2);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCmdBeginRenderPass2") == 0) {\n'
+            '    g_real_vkCmdBeginRenderPass2.store(reinterpret_cast<PFN_vkCmdBeginRenderPass2>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCmdBeginRenderPass2);\n'
+            '  }\n'
+            '#endif\n'
+            '#if defined(VK_KHR_timeline_semaphore)\n'
+            '  if (std::strcmp(pName, "vkWaitSemaphoresKHR") == 0) {\n'
+            '    g_real_vkWaitSemaphoresKHR.store(reinterpret_cast<PFN_vkWaitSemaphoresKHR>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkWaitSemaphoresKHR);\n'
+            '  }\n'
+            '#endif\n'
             '#if defined(VK_VERSION_1_3)\n'
             '  if (std::strcmp(pName, "vkQueueSubmit2") == 0) {\n'
             '    g_real_vkQueueSubmit2.store(reinterpret_cast<PFN_vkQueueSubmit2>(realFn), std::memory_order_release);\n'
             '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkQueueSubmit2);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCmdBeginRendering") == 0) {\n'
+            '    g_real_vkCmdBeginRendering.store(reinterpret_cast<PFN_vkCmdBeginRendering>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCmdBeginRendering);\n'
+            '  }\n'
+            '  if (std::strcmp(pName, "vkCmdPipelineBarrier2") == 0) {\n'
+            '    g_real_vkCmdPipelineBarrier2.store(reinterpret_cast<PFN_vkCmdPipelineBarrier2>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCmdPipelineBarrier2);\n'
             '  }\n'
             '#endif\n'
             '#if defined(VK_KHR_synchronization2)\n'
@@ -2590,17 +3160,15 @@ def patch_plume_fps_hook(plume: Path):
             '    g_real_vkQueueSubmit2KHR.store(reinterpret_cast<PFN_vkQueueSubmit2KHR>(realFn), std::memory_order_release);\n'
             '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkQueueSubmit2KHR);\n'
             '  }\n'
-            '#endif\n'
-            '#if defined(VK_VERSION_1_2)\n'
-            '  if (std::strcmp(pName, "vkWaitSemaphores") == 0) {\n'
-            '    g_real_vkWaitSemaphores.store(reinterpret_cast<PFN_vkWaitSemaphores>(realFn), std::memory_order_release);\n'
-            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkWaitSemaphores);\n'
+            '  if (std::strcmp(pName, "vkCmdPipelineBarrier2KHR") == 0) {\n'
+            '    g_real_vkCmdPipelineBarrier2KHR.store(reinterpret_cast<PFN_vkCmdPipelineBarrier2KHR>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCmdPipelineBarrier2KHR);\n'
             '  }\n'
             '#endif\n'
-            '#if defined(VK_KHR_timeline_semaphore)\n'
-            '  if (std::strcmp(pName, "vkWaitSemaphoresKHR") == 0) {\n'
-            '    g_real_vkWaitSemaphoresKHR.store(reinterpret_cast<PFN_vkWaitSemaphoresKHR>(realFn), std::memory_order_release);\n'
-            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkWaitSemaphoresKHR);\n'
+            '#if defined(VK_KHR_dynamic_rendering)\n'
+            '  if (std::strcmp(pName, "vkCmdBeginRenderingKHR") == 0) {\n'
+            '    g_real_vkCmdBeginRenderingKHR.store(reinterpret_cast<PFN_vkCmdBeginRenderingKHR>(realFn), std::memory_order_release);\n'
+            '    return reinterpret_cast<PFN_vkVoidFunction>(&naruto_ios_proxy_vkCmdBeginRenderingKHR);\n'
             '  }\n'
             '#endif\n'
             '  return realFn;\n'
@@ -2628,7 +3196,7 @@ def patch_plume_fps_hook(plume: Path):
             '  PFN_vkGetInstanceProcAddr prev = g_real_vkGetInstanceProcAddr.exchange(realFn, std::memory_order_acq_rel);\n'
             '  naruto_ios_gpu_register_idle_fn(&naruto_ios_vk_wait_all_idle, nullptr);\n'
             '  if (!prev) {\n'
-            '    std::fprintf(stderr, "[ios_lifecycle] Installed global Vulkan proc proxy over %p\\n", real_gipa_void);\n'
+            '    std::fprintf(stderr, "[ios_lifecycle] Installed global Vulkan proc proxy + frame profiler over %p\\n", real_gipa_void);\n'
             '  }\n'
             '  return proxyPtr;\n'
             '}\n'
@@ -2636,7 +3204,7 @@ def patch_plume_fps_hook(plume: Path):
         )
         return text[:m.start()] + bridge + text[m.start():]
 
-    patch_file(target, transform, tag='PLUME_LIFECYCLE_AND_FPS_V12', quiet_miss=True)
+    patch_file(target, transform, tag='PLUME_LIFECYCLE_AND_FPS_V15', quiet_miss=True)
 
 
 def patch_app_vulkan_proxy(pc: Path):
@@ -2824,7 +3392,7 @@ def patch_sdk_thread_qos(pc: Path, sdk: Path):
         '  auto fn = t->fn;\n'
         '  void* arg = t->arg;\n'
         '  delete t;\n'
-        '  pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);\n'
+        '  pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);\n'
         '  return fn(arg);\n'
         '}\n'
         'static inline int naruto_ios_pthread_create(\n'
@@ -2851,7 +3419,8 @@ def patch_sdk_thread_qos(pc: Path, sdk: Path):
         '#include <cstring>\n'
         'static inline bool naruto_ios_is_render_thread_name(const char* name) {\n'
         '  if (!name) return false;\n'
-        '  return std::strstr(name, "gpu")    || std::strstr(name, "GPU")    ||\n'
+        '  return std::strstr(name, "Engine") || std::strstr(name, "Translat") ||\n'
+        '         std::strstr(name, "gpu")    || std::strstr(name, "GPU")    ||\n'
         '         std::strstr(name, "render") || std::strstr(name, "Render") ||\n'
         '         std::strstr(name, "present")|| std::strstr(name, "Present")||\n'
         '         std::strstr(name, "vulkan") || std::strstr(name, "Vulkan") ||\n'
@@ -2859,18 +3428,20 @@ def patch_sdk_thread_qos(pc: Path, sdk: Path):
         '}\n'
         'static inline bool naruto_ios_is_bg_thread_name(const char* name) {\n'
         '  if (!name) return false;\n'
-        '  return std::strstr(name, "shader") || std::strstr(name, "Shader") ||\n'
-        '         std::strstr(name, "cache")  || std::strstr(name, "Cache")  ||\n'
-        '         std::strstr(name, "log")    || std::strstr(name, "Log")    ||\n'
-        '         std::strstr(name, "vfs")    || std::strstr(name, "VFS");\n'
+        '  return std::strstr(name, "Pipeline") || std::strstr(name, "pipeline") ||\n'
+        '         std::strstr(name, "Async")    || std::strstr(name, "async")    ||\n'
+        '         std::strstr(name, "shader")   || std::strstr(name, "Shader")   ||\n'
+        '         std::strstr(name, "cache")    || std::strstr(name, "Cache")    ||\n'
+        '         std::strstr(name, "log")      || std::strstr(name, "Log")      ||\n'
+        '         std::strstr(name, "vfs")      || std::strstr(name, "VFS");\n'
         '}\n'
         'static inline int naruto_ios_pthread_setname_np(const char* name) {\n'
-        '  if (naruto_ios_is_render_thread_name(name)) {\n'
-        '    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);\n'
-        '  } else if (naruto_ios_is_bg_thread_name(name)) {\n'
+        '  if (naruto_ios_is_bg_thread_name(name)) {\n'
         '    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);\n'
+        '  } else if (naruto_ios_is_render_thread_name(name)) {\n'
+        '    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);\n'
         '  } else {\n'
-        '    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);\n'
+        '    pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);\n'
         '  }\n'
         '  return pthread_setname_np(name);\n'
         '}\n'
@@ -2890,7 +3461,7 @@ def patch_sdk_thread_qos(pc: Path, sdk: Path):
                 continue
             raw = p.read_text(errors='replace')
 
-            if 'pthread_set_qos_class_self_np' in raw and 'QOS_CLASS_DEFAULT' in raw:
+            if p.name != 'platform_posix.cpp' and 'pthread_set_qos_class_self_np' in raw and 'QOS_CLASS_DEFAULT' in raw:
                 def transform_qos(t: str) -> str:
                     hdr = (
                         '#if defined(__APPLE__)\n#include <TargetConditionals.h>\n#endif\n'
@@ -2903,7 +3474,7 @@ def patch_sdk_thread_qos(pc: Path, sdk: Path):
                     updated, ch = _replace_code_lines(t, qos_re, lambda _: 'NARUTO_IOS_THREAD_QOS')
                     return (hdr + updated) if ch else t
 
-                patch_file(p, transform_qos, tag='SDK_THREAD_QOS_IOS_V3', quiet_miss=True)
+                patch_file(p, transform_qos, tag='SDK_THREAD_QOS_IOS_V5', quiet_miss=True)
                 raw = p.read_text(errors='replace')
 
             has_pc = bool(pthread_create_re.search(raw))
@@ -2929,7 +3500,7 @@ def patch_sdk_thread_qos(pc: Path, sdk: Path):
                             any_ch = True
                     return (''.join(hdrs) + updated) if any_ch else t
 
-                patch_file(p, transform_pthreads, tag='IOS_PTHREAD_QOS_BOOST_V4', quiet_miss=True)
+                patch_file(p, transform_pthreads, tag='IOS_PTHREAD_QOS_BOOST_V5', quiet_miss=True)
 
 
 def patch_sdk_perf_counters_stub(pc: Path, sdk: Path) -> bool:
@@ -3032,47 +3603,43 @@ def patch_sdk_perf_counters_stub(pc: Path, sdk: Path) -> bool:
 
 
 
-def patch_ios_msaa_off_and_pacing(pc: Path, sdk: Path):
-    def allow_msaa_1(text: str) -> str:
-        text = text.replace(
-            'if (mode.msaa_samples && mode.msaa_samples != 2 && mode.msaa_samples != 4 && mode.msaa_samples != 8)',
-            'if (mode.msaa_samples && mode.msaa_samples != 1 && mode.msaa_samples != 2 && mode.msaa_samples != 4 && mode.msaa_samples != 8)'
-        )
-        text = text.replace(
-            '(render.msaa_samples == 0 || render.msaa_samples == 2 || render.msaa_samples == 4 || render.msaa_samples == 8)',
-            '(render.msaa_samples == 0 || render.msaa_samples == 1 || render.msaa_samples == 2 || render.msaa_samples == 4 || render.msaa_samples == 8)'
-        )
-        return text
+def patch_ios_pacing_and_completion_qos(pc: Path, sdk: Path):
+    """Leaves MSAA completely stock (default 4x, switchable to 2x in-game),
+    removes SwapLimiter CPU spinlock on iOS, and boosts Vulkan completion thread QoS."""
+    _ = sdk
 
-    patch_file(pc / 'app/src/gpu/backend/lifecycle.h', allow_msaa_1, tag='IOS_MSAA_1_LIFECYCLE', quiet_miss=True)
-    patch_file(pc / 'app/src/gpu/backend/reconfigure.h', allow_msaa_1, tag='IOS_MSAA_1_RECONFIG', quiet_miss=True)
-
+    # 1. Remove SwapLimiter CPU spinlock on iOS
     frame_cpp = pc / 'app/src/gpu/d3d/frame.cpp'
+    spin_re = re.compile(
+        r'([ \t]*)while\s*\(\s*platform::Ticks\(\)\s*<\s*target\s*\)\s*\{\s*platform::Pause\(\);\s*\}'
+    )
+
     def trim_swap_spin(text: str) -> str:
         text = re.sub(r'^/\* NARUTO_IOS_A19_IOS_NO_SWAP_SPIN_V\d+ \*/\n', '', text)
-        old_spin = (
-            'while (platform::Ticks() < target) {\n'
-            '      platform::Pause();\n'
-            '    }'
-        )
-        if old_spin not in text:
+        if not spin_re.search(text):
             return text
         hdr = '' if 'TargetConditionals.h' in text else (
             '#if defined(__APPLE__)\n'
             '#include <TargetConditionals.h>\n'
             '#endif\n'
         )
-        if '#if !(defined(__APPLE__) && TARGET_OS_IPHONE)\n    ' + old_spin in text:
+        if 'TARGET_OS_IPHONE' in text and 'platform::Pause()' in text:
             return hdr + text
-        return hdr + text.replace(
-            old_spin,
-            '#if !(defined(__APPLE__) && TARGET_OS_IPHONE)\n'
-            '    ' + old_spin + '\n'
-            '#endif'
+        updated = spin_re.sub(
+            lambda m: (
+                '#if !(defined(__APPLE__) && TARGET_OS_IPHONE)\n'
+                f'{m.group(0)}\n'
+                '#endif'
+            ),
+            text,
         )
-    patch_file(frame_cpp, trim_swap_spin, tag='IOS_NO_SWAP_SPIN_V2', quiet_miss=True)
+        return hdr + updated
 
+    patch_file(frame_cpp, trim_swap_spin, tag='IOS_NO_SWAP_SPIN_V3', quiet_miss=False)
+
+    # 2. Boost Vulkan completion thread QoS on iOS
     comp_cpp = pc / 'app/src/gpu/backend/vulkan/completion.cpp'
+
     def boost_completion_qos(text: str) -> str:
         needle = 'rex::thread::set_current_thread_name("Native Vulkan Completion");'
         if needle not in text:
@@ -3085,10 +3652,588 @@ def patch_ios_msaa_off_and_pacing(pc: Path, sdk: Path):
             '#endif'
         )
         return hdr + text.replace(needle, hook, 1)
+
     patch_file(comp_cpp, boost_completion_qos, tag='IOS_COMPLETION_QOS_V1', quiet_miss=True)
 
+
+
+def patch_vulkan_tbdr_and_uma(pc: Path):
+    """Apple A19 TBDR + Unified Memory optimizations for app/src/gpu/backend/vulkan/:
+    1. Deferred LOAD_OP_CLEAR for full-surface ClearSurfaces (fuses clear into next DrawIndexed RP;
+       eliminates separate Plume clear passes + 44MB MSAA RAM load/store cycles + redundant EndTiling clears).
+    2. LOAD_OP_DONT_CARE for full-screen overwrite passes (ResolvePass & OutputPass kind==0).
+    3. kBatchOperationsMax = 16384 on iOS (prevents mid-scene 44MB MSAA TBDR flush/reload at draw #2048).
+    4. Zero-copy Apple UMA UploadBuffer (host-visible VMA vertex/index buffers: direct memcpy + flush for
+       new or idle buffers without EndDrawPass() / vkCmdCopyBuffer / barriers).
+    5. Pipelined Present() (unlocks 2-frame CPU/GPU overlap instead of stalling on all pending presents).
+    """
+    vk = pc / 'app/src/gpu/backend/vulkan'
+
+    # --- 1. graphics.h: optional load ops on MakeRenderPass & MakeGraphicsPipeline ---
+    def transform_graphics_h(text: str) -> str:
+        old_sig = (
+            'inline VkResult MakeRenderPass(VkDevice device, VkFormat color, bool depth, uint32_t samples, VkRenderPass& out) {\n'
+            '  std::vector<VkAttachmentDescription> attachments;\n'
+            '  auto add = [&](VkFormat format, VkImageLayout layout) {\n'
+            '    VkAttachmentDescription a{};\n'
+            '    a.format = format;\n'
+            '    a.samples = VkSampleCountFlagBits(samples);\n'
+            '    a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;\n'
+            '    a.storeOp = a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;\n'
+            '    a.initialLayout = a.finalLayout = layout;\n'
+            '    attachments.push_back(a);\n'
+            '  };\n'
+            '  if (color != VK_FORMAT_UNDEFINED) add(color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);\n'
+            '  VkAttachmentReference cr{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};\n'
+            '  VkAttachmentReference dr{uint32_t(attachments.size()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};\n'
+            '  if (depth) add(VK_FORMAT_D32_SFLOAT_S8_UINT, dr.layout);'
+        )
+        new_sig = (
+            'inline VkResult MakeRenderPass(VkDevice device, VkFormat color, bool depth, uint32_t samples, VkRenderPass& out,\n'
+            '                               VkAttachmentLoadOp color_load = VK_ATTACHMENT_LOAD_OP_LOAD,\n'
+            '                               VkAttachmentLoadOp depth_load = VK_ATTACHMENT_LOAD_OP_LOAD,\n'
+            '                               VkAttachmentLoadOp stencil_load = VK_ATTACHMENT_LOAD_OP_LOAD) {\n'
+            '  std::vector<VkAttachmentDescription> attachments;\n'
+            '  auto add = [&](VkFormat format, VkImageLayout layout, VkAttachmentLoadOp load_op, VkAttachmentLoadOp s_load_op) {\n'
+            '    VkAttachmentDescription a{};\n'
+            '    a.format = format;\n'
+            '    a.samples = VkSampleCountFlagBits(samples);\n'
+            '    a.loadOp = load_op;\n'
+            '    a.stencilLoadOp = s_load_op;\n'
+            '    a.storeOp = a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;\n'
+            '    a.initialLayout = a.finalLayout = layout;\n'
+            '    attachments.push_back(a);\n'
+            '  };\n'
+            '  if (color != VK_FORMAT_UNDEFINED) add(color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, color_load, VK_ATTACHMENT_LOAD_OP_DONT_CARE);\n'
+            '  VkAttachmentReference cr{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};\n'
+            '  VkAttachmentReference dr{uint32_t(attachments.size()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};\n'
+            '  if (depth) add(VK_FORMAT_D32_SFLOAT_S8_UINT, dr.layout, depth_load, stencil_load);'
+        )
+        if old_sig not in text:
+            return text
+        text = text.replace(old_sig, new_sig, 1)
+
+        old_mgp = (
+            'inline NativeResult MakeGraphicsPipeline(VkDevice device, VkPipelineLayout layout, const PipelineDesc& d,\n'
+            '    const std::map<std::string, uint32_t>& locations, PipelineSet::Pipeline& out,\n'
+            '    VkFormat pass_color = VK_FORMAT_UNDEFINED, bool auxiliary = false) {'
+        )
+        new_mgp = (
+            'inline NativeResult MakeGraphicsPipeline(VkDevice device, VkPipelineLayout layout, const PipelineDesc& d,\n'
+            '    const std::map<std::string, uint32_t>& locations, PipelineSet::Pipeline& out,\n'
+            '    VkFormat pass_color = VK_FORMAT_UNDEFINED, bool auxiliary = false,\n'
+            '    VkAttachmentLoadOp aux_load_op = VK_ATTACHMENT_LOAD_OP_LOAD) {'
+        )
+        if old_mgp not in text:
+            return text
+        text = text.replace(old_mgp, new_mgp, 1)
+
+        old_call = (
+            '  VkResult result = MakeRenderPass(device, auxiliary ? pass_color :\n'
+            '      w[18] ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_UNDEFINED, w[9], w[8], pipeline->pass);'
+        )
+        new_call = (
+            '  VkResult result = MakeRenderPass(device, auxiliary ? pass_color :\n'
+            '      w[18] ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_UNDEFINED, w[9], w[8], pipeline->pass,\n'
+            '      auxiliary ? aux_load_op : VK_ATTACHMENT_LOAD_OP_LOAD);'
+        )
+        if old_call not in text:
+            return text
+        return text.replace(old_call, new_call, 1)
+
+    patch_file(vk / 'graphics.h', transform_graphics_h, tag='VK_TBDR_GRAPHICS_V1', quiet_miss=False)
+
+    # --- 2. resolve.inc: LOAD_OP_DONT_CARE for full-screen resolve triangle ---
+    def transform_resolve_inc(text: str) -> str:
+        old = (
+            '    const auto made = MakeGraphicsPipeline(vulkan->vk, resolve_layout, desc, {}, pipeline,\n'
+            '        depth ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM, true);'
+        )
+        new = (
+            '    const auto made = MakeGraphicsPipeline(vulkan->vk, resolve_layout, desc, {}, pipeline,\n'
+            '        depth ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM, true, VK_ATTACHMENT_LOAD_OP_DONT_CARE);'
+        )
+        if old not in text:
+            return text
+        text = text.replace(old, new, 1)
+        old_tr = '  Transition(commands, dest.Image(), VK_IMAGE_ASPECT_COLOR_BIT, dest.state, kColorTarget, !dest.content_defined);'
+        new_tr = '  Transition(commands, dest.Image(), VK_IMAGE_ASPECT_COLOR_BIT, dest.state, kColorTarget, true);'
+        if old_tr in text:
+            text = text.replace(old_tr, new_tr, 1)
+        return text
+
+    patch_file(vk / 'resolve.inc', transform_resolve_inc, tag='VK_TBDR_RESOLVE_V1', quiet_miss=False)
+
+    # --- 3. present.inc: flush pending clear in StageFront + LOAD_OP_DONT_CARE for full-screen kind==0 OutputPass ---
+    def transform_present_inc(text: str) -> str:
+        changed = False
+        old_stage = (
+            '  } else if (auto it = s.surfaces.find(key); it != s.surfaces.end() &&\n'
+            '      it->second.desc.samples == 1 && it->second.desc.format == SurfaceFormat::Color8888) {\n'
+            '    auto& t = it->second;\n'
+            '    image = t.Image(); sync = &t.state; last = &t.last_use; width = t.desc.width; height = t.desc.height;'
+        )
+        new_stage = (
+            '  } else if (auto it = s.surfaces.find(key); it != s.surfaces.end() &&\n'
+            '      it->second.desc.samples == 1 && it->second.desc.format == SurfaceFormat::Color8888) {\n'
+            '    auto& t = it->second;\n'
+            '    if (t.HasPendingClear()) {\n'
+            '      const char* cr = nullptr; VkResult crr = VK_SUCCESS;\n'
+            '      if (!s.OpenBatch(cr, crr)) return GraphicsError(evidence, cr, crr);\n'
+            '      s.FlushPendingClear(t);\n'
+            '    }\n'
+            '    image = t.Image(); sync = &t.state; last = &t.last_use; width = t.desc.width; height = t.desc.height;'
+        )
+        if old_stage in text:
+            text = text.replace(old_stage, new_stage, 1)
+            changed = True
+
+        old_out = (
+            '      const auto made = MakeGraphicsPipeline(vulkan->vk, output_layouts[kind], desc, {}, pipeline, format, true);'
+        )
+        new_out = (
+            '      const auto made = MakeGraphicsPipeline(vulkan->vk, output_layouts[kind], desc, {}, pipeline, format, true,\n'
+            '          kind == 0 ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD);'
+        )
+        if old_out in text:
+            text = text.replace(old_out, new_out, 1)
+            changed = True
+
+        old_out_tr = '    Transition(commands, output, VK_IMAGE_ASPECT_COLOR_BIT, output_state, kColorTarget);'
+        new_out_tr = '    Transition(commands, output, VK_IMAGE_ASPECT_COLOR_BIT, output_state, kColorTarget, kind == 0);'
+        if old_out_tr in text:
+            text = text.replace(old_out_tr, new_out_tr, 1)
+            changed = True
+        return text if changed else text
+
+    patch_file(vk / 'present.inc', transform_present_inc, tag='VK_TBDR_PRESENT_V1', quiet_miss=False)
+
+    # --- 4. output.inc: unlock 2-frame CPU/GPU pipelining in Present() ---
+    def transform_output_inc(text: str) -> str:
+        old_wait = (
+            '  // Bound the presentation queue to one pending frame independently of render completion.\n'
+            '  for (auto& back : s.back_images) if (back.pending) {\n'
+            '    if (!s.WaitPresent(back.presented, evidence)) return false;\n'
+            '    back.pending = false;\n'
+            '  }'
+        )
+        new_wait = (
+            '  // On iOS triple-buffered swapchain, allow up to max_frame_latency pending presents for CPU/GPU overlap.\n'
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '  {\n'
+            '    const uint32_t max_pend = std::max(1u, std::min(s.present_mode.max_frame_latency,\n'
+            '        uint32_t(s.back_images.size() > 1 ? s.back_images.size() - 1 : 1)));\n'
+            '    uint32_t pend = 0;\n'
+            '    for (const auto& b : s.back_images) if (b.pending) ++pend;\n'
+            '    if (pend >= max_pend) {\n'
+            '      for (auto& b : s.back_images) if (b.pending) {\n'
+            '        if (!s.WaitPresent(b.presented, evidence)) return false;\n'
+            '        b.pending = false;\n'
+            '        if (--pend < max_pend) break;\n'
+            '      }\n'
+            '    }\n'
+            '  }\n'
+            '#else\n'
+            '  for (auto& back : s.back_images) if (back.pending) {\n'
+            '    if (!s.WaitPresent(back.presented, evidence)) return false;\n'
+            '    back.pending = false;\n'
+            '  }\n'
+            '#endif'
+        )
+        if old_wait not in text:
+            return text
+        text = text.replace(old_wait, new_wait, 1)
+
+        old_back = '  auto& back = s.back_images.at(index);'
+        new_back = (
+            '  auto& back = s.back_images.at(index);\n'
+            '  if (back.pending) {\n'
+            '    if (!s.WaitPresent(back.presented, evidence)) return false;\n'
+            '    back.pending = false;\n'
+            '  }'
+        )
+        if old_back not in text:
+            return text
+        return text.replace(old_back, new_back, 1)
+
+    patch_file(vk / 'output.inc', transform_output_inc, tag='VK_TBDR_OUTPUT_V1', quiet_miss=False)
+
+    # --- 5. draw.inc: consume deferred LOAD_OP_CLEAR when opening draw render pass ---
+    def transform_draw_inc(text: str) -> str:
+        old_rp = (
+            '  if (s.batch.draw_pass_active && (s.batch.draw_color != color_image || s.batch.draw_depth != depth_image))\n'
+            '    s.EndDrawPass();\n'
+            '  auto* p = static_cast<GraphicsPipeline*>(pipeline.get());\n'
+            '  if (!s.batch.draw_pass_active) {\n'
+            '    std::vector<VkImageView> attachments;\n'
+            '    for (auto* surface : {color, depth}) if (surface) {\n'
+            '      const bool is_depth = surface == depth;\n'
+            '      Transition(commands, surface->Image(), surface->Aspect(), surface->state, is_depth ? kDepthTarget : kColorTarget);\n'
+            '      VkImageView view{};\n'
+            '      if ((result = resources.View(surface->Image(), is_depth ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_R8G8B8A8_UNORM,\n'
+            '          surface->Aspect(), 1, false, kIdentityMapping, view)) != VK_SUCCESS) return fail("native-vulkan-target-view", result);\n'
+            '      attachments.push_back(view);\n'
+            '    }\n'
+            '    VkFramebuffer framebuffer{};\n'
+            '    const uint32_t compatibility = target.desc.samples | (color ? 0x100 : 0) | (depth ? 0x200 : 0);\n'
+            '    if ((result = resources.Framebuffer(p->pass, attachments, target.desc.width, target.desc.height, compatibility, framebuffer)) != VK_SUCCESS)\n'
+            '      return fail("native-vulkan-draw-framebuffer", result);\n'
+            '    VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};\n'
+            '    begin.renderPass = p->pass; begin.framebuffer = framebuffer;\n'
+            '    begin.renderArea.extent = {target.desc.width, target.desc.height};\n'
+            '    vkCmdBeginRenderPass(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);'
+        )
+        new_rp = (
+            '  const bool clear_c = color && color->pending_clear_color;\n'
+            '  const bool clear_d = depth && depth->pending_clear_depth;\n'
+            '  const bool clear_s = depth && depth->pending_clear_stencil;\n'
+            '  if (s.batch.draw_pass_active && (s.batch.draw_color != color_image || s.batch.draw_depth != depth_image || clear_c || clear_d || clear_s))\n'
+            '    s.EndDrawPass();\n'
+            '  auto* p = static_cast<GraphicsPipeline*>(pipeline.get());\n'
+            '  if (!s.batch.draw_pass_active) {\n'
+            '    std::vector<VkImageView> attachments;\n'
+            '    std::array<VkClearValue, 2> clear_values{};\n'
+            '    uint32_t clear_value_count = 0;\n'
+            '    for (auto* surface : {color, depth}) if (surface) {\n'
+            '      const bool is_depth = surface == depth;\n'
+            '      const bool discard_surface = is_depth ? (clear_d && clear_s) : clear_c;\n'
+            '      Transition(commands, surface->Image(), surface->Aspect(), surface->state,\n'
+            '                 is_depth ? kDepthTarget : kColorTarget, discard_surface);\n'
+            '      VkImageView view{};\n'
+            '      if ((result = resources.View(surface->Image(), is_depth ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_R8G8B8A8_UNORM,\n'
+            '          surface->Aspect(), 1, false, kIdentityMapping, view)) != VK_SUCCESS) return fail("native-vulkan-target-view", result);\n'
+            '      attachments.push_back(view);\n'
+            '      if (is_depth) {\n'
+            '        clear_values[clear_value_count++].depthStencil = {surface->clear_depth_val, uint32_t(surface->clear_stencil_val)};\n'
+            '      } else {\n'
+            '        for (unsigned ci = 0; ci < 4; ++ci) clear_values[clear_value_count].color.float32[ci] = surface->clear_color_val[ci];\n'
+            '        ++clear_value_count;\n'
+            '      }\n'
+            '    }\n'
+            '    VkRenderPass active_pass = p->pass;\n'
+            '    if (clear_c || clear_d || clear_s) {\n'
+            '      if ((result = s.GetClearRenderPass(color != nullptr, depth != nullptr, target.desc.samples,\n'
+            '                                         clear_c, clear_d, clear_s, active_pass)) != VK_SUCCESS)\n'
+            '        return fail("native-vulkan-clear-render-pass", result);\n'
+            '    }\n'
+            '    VkFramebuffer framebuffer{};\n'
+            '    const uint32_t compatibility = target.desc.samples | (color ? 0x100 : 0) | (depth ? 0x200 : 0);\n'
+            '    if ((result = resources.Framebuffer(p->pass, attachments, target.desc.width, target.desc.height, compatibility, framebuffer)) != VK_SUCCESS)\n'
+            '      return fail("native-vulkan-draw-framebuffer", result);\n'
+            '    VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};\n'
+            '    begin.renderPass = active_pass; begin.framebuffer = framebuffer;\n'
+            '    begin.renderArea.extent = {target.desc.width, target.desc.height};\n'
+            '    if (clear_c || clear_d || clear_s) {\n'
+            '      begin.clearValueCount = clear_value_count;\n'
+            '      begin.pClearValues = clear_values.data();\n'
+            '    }\n'
+            '    vkCmdBeginRenderPass(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);\n'
+            '    if (clear_c) color->pending_clear_color = false;\n'
+            '    if (clear_d) depth->pending_clear_depth = false;\n'
+            '    if (clear_s) depth->pending_clear_stencil = false;'
+        )
+        if old_rp not in text:
+            return text
+        return text.replace(old_rp, new_rp, 1)
+
+    patch_file(vk / 'draw.inc', transform_draw_inc, tag='VK_TBDR_DRAW_V1', quiet_miss=False)
+
+    # --- 6. backend.cpp: kBatchOperationsMax=16384 + Deferred ClearSurfaces + UMA UploadBuffer ---
+    def transform_backend_cpp(text: str) -> str:
+        hdr = '#if defined(__APPLE__)\n#include <TargetConditionals.h>\n#endif\n'
+
+        # 6a. kBatchOperationsMax 2048 -> 16384 on iOS
+        old_batch_max = 'constexpr uint64_t kBatchOperationsMax = 2048;         // A longer batch closes without waiting.'
+        new_batch_max = (
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            'constexpr uint64_t kBatchOperationsMax = 16384;        // Keep full frame in 1 batch on Apple TBDR.\n'
+            '#else\n'
+            'constexpr uint64_t kBatchOperationsMax = 2048;         // A longer batch closes without waiting.\n'
+            '#endif'
+        )
+        if old_batch_max not in text:
+            return text
+        text = text.replace(old_batch_max, new_batch_max, 1)
+
+        # 6b. Add pending_clear fields to State::Surface + FlushPendingClear + GetClearRenderPass
+        old_surf = (
+            '    VkImageAspectFlags Aspect() const {\n'
+            '      return desc.format == SurfaceFormat::DepthStencil ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT\n'
+            '                                                        : VK_IMAGE_ASPECT_COLOR_BIT;\n'
+            '    }\n'
+            '  };'
+        )
+        new_surf = (
+            '    VkImageAspectFlags Aspect() const {\n'
+            '      return desc.format == SurfaceFormat::DepthStencil ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT\n'
+            '                                                        : VK_IMAGE_ASPECT_COLOR_BIT;\n'
+            '    }\n'
+            '    bool pending_clear_color = false;\n'
+            '    bool pending_clear_depth = false;\n'
+            '    bool pending_clear_stencil = false;\n'
+            '    std::array<float, 4> clear_color_val{};\n'
+            '    float clear_depth_val = 1.0f;\n'
+            '    uint8_t clear_stencil_val = 0;\n'
+            '    bool HasPendingClear() const { return pending_clear_color || pending_clear_depth || pending_clear_stencil; }\n'
+            '  };\n'
+            '  std::unordered_map<uint32_t, VkRenderPass> clear_render_passes;\n'
+            '  VkResult GetClearRenderPass(bool has_color, bool has_depth, uint32_t samples,\n'
+            '                              bool clear_c, bool clear_d, bool clear_s, VkRenderPass& out) {\n'
+            '    const uint32_t rp_key = (samples & 0xFu) | (has_color ? 0x10u : 0u) | (has_depth ? 0x20u : 0u) |\n'
+            '                            (clear_c ? 0x40u : 0u) | (clear_d ? 0x80u : 0u) | (clear_s ? 0x100u : 0u);\n'
+            '    if (auto it = clear_render_passes.find(rp_key); it != clear_render_passes.end()) {\n'
+            '      out = it->second;\n'
+            '      return VK_SUCCESS;\n'
+            '    }\n'
+            '    VkRenderPass made = VK_NULL_HANDLE;\n'
+            '    const VkResult r = MakeRenderPass(\n'
+            '        vulkan->vk, has_color ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_UNDEFINED, has_depth, samples, made,\n'
+            '        clear_c ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,\n'
+            '        clear_d ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,\n'
+            '        clear_s ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD);\n'
+            '    if (r == VK_SUCCESS) {\n'
+            '      clear_render_passes.emplace(rp_key, made);\n'
+            '      out = made;\n'
+            '    }\n'
+            '    return r;\n'
+            '  }\n'
+            '  void FlushPendingClear(Surface& surface) {\n'
+            '    if (!surface.HasPendingClear()) return;\n'
+            '    plume::RenderCommandList& list = *batch.list;\n'
+            '    const VkCommandBuffer commands = Commands();\n'
+            '    const bool is_depth = surface.desc.format == SurfaceFormat::DepthStencil;\n'
+            '    const plume::RenderRect full(0, 0, int32_t(surface.desc.width), int32_t(surface.desc.height));\n'
+            '    if (!is_depth && surface.pending_clear_color) {\n'
+            '      Transition(commands, surface.Image(), surface.Aspect(), surface.state, kColorTarget, true);\n'
+            '      list.setFramebuffer(surface.framebuffer.get());\n'
+            '      list.clearColor(0, plume::RenderColor(surface.clear_color_val[0], surface.clear_color_val[1],\n'
+            '                                            surface.clear_color_val[2], surface.clear_color_val[3]), &full, 1);\n'
+            '      list.setFramebuffer(nullptr);\n'
+            '      surface.pending_clear_color = false;\n'
+            '      surface.last_use = batch.sequence;\n'
+            '    } else if (is_depth && (surface.pending_clear_depth || surface.pending_clear_stencil)) {\n'
+            '      Transition(commands, surface.Image(), surface.Aspect(), surface.state, kDepthTarget,\n'
+            '                 surface.pending_clear_depth && surface.pending_clear_stencil);\n'
+            '      list.setFramebuffer(surface.framebuffer.get());\n'
+            '      list.clearDepthStencil(surface.pending_clear_depth, surface.pending_clear_stencil,\n'
+            '                             surface.clear_depth_val, surface.clear_stencil_val, &full, 1);\n'
+            '      list.setFramebuffer(nullptr);\n'
+            '      surface.pending_clear_depth = false;\n'
+            '      surface.pending_clear_stencil = false;\n'
+            '      surface.last_use = batch.sequence;\n'
+            '    }\n'
+            '  }'
+        )
+        if old_surf not in text:
+            return text
+        text = text.replace(old_surf, new_surf, 1)
+
+        # 6c. Cleanup clear_render_passes in ReleaseGraphics
+        old_rel = '    pipelines.clear(); resolve_pipelines.clear(); pipeline_descs.clear();'
+        new_rel = (
+            '    for (auto& [k, rp] : clear_render_passes) if (rp) vkDestroyRenderPass(vulkan->vk, rp, nullptr);\n'
+            '    clear_render_passes.clear();\n'
+            '    pipelines.clear(); resolve_pipelines.clear(); pipeline_descs.clear();'
+        )
+        if old_rel not in text:
+            return text
+        text = text.replace(old_rel, new_rel, 1)
+
+        # 6d. Defer full-surface clears in ClearSurfaces on iOS
+        old_clear = (
+            '  plume::RenderCommandList& list = *state_->batch.list;\n'
+            '  const VkCommandBuffer commands = state_->Commands();\n'
+            '  for (auto* surface : colors) {\n'
+            '    HostRect rect;\n'
+            '    Transition(commands, surface->Image(), surface->Aspect(), surface->state, kColorTarget);\n'
+            '    if (ClearRect(state_->render_mode.scale, request, surface->desc.width, surface->desc.height, rect)) {\n'
+            '      const plume::RenderRect clear(rect.left, rect.top, rect.right, rect.bottom);\n'
+            '      list.setFramebuffer(surface->framebuffer.get());\n'
+            '      list.clearColor(0, plume::RenderColor(request.color[0], request.color[1], request.color[2], request.color[3]),\n'
+            '                      &clear, 1);\n'
+            '      list.setFramebuffer(nullptr);\n'
+            '    }\n'
+            '  }\n'
+            '  if (depth) {\n'
+            '    HostRect rect;\n'
+            '    Transition(commands, depth->Image(), depth->Aspect(), depth->state, kDepthTarget);\n'
+            '    if (ClearRect(state_->render_mode.scale, request, depth->desc.width, depth->desc.height, rect)) {\n'
+            '      const plume::RenderRect clear(rect.left, rect.top, rect.right, rect.bottom);\n'
+            '      list.setFramebuffer(depth->framebuffer.get());\n'
+            '      list.clearDepthStencil(request.clear_depth, request.clear_stencil, request.depth, request.stencil, &clear, 1);\n'
+            '      list.setFramebuffer(nullptr);\n'
+            '    }\n'
+            '  }'
+        )
+        new_clear = (
+            '  plume::RenderCommandList& list = *state_->batch.list;\n'
+            '  for (auto* surface : colors) {\n'
+            '    HostRect rect;\n'
+            '    if (!ClearRect(state_->render_mode.scale, request, surface->desc.width, surface->desc.height, rect)) continue;\n'
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '    if (rect.left == 0 && rect.top == 0 && rect.right == int32_t(surface->desc.width) && rect.bottom == int32_t(surface->desc.height)) {\n'
+            '      if (state_->batch.draw_pass_active && state_->batch.draw_color == surface->Image()) state_->EndDrawPass();\n'
+            '      surface->pending_clear_color = true;\n'
+            '      surface->clear_color_val = request.color;\n'
+            '      continue;\n'
+            '    }\n'
+            '    if (surface->HasPendingClear()) state_->FlushPendingClear(*surface);\n'
+            '#endif\n'
+            '    const VkCommandBuffer commands = state_->Commands();\n'
+            '    Transition(commands, surface->Image(), surface->Aspect(), surface->state, kColorTarget);\n'
+            '    const plume::RenderRect clear(rect.left, rect.top, rect.right, rect.bottom);\n'
+            '    list.setFramebuffer(surface->framebuffer.get());\n'
+            '    list.clearColor(0, plume::RenderColor(request.color[0], request.color[1], request.color[2], request.color[3]),\n'
+            '                    &clear, 1);\n'
+            '    list.setFramebuffer(nullptr);\n'
+            '  }\n'
+            '  if (depth) {\n'
+            '    HostRect rect;\n'
+            '    if (ClearRect(state_->render_mode.scale, request, depth->desc.width, depth->desc.height, rect)) {\n'
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '      if (rect.left == 0 && rect.top == 0 && rect.right == int32_t(depth->desc.width) && rect.bottom == int32_t(depth->desc.height)) {\n'
+            '        if (state_->batch.draw_pass_active && state_->batch.draw_depth == depth->Image()) state_->EndDrawPass();\n'
+            '        if (request.clear_depth) { depth->pending_clear_depth = true; depth->clear_depth_val = request.depth; }\n'
+            '        if (request.clear_stencil) { depth->pending_clear_stencil = true; depth->clear_stencil_val = request.stencil; }\n'
+            '      } else {\n'
+            '        if (depth->HasPendingClear()) state_->FlushPendingClear(*depth);\n'
+            '        const VkCommandBuffer commands = state_->Commands();\n'
+            '        Transition(commands, depth->Image(), depth->Aspect(), depth->state, kDepthTarget);\n'
+            '        const plume::RenderRect clear(rect.left, rect.top, rect.right, rect.bottom);\n'
+            '        list.setFramebuffer(depth->framebuffer.get());\n'
+            '        list.clearDepthStencil(request.clear_depth, request.clear_stencil, request.depth, request.stencil, &clear, 1);\n'
+            '        list.setFramebuffer(nullptr);\n'
+            '      }\n'
+            '#else\n'
+            '      const VkCommandBuffer commands = state_->Commands();\n'
+            '      Transition(commands, depth->Image(), depth->Aspect(), depth->state, kDepthTarget);\n'
+            '      const plume::RenderRect clear(rect.left, rect.top, rect.right, rect.bottom);\n'
+            '      list.setFramebuffer(depth->framebuffer.get());\n'
+            '      list.clearDepthStencil(request.clear_depth, request.clear_stencil, request.depth, request.stencil, &clear, 1);\n'
+            '      list.setFramebuffer(nullptr);\n'
+            '#endif\n'
+            '    }\n'
+            '  }'
+        )
+        if old_clear not in text:
+            return text
+        text = text.replace(old_clear, new_clear, 1)
+
+        # 6e. Flush pending clear in ResolveSurface before resolving
+        old_res_cmd = '  const VkCommandBuffer commands = state_->Commands();\n  const char* method = "copy-region";'
+        new_res_cmd = (
+            '  if (source.HasPendingClear()) state_->FlushPendingClear(source);\n'
+            '  const VkCommandBuffer commands = state_->Commands();\n'
+            '  const char* method = "copy-region";'
+        )
+        if old_res_cmd not in text:
+            return text
+        text = text.replace(old_res_cmd, new_res_cmd, 1)
+
+        # 6f. Flush pending clear in ReadSurface after after_fence validation, before ReadImage
+        old_read_surf = (
+            '  if (!state_->completion->WaitFor(after_fence, kWaitBudget)) return fail("native-read-surface-wait", VK_TIMEOUT);'
+        )
+        new_read_surf = (
+            '  if (!state_->completion->WaitFor(after_fence, kWaitBudget)) return fail("native-read-surface-wait", VK_TIMEOUT);\n'
+            '  if (surface.HasPendingClear()) {\n'
+            '    if (!state_->OpenBatch(reason, result)) return fail(reason, result);\n'
+            '    state_->FlushPendingClear(surface);\n'
+            '    if (!state_->CloseBatch(reason, result)) return fail(reason, result);\n'
+            '    if (!state_->completion->WaitFor(surface.last_use, kWaitBudget)) return fail("native-read-surface-wait", VK_TIMEOUT);\n'
+            '  }'
+        )
+        if old_read_surf not in text:
+            return text
+        text = text.replace(old_read_surf, new_read_surf, 1)
+
+        # 6g. Zero-copy Apple UMA UploadBuffer (avoid EndDrawPass() + vkCmdCopyBuffer when buffer is new or idle!)
+        old_buf_create = (
+            '    result = CreateBuffer(state_->vulkan->allocator, u.bytes,\n'
+            '                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |\n'
+            '                              VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, b.buffer);'
+        )
+        new_buf_create = (
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '    result = CreateBuffer(state_->vulkan->allocator, u.bytes,\n'
+            '                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |\n'
+            '                              VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,\n'
+            '                          VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT, b.buffer);\n'
+            '#else\n'
+            '    result = CreateBuffer(state_->vulkan->allocator, u.bytes,\n'
+            '                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |\n'
+            '                              VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, b.buffer);\n'
+            '#endif'
+        )
+        if old_buf_create not in text:
+            return text
+        text = text.replace(old_buf_create, new_buf_create, 1)
+
+        old_buf_copy = (
+            '  State::UploadPage* page = nullptr;\n'
+            '  VkDeviceSize page_offset = 0;\n'
+            '  if (!state_->Upload(range_bytes, page, page_offset, result)) return fail("native-upload-buffer-page", result);\n'
+            '  std::vector<VkBufferCopy> copies;\n'
+            '  copies.reserve(u.ranges.size());\n'
+            '  VkDeviceSize at = page_offset;\n'
+            '  for (const auto& [offset, data] : u.ranges) {\n'
+            '    std::memcpy(page->buffer->mapped + at, data.data(), data.size());\n'
+            '    copies.push_back({at, offset, data.size()});\n'
+            '    at += data.size();\n'
+            '  }\n'
+            '  const VkCommandBuffer commands = state_->Commands();\n'
+            '  Transition(commands, b.buffer->buffer, b.state, kBufferCopyDest);\n'
+            '  vkCmdCopyBuffer(commands, page->buffer->buffer, b.buffer->buffer, uint32_t(copies.size()), copies.data());\n'
+            '  Transition(commands, b.buffer->buffer, b.state, kBufferDraw);\n'
+            '  b.version = u.version;\n'
+            '  b.last_use = state_->batch.sequence;'
+        )
+        new_buf_copy = (
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '  if (b.buffer->mapped && (create || (!state_->InFlight(b.last_use) && b.last_use != state_->batch.sequence))) {\n'
+            '    for (const auto& [offset, data] : u.ranges) {\n'
+            '      std::memcpy(b.buffer->mapped + offset, data.data(), data.size());\n'
+            '    }\n'
+            '    result = vmaFlushAllocation(state_->vulkan->allocator, b.buffer->allocation, 0, VK_WHOLE_SIZE);\n'
+            '    if (result != VK_SUCCESS) return fail("native-upload-buffer-uma-flush", result);\n'
+            '    b.state = {VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,\n'
+            '               VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,\n'
+            '               0, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT};\n'
+            '    b.version = u.version;\n'
+            '    b.last_use = state_->batch.sequence;\n'
+            '  } else {\n'
+            '#endif\n'
+            '    State::UploadPage* page = nullptr;\n'
+            '    VkDeviceSize page_offset = 0;\n'
+            '    if (!state_->Upload(range_bytes, page, page_offset, result)) return fail("native-upload-buffer-page", result);\n'
+            '    std::vector<VkBufferCopy> copies;\n'
+            '    copies.reserve(u.ranges.size());\n'
+            '    VkDeviceSize at = page_offset;\n'
+            '    for (const auto& [offset, data] : u.ranges) {\n'
+            '      std::memcpy(page->buffer->mapped + at, data.data(), data.size());\n'
+            '      copies.push_back({at, offset, data.size()});\n'
+            '      at += data.size();\n'
+            '    }\n'
+            '    const VkCommandBuffer commands = state_->Commands();\n'
+            '    Transition(commands, b.buffer->buffer, b.state, kBufferCopyDest);\n'
+            '    vkCmdCopyBuffer(commands, page->buffer->buffer, b.buffer->buffer, uint32_t(copies.size()), copies.data());\n'
+            '    Transition(commands, b.buffer->buffer, b.state, kBufferDraw);\n'
+            '    b.version = u.version;\n'
+            '    b.last_use = state_->batch.sequence;\n'
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '  }\n'
+            '#endif'
+        )
+        if old_buf_copy not in text:
+            return text
+        text = text.replace(old_buf_copy, new_buf_copy, 1)
+        return hdr + text
+
+    patch_file(vk / 'backend.cpp', transform_backend_cpp, tag='VK_TBDR_UMA_BACKEND_V1', quiet_miss=False)
+
+
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v12.7 MAXOPT FIXED (MSAA1_UNLOCK + AUDIO_FIX + CLEAN_VPAD + HOTPATH_OPT))...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v12.11 TBDR+UMA (DEFERRED_CLEAR + BATCH16K + UMA_BUFFERS + PIPELINED_PRESENT + E_CORE_ASYNC))...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)
@@ -3106,7 +4251,8 @@ def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
     patch_shader_cache(pc)
     patch_sdk_ios(sdk)
     patch_sdk_thread_qos(pc, sdk)
-    patch_ios_msaa_off_and_pacing(pc, sdk)
+    patch_ios_pacing_and_completion_qos(pc, sdk)
+    patch_vulkan_tbdr_and_uma(pc)
     patch_ios_sdl_audio_hook(pc, sdk)
     perf_stubbed = patch_sdk_perf_counters_stub(pc, sdk)
     patch_app_cmake(pc)
