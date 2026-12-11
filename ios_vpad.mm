@@ -919,6 +919,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 @end
 
 @interface NarutoVPadPassThroughView : UIView
+@property (nonatomic, copy) void (^onTouchActivity)(void);
 @end
 
 @implementation NarutoVPadPassThroughView
@@ -935,7 +936,10 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         if (sub.hidden || sub.alpha < 0.01 || !sub.userInteractionEnabled) continue;
         CGPoint local = [self convertPoint:point toView:sub];
         UIView* hit = [sub hitTest:local withEvent:event];
-        if (hit) return hit;
+        if (hit) {
+            if (self.onTouchActivity) self.onTouchActivity();
+            return hit;
+        }
     }
     return nil;
 }
@@ -1898,6 +1902,8 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 @implementation NarutoVPadStudioController {
     UIView* _views[VPAD_CTL_COUNT];
     CGSize _baseSizes[VPAD_CTL_COUNT];
+    dispatch_block_t _idleDimBlock;
+    BOOL _isDimmed;
 }
 
 + (instancetype)shared {
@@ -1943,6 +1949,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         [nc addObserver:self selector:@selector(onAppBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
         [nc addObserver:self selector:@selector(onAppResignOrBackground:) name:UIApplicationWillResignActiveNotification object:nil];
         [nc addObserver:self selector:@selector(onAppResignOrBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+        [nc addObserver:self selector:@selector(onExternalTogglesChanged:) name:@"NarutoIosTogglesDidChangeNotification" object:nil];
     }
     return self;
 }
@@ -1951,6 +1958,13 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     (void)note;
     dispatch_async(dispatch_get_main_queue(), ^{
         [self refreshAll];
+    });
+}
+
+- (void)onExternalTogglesChanged:(NSNotification*)note {
+    (void)note;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self syncControlsToSelected];
     });
 }
 
@@ -1991,6 +2005,11 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     self.containerView = [[NarutoVPadPassThroughView alloc] initWithFrame:initFrame];
     self.containerView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.containerView.backgroundColor = [UIColor clearColor];
+    __weak typeof(self) weakActivitySelf = self;
+    self.containerView.onTouchActivity = ^{
+        __strong typeof(self) s = weakActivitySelf;
+        if (s) [s noteUserTouchActivity];
+    };
 
     self.cameraPadView = [[NarutoCameraPadView alloc] initWithFrame:initFrame];
     self.cameraPadView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -2225,13 +2244,15 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     [self.camSwipeBtn setTitleColor:(p.cameraSwipeEnabled ? [UIColor cyanColor] : hueColor(0, 1.0))
                            forState:UIControlStateNormal];
     [self.hapticBtn setTitle:(p.hapticsEnabled ? @"Vib:ON" : @"Vib:OFF") forState:UIControlStateNormal];
-    const bool fxOn = vpadGetLiveToggle("naruto_ios_get_metalfx_enabled", 0) != 0;
+    const int fxMode = vpadGetLiveToggle("naruto_ios_get_metalfx_enabled", 2);
     const bool fpsOn = vpadGetLiveToggle("naruto_ios_get_fps_meter_enabled", 1) != 0;
     const bool mhudOn = vpadGetLiveToggle("naruto_ios_get_metal_hud_enabled", 0) != 0;
     UIColor* dimCol = [UIColor colorWithWhite:0.62 alpha:1.0];
-    [self.metalFxBtn setTitle:(fxOn ? @"MetalFX: ON" : @"MetalFX: OFF") forState:UIControlStateNormal];
-    [self.metalFxBtn setTitleColor:(fxOn ? [UIColor cyanColor] : dimCol) forState:UIControlStateNormal];
-    self.metalFxBtn.layer.borderColor = [(fxOn ? [UIColor cyanColor] : dimCol) colorWithAlphaComponent:0.78].CGColor;
+    NSString* fxTitle = (fxMode == 2) ? @"MetalFX: AUTO" : (fxMode == 1 ? @"MetalFX: ON" : @"MetalFX: OFF");
+    UIColor* fxCol = (fxMode == 2) ? hueColor(4, 1.0) : (fxMode == 1 ? [UIColor cyanColor] : dimCol);
+    [self.metalFxBtn setTitle:fxTitle forState:UIControlStateNormal];
+    [self.metalFxBtn setTitleColor:fxCol forState:UIControlStateNormal];
+    self.metalFxBtn.layer.borderColor = [fxCol colorWithAlphaComponent:0.78].CGColor;
     [self.fpsMeterBtn setTitle:(fpsOn ? @"FPS Meter: ON" : @"FPS Meter: OFF") forState:UIControlStateNormal];
     [self.fpsMeterBtn setTitleColor:(fpsOn ? hueColor(3, 1.0) : dimCol) forState:UIControlStateNormal];
     self.fpsMeterBtn.layer.borderColor = [(fpsOn ? hueColor(3, 1.0) : dimCol) colorWithAlphaComponent:0.78].CGColor;
@@ -2428,8 +2449,9 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 }
 
 - (void)onToggleMetalFx {
-    int cur = vpadGetLiveToggle("naruto_ios_get_metalfx_enabled", 0);
-    vpadSetLiveToggle("naruto_ios_set_metalfx_enabled", cur ? 0 : 1);
+    int cur = vpadGetLiveToggle("naruto_ios_get_metalfx_enabled", 2);
+    int next = (cur == 0) ? 2 : (cur == 2 ? 1 : 0);
+    vpadSetLiveToggle("naruto_ios_set_metalfx_enabled", next);
     [[NarutoGameRumbleBridge shared] tapLight];
     [self syncControlsToSelected];
 }
@@ -2512,6 +2534,54 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     [self refreshAll];
 }
 
+- (void)cancelIdleDim {
+    if (_idleDimBlock) {
+        dispatch_block_cancel(_idleDimBlock);
+        _idleDimBlock = nil;
+    }
+}
+
+- (void)scheduleIdleDim {
+    [self cancelIdleDim];
+    __weak typeof(self) ws = self;
+    dispatch_block_t blk = dispatch_block_create((dispatch_block_flags_t)0, ^{
+        __strong typeof(self) s = ws;
+        if (!s) return;
+        bool canDim = false;
+        CGFloat masterOp = 0.72;
+        {
+            VPadLockGuard lock(g_vpadMtx);
+            const VPadProfile& p = activeProfileLocked();
+            canDim = p.enabled && !p.editMode;
+            masterOp = p.masterOpacity;
+        }
+        if (!canDim || s.controlsLayer.hidden) return;
+        s->_isDimmed = YES;
+        [UIView animateWithDuration:0.45 animations:^{
+            s.controlsLayer.alpha = masterOp * 0.55;
+        }];
+    });
+    _idleDimBlock = blk;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), blk);
+}
+
+- (void)noteUserTouchActivity {
+    bool editing = false;
+    CGFloat masterOp = 0.72;
+    {
+        VPadLockGuard lock(g_vpadMtx);
+        const VPadProfile& p = activeProfileLocked();
+        editing = p.editMode;
+        masterOp = p.masterOpacity;
+    }
+    if (editing) return;
+    if (_isDimmed) {
+        _isDimmed = NO;
+        self.controlsLayer.alpha = masterOp;
+    }
+    [self scheduleIdleDim];
+}
+
 - (void)refreshAll {
     CGFloat w = std::max((CGFloat)1.0, self.containerView.bounds.size.width);
     CGFloat h = std::max((CGFloat)1.0, self.containerView.bounds.size.height);
@@ -2552,7 +2622,14 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 
     bool hideForPhys = (!editing && hasPhysicalGameController());
     self.controlsLayer.hidden = (!enabled || hideForPhys);
-    self.controlsLayer.alpha = masterOp;
+    if (editing || !enabled || hideForPhys) {
+        [self cancelIdleDim];
+        _isDimmed = NO;
+        self.controlsLayer.alpha = masterOp;
+    } else {
+        self.controlsLayer.alpha = _isDimmed ? (masterOp * 0.55) : masterOp;
+        if (!_idleDimBlock && !_isDimmed) [self scheduleIdleDim];
+    }
 
     for (int i = 0; i < VPAD_CTL_COUNT; ++i) {
         UIView* v = _views[i];
@@ -2617,16 +2694,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         }
     }
     [UIApplication sharedApplication].idleTimerDisabled = YES;
-    const int fpsOn = vpadGetLiveToggle("naruto_ios_get_fps_meter_enabled", 1);
-    if (!fpsOn) {
-        vpadSetLiveToggle("naruto_ios_set_fps_meter_enabled", 0);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            if (!vpadGetLiveToggle("naruto_ios_get_fps_meter_enabled", 1)) {
-                vpadSetLiveToggle("naruto_ios_set_fps_meter_enabled", 0);
-            }
-        });
-    }
+    // FPS HUD state is synchronized via NarutoIosTogglesDidChangeNotification
     ensureSDLVirtualJoystick(false);
     [self refreshAll];
 }

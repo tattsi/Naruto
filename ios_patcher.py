@@ -1201,7 +1201,7 @@ def patch_platform_posix(pc: Path):
                 old_qos,
                 '\n#if TARGET_OS_IPHONE\n'
                 '  pthread_set_qos_class_self_np(\n'
-                '      priority == ThreadPriority::kLowest ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT, 0);\n'
+                '      priority == ThreadPriority::kLowest ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0);\n'
                 '#else\n'
                 '  pthread_set_qos_class_self_np(\n'
                 '      priority == ThreadPriority::kLowest ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT, 0);\n'
@@ -1283,7 +1283,7 @@ def patch_platform_posix(pc: Path):
             text = prefix + text
         return text
 
-    patch_file(target, transform, tag='PLATFORM_POSIX_V7')
+    patch_file(target, transform, tag='PLATFORM_POSIX_V8')
 
 
 def patch_app_entry(pc: Path):
@@ -5344,9 +5344,33 @@ def patch_ios_native_settings(pc: Path):
             '        if (section_title) row.section = section_title;\n'
             '        rows.push_back(std::move(row));\n'
             '      };\n'
-            '      add_ios_toggle("ios_metalfx", "MetalFX Spatial Upscaling",\n'
-            '          "Apple MetalFX hardware spatial upscaler for sharper 3D output on iPhone.",\n'
-            '          "naruto_ios_get_metalfx_enabled", "naruto_ios_set_metalfx_enabled", 0, "Apple A19 / Metal 3");\n'
+            '      {\n'
+            '        int fx_mode = ios_get("naruto_ios_get_metalfx_enabled", 2);\n'
+            '        if (fx_mode < 0 || fx_mode > 2) fx_mode = 2;\n'
+            '        std::string fx_val = (fx_mode == 2) ? std::string("Auto (Thermal)") : Bool(fx_mode != 0);\n'
+            '        PanelRow row{"ios_metalfx", "MetalFX Spatial Upscaling", std::move(fx_val),\n'
+            '            "Apple MetalFX upscaler. Auto suspends on Serious/Critical heat to hold 60 FPS.",\n'
+            '            false, false, {Text("off"), Text("on"), std::string("Auto (Thermal)")}, fx_mode,\n'
+            '            [this, ios_set](int value) {\n'
+            '              ios_set("naruto_ios_set_metalfx_enabled", value);\n'
+            '              Redraw("ios_metalfx");\n'
+            '            }, {}};\n'
+            '        row.section = "Apple A19 / Metal 3";\n'
+            '        rows.push_back(std::move(row));\n'
+            '      }\n'
+            '      {\n'
+            '        int wide_mode = ios_get("naruto_ios_get_wide_mode", 1);\n'
+            '        if (wide_mode < 0 || wide_mode > 2) wide_mode = 1;\n'
+            '        const char* wide_names[3] = {"16:9", "Stretch", "Zoom"};\n'
+            '        PanelRow row{"ios_wide", "Wide Screen (Direct Scanout)", std::string(wide_names[wide_mode]),\n'
+            '            "Native Metal 3 screen fit without UIKit compositing overhead.",\n'
+            '            false, false, {std::string("16:9"), std::string("Stretch"), std::string("Zoom")}, wide_mode,\n'
+            '            [this, ios_set](int value) {\n'
+            '              ios_set("naruto_ios_set_wide_mode", value);\n'
+            '              Redraw("ios_wide");\n'
+            '            }, {}};\n'
+            '        rows.push_back(std::move(row));\n'
+            '      }\n'
             '      add_ios_toggle("ios_fps_meter", "FPS Meter",\n'
             '          "Show or hide the compact bottom-center FPS counter overlay.",\n'
             '          "naruto_ios_get_fps_meter_enabled", "naruto_ios_set_fps_meter_enabled", 1, nullptr);\n'
@@ -5358,11 +5382,11 @@ def patch_ios_native_settings(pc: Path):
         )
         return hdr + text.replace(anchor, ios_rows, 1)
 
-    patch_file(target, transform, tag='IOS_NATIVE_SETTINGS_V1')
+    patch_file(target, transform, tag='IOS_NATIVE_SETTINGS_V2')
 
 
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v13.5 FINAL NATIVE METAL 3 + LIVE GFX/HUD SETTINGS + RESIDENCYSET + UNRET-CB + ZERO-ARC + AFBC + FP16 + VPAD11 + IOS MENU)...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v13.6 FINAL NATIVE METAL 3 + THERMAL-METALFX + DIRECT-WIDE + 1CB/FRAME + RESIDENCYSET + UNRET-CB + ZERO-ARC + AFBC + FP16 + VPAD11 + IOS MENU)...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)

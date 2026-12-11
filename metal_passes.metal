@@ -31,9 +31,11 @@ fragment half4 naruto_clear_color_ps(constant float4& color [[buffer(0)]]) {
 
 struct PresentParams {
     float2 origin;
-    float2 scale;
-    uint2 size;
     float2 extent;
+    float2 src_origin;
+    float2 src_extent;
+    uint bypass_gamma;
+    uint _pad;
 };
 
 static inline half3 apply_gamma_ramp(half3 rgb, constant uint4* ramp) {
@@ -51,20 +53,13 @@ fragment half4 naruto_present_ps(
     if (rel.x < 0.0f || rel.y < 0.0f || rel.x >= p.extent.x || rel.y >= p.extent.y) {
         return half4(0.0h, 0.0h, 0.0h, 1.0h);
     }
-    float2 src = rel * p.scale - 0.5f;
-    float2 base = floor(src);
-    half2 f = half2(src - base);
-    int2 maxC = int2(p.size) - int2(1, 1);
-    int2 c0 = clamp(int2(base), int2(0, 0), maxC);
-    int2 c1 = clamp(int2(base) + int2(1, 1), int2(0, 0), maxC);
-
-    half3 s00 = apply_gamma_ramp(source.read(uint2(c0.x, c0.y), 0).rgb, ramp);
-    half3 s10 = apply_gamma_ramp(source.read(uint2(c1.x, c0.y), 0).rgb, ramp);
-    half3 s01 = apply_gamma_ramp(source.read(uint2(c0.x, c1.y), 0).rgb, ramp);
-    half3 s11 = apply_gamma_ramp(source.read(uint2(c1.x, c1.y), 0).rgb, ramp);
-    half3 top = mix(s00, s10, f.x);
-    half3 bot = mix(s01, s11, f.x);
-    return half4(mix(top, bot, f.y), 1.0h);
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 uv = p.src_origin + (rel / p.extent) * p.src_extent;
+    half3 rgb = source.sample(s, uv).rgb;
+    if (p.bypass_gamma == 0u) {
+        rgb = apply_gamma_ramp(rgb, ramp);
+    }
+    return half4(rgb, 1.0h);
 }
 
 fragment half4 naruto_present_gamma_ps(
@@ -87,7 +82,7 @@ fragment half4 naruto_present_blit_ps(
         return half4(0.0h, 0.0h, 0.0h, 1.0h);
     }
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-    float2 uv = rel / p.extent;
+    float2 uv = p.src_origin + (rel / p.extent) * p.src_extent;
     return half4(source.sample(s, uv).rgb, 1.0h);
 }
 
