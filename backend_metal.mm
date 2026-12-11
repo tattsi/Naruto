@@ -100,6 +100,11 @@ inline void SignalFrameEvent(Ev& ev) {
 }
 
 inline bool MetalError(std::string& evidence, const char* reason, int64_t code = -1) {
+  static std::atomic<uint32_t> s_err_logs{0};
+  const uint32_t n = s_err_logs.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 64u) {
+    std::fprintf(stderr, "[ios_metal][ERR #%u] %s (code=%lld)\n", n, reason, (long long)code);
+  }
   evidence = fmt::format("{{\"reason\":\"{}\",\"metal_code\":{}}}", reason, code);
   return false;
 }
@@ -159,6 +164,112 @@ inline size_t HashWords(const uint64_t* words, size_t count) {
   h ^= h >> 27;
   h *= 0x94D049BB133111EBull;
   return size_t(h ^ (h >> 31));
+}
+
+
+inline void DecodeRgb565(uint16_t c, uint8_t out[4]) {
+  uint8_t r = uint8_t((c >> 11) & 31u);
+  uint8_t g = uint8_t((c >> 5) & 63u);
+  uint8_t b = uint8_t(c & 31u);
+  out[0] = uint8_t((r << 3) | (r >> 2));
+  out[1] = uint8_t((g << 2) | (g >> 4));
+  out[2] = uint8_t((b << 3) | (b >> 2));
+  out[3] = 255u;
+}
+
+inline void DecodeBcAlphaBlock(const uint8_t* blk, uint8_t out[16]) {
+  uint8_t a[8];
+  a[0] = blk[0];
+  a[1] = blk[1];
+  if (a[0] > a[1]) {
+    for (int i = 1; i <= 6; ++i) a[i + 1] = uint8_t(((7 - i) * a[0] + i * a[1] + 3) / 7);
+  } else {
+    for (int i = 1; i <= 4; ++i) a[i + 1] = uint8_t(((5 - i) * a[0] + i * a[1] + 2) / 5);
+    a[6] = 0u;
+    a[7] = 255u;
+  }
+  uint64_t bits = 0;
+  for (int i = 0; i < 6; ++i) bits |= uint64_t(blk[2 + i]) << (8 * i);
+  for (int i = 0; i < 16; ++i) out[i] = a[(bits >> (3 * i)) & 7u];
+}
+
+inline void DecodeBcToRgba8(TextureFormat fmt, const uint8_t* src, uint32_t w, uint32_t h,
+                            uint32_t src_row_bytes, std::vector<uint8_t>& dst) {
+  dst.resize(size_t(w) * h * 4u);
+  const uint32_t bw = (w + 3u) >> 2;
+  const uint32_t bh = (h + 3u) >> 2;
+  const uint32_t bsz = (fmt == TextureFormat::kBC1Unorm) ? 8u : 16u;
+  for (uint32_t by = 0; by < bh; ++by) {
+    const uint8_t* row = src + size_t(by) * src_row_bytes;
+    for (uint32_t bx = 0; bx < bw; ++bx) {
+      const uint8_t* blk = row + size_t(bx) * bsz;
+      if (fmt == TextureFormat::kBC5Unorm) {
+        uint8_t ch_r[16], ch_g[16];
+        DecodeBcAlphaBlock(blk, ch_r);
+        DecodeBcAlphaBlock(blk + 8, ch_g);
+        for (uint32_t py = 0; py < 4; ++py) {
+          const uint32_t y = by * 4 + py;
+          if (y >= h) break;
+          for (uint32_t px = 0; px < 4; ++px) {
+            const uint32_t x = bx * 4 + px;
+            if (x >= w) break;
+            uint8_t* o = dst.data() + (size_t(y) * w + x) * 4u;
+            o[0] = ch_r[py * 4 + px];
+            o[1] = ch_g[py * 4 + px];
+            o[2] = 0u;
+            o[3] = 255u;
+          }
+        }
+        continue;
+      }
+      uint8_t alpha[16];
+      const uint8_t* cblk = blk;
+      if (fmt == TextureFormat::kBC3Unorm) {
+        DecodeBcAlphaBlock(blk, alpha);
+        cblk = blk + 8;
+      }
+      const uint16_t c0 = uint16_t(cblk[0] | (uint16_t(cblk[1]) << 8));
+      const uint16_t c1 = uint16_t(cblk[2] | (uint16_t(cblk[3]) << 8));
+      uint8_t pal[4][4];
+      DecodeRgb565(c0, pal[0]);
+      DecodeRgb565(c1, pal[1]);
+      if (fmt == TextureFormat::kBC3Unorm || c0 > c1) {
+        for (int k = 0; k < 3; ++k) {
+          pal[2][k] = uint8_t((2 * pal[0][k] + pal[1][k] + 1) / 3);
+          pal[3][k] = uint8_t((pal[0][k] + 2 * pal[1][k] + 1) / 3);
+        }
+        pal[2][3] = pal[3][3] = 255u;
+      } else {
+        for (int k = 0; k < 3; ++k) {
+          pal[2][k] = uint8_t((pal[0][k] + pal[1][k]) >> 1);
+          pal[3][k] = 0u;
+        }
+        pal[2][3] = 255u;
+        pal[3][3] = 0u;
+      }
+      const uint32_t idx = uint32_t(cblk[4]) | (uint32_t(cblk[5]) << 8) |
+                           (uint32_t(cblk[6]) << 16) | (uint32_t(cblk[7]) << 24);
+      for (uint32_t py = 0; py < 4; ++py) {
+        const uint32_t y = by * 4 + py;
+        if (y >= h) break;
+        for (uint32_t px = 0; px < 4; ++px) {
+          const uint32_t x = bx * 4 + px;
+          if (x >= w) break;
+          const uint32_t pi = py * 4 + px;
+          const uint32_t code = (idx >> (2 * pi)) & 3u;
+          uint8_t* o = dst.data() + (size_t(y) * w + x) * 4u;
+          o[0] = pal[code][0];
+          o[1] = pal[code][1];
+          o[2] = pal[code][2];
+          o[3] = (fmt == TextureFormat::kBC3Unorm) ? alpha[pi] : pal[code][3];
+        }
+      }
+    }
+  }
+}
+
+inline bool IsBcTextureFormat(TextureFormat f) {
+  return f == TextureFormat::kBC1Unorm || f == TextureFormat::kBC3Unorm || f == TextureFormat::kBC5Unorm;
 }
 
 inline MTLPixelFormat MetalPixelFormat(TextureFormat format) {
@@ -595,6 +706,8 @@ struct Backend::State {
   id<MTLDevice> device = nil;
   id<MTLCommandQueue> queue = nil;
   id<MTLLibrary> library = nil;
+  bool supports_bc = false;
+  std::vector<uint8_t> bc_decode_scratch;
 
   // Persistent MTLBinaryArchive for compiled A19 GPU machine code
   std::mutex archive_mtx;
@@ -1295,6 +1408,10 @@ struct Backend::State {
         }
         NSError* err = nil;
         out_pso = [device newRenderPipelineStateWithDescriptor:d error:&err];
+        if (!out_pso) {
+          std::fprintf(stderr, "[ios_metal][ERR] BuiltIn PSO '%s' failed: %s\n",
+                       ps_name.UTF8String, err ? err.localizedDescription.UTF8String : "unknown");
+        }
         return out_pso != nil;
       };
 
@@ -1681,6 +1798,11 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
   @autoreleasepool {
     state_->device = MTLCreateSystemDefaultDevice();
     if (!state_->device) return fail("native-metal-device-unavailable");
+    if (@available(iOS 16.4, *)) {
+      if ([state_->device respondsToSelector:@selector(supportsBCTextureCompression)]) {
+        state_->supports_bc = ([state_->device supportsBCTextureCompression] == YES);
+      }
+    }
     state_->queue = [state_->device newCommandQueueWithMaxCommandBufferCount:64];
     if (!state_->queue) return fail("native-metal-queue-unavailable");
 
@@ -1797,8 +1919,9 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 
     const std::string dev_name = state_->device.name ? state_->device.name.UTF8String : "Apple GPU";
-    std::fprintf(stderr, "[ios_metal] Native Metal 3 backend READY on %s (argbufTier=%ld, msaa=%u)\n",
-                 dev_name.c_str(), (long)state_->device.argumentBuffersSupport, state_->render_mode.msaa_samples);
+    std::fprintf(stderr, "[ios_metal] Native Metal 3 backend READY on %s (argbufTier=%ld, msaa=%u, bc=%d)\n",
+                 dev_name.c_str(), (long)state_->device.argumentBuffersSupport, state_->render_mode.msaa_samples,
+                 state_->supports_bc ? 1 : 0);
     evidence = fmt::format("{{\"backend\":\"Native/Metal3\",\"device_name\":\"{}\",\"msaa_samples\":{},"
                            "\"argument_buffers_tier\":{},\"readiness_criteria_met\":true}}",
                            JsonText(dev_name), state_->render_mode.msaa_samples,
@@ -2121,9 +2244,16 @@ bool Backend::AttachWindow(const platform::NativeWindow& window, std::string& ev
       window.kind != platform::NativeWindow::Kind::kMetal || !window.window)
     return MetalError(evidence, "native-metal-attach-owner-or-window");
 
-  const void* layer_ptr = naruto_ios_ensure_metal_layer(window.window);
-  if (!layer_ptr) return MetalError(evidence, "native-metal-layer-null");
-  CAMetalLayer* layer = (__bridge CAMetalLayer*)layer_ptr;
+  id raw_obj = (__bridge id)window.window;
+  CAMetalLayer* layer = nil;
+  const void* layer_ptr = window.window;
+  if ([raw_obj isKindOfClass:[CAMetalLayer class]]) {
+    layer = (CAMetalLayer*)raw_obj;
+  } else {
+    layer_ptr = naruto_ios_ensure_metal_layer(window.window);
+    if (layer_ptr) layer = (__bridge CAMetalLayer*)layer_ptr;
+  }
+  if (!layer) return MetalError(evidence, "native-metal-layer-null");
   layer.device = s.device;
   layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
   layer.framebufferOnly = NO;  // Allows UI / capture readbacks safely
@@ -2455,7 +2585,10 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
     stage.last_use = seq;
     if (!s.SubmitCommandBuffer(cb, seq, reason)) return MetalError(evidence, reason);
     stage.presented = true;
-    ++s.presents;
+    if (++s.presents == 1) {
+      std::fprintf(stderr, "[ios_metal] First frame presented (%ux%u, stage=%ux%u, ui=%d, fx=%d)\n",
+                   dw, dh, stage.width, stage.height, ui ? 1 : 0, use_fx ? 1 : 0);
+    }
 
     if (capture) {
       if (!s.completion->WaitFor(seq, kWaitBudget)) return MetalError(evidence, "native-present-capture-wait");
@@ -2590,7 +2723,7 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
           (depth ? MTLPixelFormatR32Float : MTLPixelFormatRGBA8Unorm)
           width:host.dest_width height:host.dest_height mipmapped:NO];
       d.storageMode = MTLStorageModePrivate;
-      d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+      d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
       dest.texture = [s.device newTextureWithDescriptor:d];
       if (!dest.texture) return MetalError(evidence, "native-resolve-destination-create");
       dest.width = host.dest_width;
@@ -2761,7 +2894,8 @@ bool Backend::UploadSampled(const DrawTexture& t, std::string& evidence) {
   if (t.resolved || !t.width || !t.height || !t.levels || t.levels > 13 || t.width > 8192 || t.height > 8192 ||
       t.data.size() != subresources)
     return MetalError(evidence, "native-upload-texture-description");
-  const MTLPixelFormat fmt = MetalPixelFormat(t.format);
+  const bool decode_bc = !s.supports_bc && IsBcTextureFormat(t.format);
+  const MTLPixelFormat fmt = decode_bc ? MTLPixelFormatRGBA8Unorm : MetalPixelFormat(t.format);
   if (fmt == MTLPixelFormatInvalid) return MetalError(evidence, "native-upload-texture-format");
 
   uint64_t total_bytes = 0;
@@ -2798,7 +2932,7 @@ bool Backend::UploadSampled(const DrawTexture& t, std::string& evidence) {
       d.mipmapLevelCount = t.levels;
       d.arrayLength = 1;
       d.storageMode = MTLStorageModeShared;
-      d.usage = MTLTextureUsageShaderRead;
+      d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
       entry.texture = [s.device newTextureWithDescriptor:d];
       if (!entry.texture) {
         s.sampled.erase(t.key);
@@ -2818,12 +2952,28 @@ bool Backend::UploadSampled(const DrawTexture& t, std::string& evidence) {
       const uint32_t lw = std::max(t.width >> level, 1u);
       const uint32_t lh = std::max(t.height >> level, 1u);
       const LevelRows rows = RowsOfLevel(t.format, t.width, t.height, level);
-      [entry.texture replaceRegion:MTLRegionMake2D(0, 0, lw, lh)
-                       mipmapLevel:level
-                             slice:face
-                         withBytes:t.data[i].data()
-                       bytesPerRow:rows.row_bytes
-                     bytesPerImage:size_t(rows.rows) * rows.row_bytes];
+      const uint8_t* src_bytes = t.data[i].data();
+      NSUInteger row_bytes = rows.row_bytes;
+      NSUInteger img_bytes = size_t(rows.rows) * rows.row_bytes;
+      if (decode_bc) {
+        DecodeBcToRgba8(t.format, src_bytes, lw, lh, rows.row_bytes, s.bc_decode_scratch);
+        src_bytes = s.bc_decode_scratch.data();
+        row_bytes = size_t(lw) * 4u;
+        img_bytes = size_t(lw) * lh * 4u;
+      }
+      if (t.cube) {
+        [entry.texture replaceRegion:MTLRegionMake2D(0, 0, lw, lh)
+                         mipmapLevel:level
+                               slice:face
+                           withBytes:src_bytes
+                         bytesPerRow:row_bytes
+                       bytesPerImage:img_bytes];
+      } else {
+        [entry.texture replaceRegion:MTLRegionMake2D(0, 0, lw, lh)
+                         mipmapLevel:level
+                           withBytes:src_bytes
+                         bytesPerRow:row_bytes];
+      }
     }
     entry.version = t.version;
     entry.last_use = s.batch_open ? s.batch.sequence : 0;
