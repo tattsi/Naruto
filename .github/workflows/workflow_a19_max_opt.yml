@@ -94,9 +94,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-ios/shader-store
-          key: ${{ runner.os }}-naruto-shaders-v2-${{ hashFiles('default.xex', 'xeshader.sdb', 'metal_passes.metal', 'build_metal_shaders.py') }}
+          key: ${{ runner.os }}-naruto-shaders-v3-${{ steps.xcode.outputs.tag }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py') }}-${{ hashFiles('metal_passes.metal') }}
           restore-keys: |
-            ${{ runner.os }}-naruto-shaders-v2-
+            ${{ runner.os }}-naruto-shaders-v3-${{ steps.xcode.outputs.tag }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py') }}-
 
       - name: Restore ccache
         if: ${{ !inputs.audit_only }}
@@ -118,7 +118,7 @@ jobs:
           FAST_DEV: ${{ inputs.fast_dev }}
         run: |
           set -o pipefail
-          python3 -m py_compile build_ios.py ios_patcher.py
+          python3 -m py_compile build_ios.py ios_patcher.py build_metal_shaders.py
           flag=$(printf '%s' "$AUDIT_ONLY" | tr '[:upper:]' '[:lower:]')
           flto=$(printf '%s' "$FULL_LTO" | tr '[:upper:]' '[:lower:]')
           fast=$(printf '%s' "$FAST_DEV" | tr '[:upper:]' '[:lower:]')
@@ -209,7 +209,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: build-ios/shader-store
-          key: ${{ runner.os }}-naruto-shaders-v2-${{ hashFiles('default.xex', 'xeshader.sdb', 'metal_passes.metal', 'build_metal_shaders.py') }}
+          key: ${{ runner.os }}-naruto-shaders-v3-${{ steps.xcode.outputs.tag }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py') }}-${{ hashFiles('metal_passes.metal') }}
 
       - name: Save ccache
         if: always() && steps.check_host.outputs.has_ccache == 'true'
