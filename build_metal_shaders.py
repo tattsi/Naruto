@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline SPIR-V -> MSL 3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja."""
+"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v13.6)."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import hashlib
@@ -45,7 +45,6 @@ def detect_spirv_stage(spv_bytes: bytes) -> str:
 def normalize_entry_point_buffers(msl: str, fn_name: str) -> tuple[str, dict]:
     """Pins spvDescriptorSet0..3 to [[buffer(0..3)]] and PushConstants to [[buffer(4)]]
     in the entry-point parameter list so the Metal backend has a 100% fixed ABI."""
-    # Locate the entry point signature: (vertex|fragment|kernel) <ret> <fn_name>(<params>)
     pat = re.compile(
         rf'((?:vertex|fragment|kernel)\s+[A-Za-z0-9_<>:*\s]+\b{re.escape(fn_name)}\s*\()([\s\S]*?)(\)\s*\{{)',
         re.MULTILINE,
@@ -57,7 +56,6 @@ def normalize_entry_point_buffers(msl: str, fn_name: str) -> tuple[str, dict]:
     prefix, params, suffix = m.group(1), m.group(2), m.group(3)
     info = {'sets': [], 'push_rewritten': False, 'aux_buffers': []}
 
-    # Split top-level comma-separated parameters
     parts = []
     depth = 0
     start = 0
@@ -86,7 +84,6 @@ def normalize_entry_point_buffers(msl: str, fn_name: str) -> tuple[str, dict]:
         elif 'spvSwizzleBuffer' in p or 'spvBufferSizeBuffer' in p or 'spvDynamicOffsets' in p:
             info['aux_buffers'].append((buf_idx, p.strip()))
         elif 'constant ' in p and '&' in p:
-            # Push constants struct -> pin deterministically to [[buffer(4)]]
             p = re.sub(r'\[\[buffer\(\d+\)\]\]', '[[buffer(4)]]', p, count=1)
             info['push_rewritten'] = True
         else:
@@ -97,8 +94,81 @@ def normalize_entry_point_buffers(msl: str, fn_name: str) -> tuple[str, dict]:
     return patched, info
 
 
+def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: Path | None = None) -> tuple[list[str], str, list[str], str]:
+    """Probes Xcode metal & spirv-cross capabilities for highest safe iOS 18 / A19 MSL optimization."""
+    probe_src = work_dir / '_probe.metal'
+    probe_air = work_dir / '_probe.air'
+    probe_src.write_text('#include <metal_stdlib>\nusing namespace metal;\nvertex float4 _p(uint v [[vertex_id]]) { return float4(float(v)); }\n', encoding='utf-8')
+
+    metal_ver = subprocess.run(
+        ['xcrun', '-sdk', 'iphoneos', 'metal', '--version'],
+        capture_output=True, text=True,
+    ).stdout.strip()
+    sc_help = subprocess.run([spirv_cross, '--help'], capture_output=True, text=True).stdout
+
+    # Pick newest MSL standard supported by both Xcode metal compiler & iOS 18.0 deployment target
+    best_std = 'metal3.0'
+    best_msl_ver = '30000'
+    for std_flag, msl_num in (('metal3.2', '30200'), ('metal3.1', '30100'), ('metal3.0', '30000')):
+        r = subprocess.run(
+            ['xcrun', '-sdk', 'iphoneos', 'metal', f'-std={std_flag}', '-mios-version-min=18.0',
+             '-O2', '-ffast-math', '-c', str(probe_src), '-o', str(probe_air)],
+            capture_output=True, text=True,
+        )
+        if r.returncode == 0:
+            best_std = std_flag
+            best_msl_ver = msl_num
+            break
+
+    # Probe -O3 support on metal compiler (falls back cleanly to -O2 if unsupported)
+    opt_flag = '-O2'
+    r_o3 = subprocess.run(
+        ['xcrun', '-sdk', 'iphoneos', 'metal', f'-std={best_std}', '-mios-version-min=18.0',
+         '-O3', '-ffast-math', '-c', str(probe_src), '-o', str(probe_air)],
+        capture_output=True, text=True,
+    )
+    if r_o3.returncode == 0:
+        opt_flag = '-O3'
+
+    probe_src.unlink(missing_ok=True)
+    probe_air.unlink(missing_ok=True)
+
+    metal_cmd = [
+        'xcrun', '-sdk', 'iphoneos', 'metal',
+        f'-std={best_std}',
+        '-mios-version-min=18.0',
+        opt_flag,
+        '-ffast-math',
+        '-Wno-unused-variable',
+    ]
+
+    extra_sc_flags: list[str] = []
+    # Native C arrays avoid spvUnsafeArray wrapper overhead & improve A19 register allocation
+    if '--msl-force-native-arrays' in sc_help:
+        extra_sc_flags.append('--msl-force-native-arrays')
+    # Hardware SIMD-group ops on Apple GPU when present in SPIR-V
+    if '--msl-ios-use-simdgroup-functions' in sc_help:
+        extra_sc_flags.append('--msl-ios-use-simdgroup-functions')
+
+    # Verify spirv-cross actually accepts best_msl_ver (older Homebrew spirv-cross may cap at 30100/30000)
+    if sample_spv and sample_spv.is_file():
+        candidates = [v for v in ('30200', '30100', '30000') if int(v) <= int(best_msl_ver)]
+        for cand_ver in candidates:
+            r_sc = subprocess.run(
+                [spirv_cross, str(sample_spv), '--msl', '--msl-version', cand_ver, '--msl-ios',
+                 '--msl-argument-buffers', '--msl-argument-buffer-tier', '2'],
+                capture_output=True, text=True,
+            )
+            if r_sc.returncode == 0:
+                best_msl_ver = cand_ver
+                break
+
+    print(f'[METAL][OPT] Selected -std={best_std} (sc_msl={best_msl_ver}) {opt_flag} -ffast-math | sc_extra={extra_sc_flags}', flush=True)
+    return metal_cmd, best_msl_ver, extra_sc_flags, metal_ver
+
+
 def compile_one_shader(task):
-    spv_path, work_dir, spirv_cross, metal_cmd = task
+    spv_path, work_dir, spirv_cross, metal_cmd, msl_ver, extra_sc_flags = task
     spv_path = Path(spv_path)
     work_dir = Path(work_dir)
     stem = spv_path.stem
@@ -115,7 +185,7 @@ def compile_one_shader(task):
         spirv_cross,
         str(spv_path),
         '--msl',
-        '--msl-version', '30000',
+        '--msl-version', msl_ver,
         '--msl-ios',
         '--msl-argument-buffers',
         '--msl-argument-buffer-tier', '2',
@@ -123,16 +193,19 @@ def compile_one_shader(task):
         '--msl-device-argument-buffer', '1',
         '--msl-device-argument-buffer', '2',
         '--msl-device-argument-buffer', '3',
-        '--msl-device-argument-buffer', '4',
-        '--msl-device-argument-buffer', '5',
         '--msl-force-active-argument-buffer-resources',
         '--msl-decoration-binding',
+        *extra_sc_flags,
         '--rename-entry-point', 'main', fn_name, stage,
     ]
     if stage == 'vert':
         cmd.append('--flip-vert-y')
 
     res = subprocess.run(cmd, capture_output=True, text=True)
+    # Fallback without extra_sc_flags if a specific shader hits a spirv-cross edge case
+    if res.returncode != 0 and extra_sc_flags:
+        cmd_fb = [c for c in cmd if c not in extra_sc_flags]
+        res = subprocess.run(cmd_fb, capture_output=True, text=True)
     if res.returncode != 0:
         return (stem, stage, None, f'spirv-cross failed: {res.stderr.strip()}', None)
 
@@ -176,6 +249,38 @@ def ensure_spirv_cross() -> str:
     raise RuntimeError('spirv-cross not found and could not be installed via Homebrew!')
 
 
+def pack_metalar(air_files: list[str], ar_path: Path):
+    if ar_path.exists():
+        ar_path.unlink()
+    chunk_size = 200
+    for idx in range(0, len(air_files), chunk_size):
+        subprocess.run(
+            ['xcrun', '-sdk', 'iphoneos', 'metal-ar', 'rcs', str(ar_path), *air_files[idx:idx + chunk_size]],
+            check=True,
+        )
+
+
+def link_metallib_from_archive(game_ar: Path, passes_air: Path, work_dir: Path, out_lib: Path):
+    """Links precompiled game_shaders.metalar + freshly compiled naruto_passes.air into out_lib."""
+    out_lib.parent.mkdir(parents=True, exist_ok=True)
+    # Try direct 2-input metallib link first; fall back to merging into a temp .metalar if needed
+    rc = subprocess.run(
+        ['xcrun', '-sdk', 'iphoneos', 'metallib', str(game_ar), str(passes_air), '-o', str(out_lib)],
+        capture_output=True, text=True,
+    ).returncode
+    if rc != 0:
+        merged_ar = work_dir / 'naruto_merged.metalar'
+        shutil.copy2(game_ar, merged_ar)
+        subprocess.run(
+            ['xcrun', '-sdk', 'iphoneos', 'metal-ar', 'rcs', str(merged_ar), str(passes_air)],
+            check=True,
+        )
+        subprocess.run(
+            ['xcrun', '-sdk', 'iphoneos', 'metallib', str(merged_ar), '-o', str(out_lib)],
+            check=True,
+        )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--spv-dir', type=Path, required=True)
@@ -186,97 +291,6 @@ def main():
     parser.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
     args = parser.parse_args()
 
-    spv_files = sorted(args.spv_dir.glob('*.spv'))
-    if not spv_files:
-        raise SystemExit(f'[METAL][FATAL] No .spv files found in {args.spv_dir}')
-
-    # Compute deterministic cache hash over all .spv + metal_passes.metal + this script
-    h = hashlib.sha256()
-    h.update(Path(__file__).read_bytes())
-    h.update(args.passes_metal.read_bytes())
-    for p in spv_files:
-        h.update(p.name.encode())
-        h.update(p.read_bytes())
-    sig = h.hexdigest()[:16]
-
-    cached = (args.store / f'NarutoShaders-{sig}.metallib') if args.store else None
-    if cached and cached.is_file():
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(cached, args.out)
-        print(f'[METAL][CACHE] Reused {cached.name} ({args.out.stat().st_size / 1024:.1f} KB)', flush=True)
-        return
-
-    spirv_cross = ensure_spirv_cross()
-    ver = subprocess.run([spirv_cross, '--version'], capture_output=True, text=True).stdout.strip()
-    print(f'[METAL] spirv-cross: {spirv_cross} ({ver})', flush=True)
-
-    metal_cmd = [
-        'xcrun', '-sdk', 'iphoneos', 'metal',
-        '-std=metal3.0',
-        '-mios-version-min=18.0',
-        '-O2',
-        '-ffast-math',
-        '-Wno-unused-variable',
-    ]
-
-    if args.work.exists():
-        shutil.rmtree(args.work)
-    args.work.mkdir(parents=True, exist_ok=True)
-
-    # 1. Compile native Metal pass shaders
-    passes_air = args.work / 'naruto_passes.air'
-    subprocess.run([*metal_cmd, '-c', str(args.passes_metal), '-o', str(passes_air)], check=True)
-    air_files = [str(passes_air)]
-
-    # 2. Translate & compile all game shaders in parallel
-    tasks = [(str(p), str(args.work), spirv_cross, metal_cmd) for p in spv_files]
-    errors = []
-    aux_hits = 0
-    vs_samples = []
-    ps_samples = []
-
-    with ProcessPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        futs = [pool.submit(compile_one_shader, t) for t in tasks]
-        for fut in as_completed(futs):
-            stem, stage, air_path, err, meta = fut.result()
-            if err:
-                errors.append(f'{stem} ({stage}): {err}')
-            elif air_path:
-                air_files.append(air_path)
-                if meta:
-                    if meta['info'].get('aux_buffers'):
-                        aux_hits += 1
-                    has_sets = bool(meta['info'].get('sets'))
-                    if stage == 'vert' and (len(vs_samples) < 2 or (has_sets and not any(x[2].get('sets') for x in vs_samples))):
-                        if len(vs_samples) >= 2:
-                            vs_samples[-1] = (stem, meta['sig'], meta['info'], meta.get('structs') or [])
-                        else:
-                            vs_samples.append((stem, meta['sig'], meta['info'], meta.get('structs') or []))
-                    elif stage == 'frag' and (len(ps_samples) < 2 or (has_sets and not any(x[2].get('sets') for x in ps_samples))):
-                        if len(ps_samples) >= 2:
-                            ps_samples[-1] = (stem, meta['sig'], meta['info'], meta.get('structs') or [])
-                        else:
-                            ps_samples.append((stem, meta['sig'], meta['info'], meta.get('structs') or []))
-
-    printed_struct = False
-    for s in vs_samples + ps_samples:
-        print(f'[METAL][SAMPLE] {s[0]}: {s[1]} | {s[2]}', flush=True)
-        if s[3] and not printed_struct:
-            printed_struct = True
-            for st in s[3]:
-                print(f'[METAL][STRUCT] {st}', flush=True)
-    if aux_hits:
-        print(f'[METAL][WARN] {aux_hits} shader(s) had extra aux buffers (check sample log)', flush=True)
-
-    if errors:
-        print(f'[METAL][FATAL] {len(errors)}/{len(spv_files)} shaders failed to compile:', flush=True)
-        for e in errors[:20]:
-            print('  ', e, flush=True)
-        raise SystemExit(1)
-
-    # 3. Link all .air into single NarutoShaders.metallib
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    sorted_airs = sorted(air_files)
     try:
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         target_nofile = min(hard, 16384) if hard != resource.RLIM_INFINITY else 16384
@@ -284,27 +298,156 @@ def main():
             resource.setrlimit(resource.RLIMIT_NOFILE, (target_nofile, hard))
     except Exception:
         pass
-    try:
-        link_rc = subprocess.run(['xcrun', '-sdk', 'iphoneos', 'metallib', *sorted_airs, '-o', str(args.out)]).returncode
-    except OSError:
-        link_rc = 1
-    if link_rc != 0:
-        print('[METAL][WARN] Direct metallib link failed, falling back to metal-ar (.metalar)...', flush=True)
-        ar_path = args.work / 'naruto_all.metalar'
-        if ar_path.exists():
-            ar_path.unlink()
-        chunk_size = 200
-        for idx in range(0, len(sorted_airs), chunk_size):
-            subprocess.run(
-                ['xcrun', '-sdk', 'iphoneos', 'metal-ar', 'rcs', str(ar_path), *sorted_airs[idx:idx + chunk_size]],
-                check=True,
-            )
-        subprocess.run(['xcrun', '-sdk', 'iphoneos', 'metallib', str(ar_path), '-o', str(args.out)], check=True)
-    print(f'[METAL][OK] Built {args.out} ({len(air_files)} modules, {args.out.stat().st_size / 1024:.1f} KB)', flush=True)
 
-    if cached:
-        cached.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(args.out, cached)
+    if args.work.exists():
+        shutil.rmtree(args.work)
+    args.work.mkdir(parents=True, exist_ok=True)
+
+    spirv_cross = ensure_spirv_cross()
+    sc_ver = subprocess.run([spirv_cross, '--version'], capture_output=True, text=True).stdout.strip()
+    print(f'[METAL] spirv-cross: {spirv_cross} ({sc_ver})', flush=True)
+
+    spv_files = sorted(args.spv_dir.glob('*.spv')) if args.spv_dir.is_dir() else []
+    sample_spv = spv_files[0] if spv_files else None
+    metal_cmd, msl_ver, extra_sc_flags, metal_ver = detect_metal_toolchain_flags(args.work, spirv_cross, sample_spv)
+
+    script_bytes = Path(__file__).read_bytes()
+    passes_bytes = args.passes_metal.read_bytes()
+
+    # Toolchain + script signature (invalidates game_shaders.metalar on Xcode / spirv-cross / script upgrade)
+    h_tc = hashlib.sha256()
+    h_tc.update(script_bytes)
+    h_tc.update(metal_ver.encode())
+    h_tc.update(sc_ver.encode())
+    h_tc.update(' '.join(metal_cmd).encode())
+    h_tc.update(msl_ver.encode())
+    h_tc.update(' '.join(extra_sc_flags).encode())
+    tc_sig = h_tc.hexdigest()[:16]
+
+    passes_sig = hashlib.sha256(passes_bytes + tc_sig.encode()).hexdigest()[:16]
+
+    game_ar_cache = (args.store / f'game_shaders-{tc_sig}.metalar') if args.store else None
+
+    # Fast path 1: no .spv files (reused CMake shader-store), relink fresh metal_passes.metal against cached .metalar!
+    if not spv_files:
+        use_ar = game_ar_cache if (game_ar_cache and game_ar_cache.is_file()) else None
+        if not use_ar and args.store and args.store.is_dir():
+            cands = sorted(args.store.glob('game_shaders-*.metalar'), key=lambda p: p.stat().st_mtime, reverse=True)
+            if cands:
+                use_ar = cands[0]
+                print(f'[METAL][WARN] Exact {game_ar_cache.name} missing (minor runner update); falling back to {use_ar.name}', flush=True)
+        if use_ar:
+            ar_key = use_ar.stem
+            fast_cached_lib = args.store / f'NarutoShaders-{ar_key}-{passes_sig}.metallib'
+            if fast_cached_lib.is_file():
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(fast_cached_lib, args.out)
+                print(f'[METAL][CACHE] Exact hit {fast_cached_lib.name} ({args.out.stat().st_size / 1024:.1f} KB)', flush=True)
+                return
+            print(f'[METAL][FAST-RELINK] Recompiling {args.passes_metal.name} against cached {use_ar.name}...', flush=True)
+            passes_air = args.work / 'naruto_passes.air'
+            subprocess.run([*metal_cmd, '-c', str(args.passes_metal), '-o', str(passes_air)], check=True)
+            link_metallib_from_archive(use_ar, passes_air, args.work, args.out)
+            shutil.copy2(args.out, fast_cached_lib)
+            print(f'[METAL][OK] Fast-relinked {args.out} ({args.out.stat().st_size / 1024:.1f} KB)', flush=True)
+            return
+        raise SystemExit(
+            f'[METAL][FATAL] No .spv files in {args.spv_dir} and no cached game_shaders-*.metalar in {args.store}!'
+        )
+
+    # Full signature including all .spv + metal_passes.metal + toolchain
+    h_spv = hashlib.sha256()
+    h_spv.update(tc_sig.encode())
+    for p in spv_files:
+        h_spv.update(p.name.encode())
+        h_spv.update(p.read_bytes())
+    game_sig = h_spv.hexdigest()[:16]
+    full_sig = hashlib.sha256((game_sig + passes_sig).encode()).hexdigest()[:16]
+
+    cached = (args.store / f'NarutoShaders-{full_sig}.metallib') if args.store else None
+    if cached and cached.is_file() and game_ar_cache and game_ar_cache.is_file():
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(cached, args.out)
+        print(f'[METAL][CACHE] Reused {cached.name} ({args.out.stat().st_size / 1024:.1f} KB)', flush=True)
+        return
+
+    # 1. Compile native Metal pass shaders (metal_passes.metal)
+    passes_air = args.work / 'naruto_passes.air'
+    subprocess.run([*metal_cmd, '-c', str(args.passes_metal), '-o', str(passes_air)], check=True)
+
+    # 2. Translate & compile all game shaders in parallel (or reuse game_ar_cache if game_sig matched)
+    game_ar_work = args.work / 'game_shaders.metalar'
+    game_ar_sig_file = (args.store / f'game_shaders-{tc_sig}.sig') if args.store else None
+    if game_ar_cache and game_ar_cache.is_file() and game_ar_sig_file and game_ar_sig_file.is_file() \
+            and game_ar_sig_file.read_text().strip() == game_sig:
+        print(f'[METAL][FAST-RELINK] Game shaders unchanged ({game_sig}), relinking with fresh {args.passes_metal.name}', flush=True)
+        shutil.copy2(game_ar_cache, game_ar_work)
+        game_count = -1
+    else:
+        tasks = [(str(p), str(args.work), spirv_cross, metal_cmd, msl_ver, extra_sc_flags) for p in spv_files]
+        game_airs = []
+        errors = []
+        aux_hits = 0
+        vs_samples = []
+        ps_samples = []
+
+        with ProcessPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            futs = [pool.submit(compile_one_shader, t) for t in tasks]
+            for fut in as_completed(futs):
+                stem, stage, air_path, err, meta = fut.result()
+                if err:
+                    errors.append(f'{stem} ({stage}): {err}')
+                elif air_path:
+                    game_airs.append(air_path)
+                    if meta:
+                        if meta['info'].get('aux_buffers'):
+                            aux_hits += 1
+                        has_sets = bool(meta['info'].get('sets'))
+                        if stage == 'vert' and (len(vs_samples) < 2 or (has_sets and not any(x[2].get('sets') for x in vs_samples))):
+                            if len(vs_samples) >= 2:
+                                vs_samples[-1] = (stem, meta['sig'], meta['info'], meta.get('structs') or [])
+                            else:
+                                vs_samples.append((stem, meta['sig'], meta['info'], meta.get('structs') or []))
+                        elif stage == 'frag' and (len(ps_samples) < 2 or (has_sets and not any(x[2].get('sets') for x in ps_samples))):
+                            if len(ps_samples) >= 2:
+                                ps_samples[-1] = (stem, meta['sig'], meta['info'], meta.get('structs') or [])
+                            else:
+                                ps_samples.append((stem, meta['sig'], meta['info'], meta.get('structs') or []))
+
+        printed_struct = False
+        for s in vs_samples + ps_samples:
+            print(f'[METAL][SAMPLE] {s[0]}: {s[1]} | {s[2]}', flush=True)
+            if s[3] and not printed_struct:
+                printed_struct = True
+                for st in s[3]:
+                    print(f'[METAL][STRUCT] {st}', flush=True)
+        if aux_hits:
+            print(f'[METAL][WARN] {aux_hits} shader(s) had extra aux buffers (check sample log)', flush=True)
+
+        if errors:
+            print(f'[METAL][FATAL] {len(errors)}/{len(spv_files)} shaders failed to compile:', flush=True)
+            for e in errors[:20]:
+                print('  ', e, flush=True)
+            raise SystemExit(1)
+
+        game_count = len(game_airs)
+        pack_metalar(sorted(game_airs), game_ar_work)
+        if game_ar_cache:
+            game_ar_cache.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(game_ar_work, game_ar_cache)
+            if game_ar_sig_file:
+                game_ar_sig_file.write_text(game_sig)
+
+    # 3. Link game_shaders.metalar + naruto_passes.air into NarutoShaders.metallib
+    link_metallib_from_archive(game_ar_work, passes_air, args.work, args.out)
+    label = f'{game_count} game + 1 pass' if game_count >= 0 else 'cached game + fresh pass'
+    print(f'[METAL][OK] Built {args.out} ({label}, {args.out.stat().st_size / 1024:.1f} KB)', flush=True)
+
+    if args.store:
+        args.store.mkdir(parents=True, exist_ok=True)
+        if cached:
+            shutil.copy2(args.out, cached)
+        shutil.copy2(args.out, args.store / f'NarutoShaders-{tc_sig}-{passes_sig}.metallib')
 
 
 if __name__ == '__main__':

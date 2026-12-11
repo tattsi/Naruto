@@ -392,7 +392,9 @@ def fix_macho_deps(binary: Path, bundled_dylibs: set[str], is_dylib: bool = Fals
 
 
 def build_metal_shader_library(jobs: int) -> Path | None:
-    """Compiles all SPIR-V game shaders + metal_passes.metal offline into NarutoShaders.metallib."""
+    """Compiles all SPIR-V game shaders + metal_passes.metal offline into NarutoShaders.metallib.
+    Always invokes build_metal_shaders.py so metal_passes.metal changes fast-relink in ~0.2s
+    against cached game_shaders.metalar and NEVER ship a stale metallib."""
     script = ROOT / 'build_metal_shaders.py'
     passes = ROOT / 'metal_passes.metal'
     if not script.is_file() or not passes.is_file():
@@ -401,13 +403,7 @@ def build_metal_shader_library(jobs: int) -> Path | None:
     spv_dir = BUILD / 'app-ios/shader_cache/work/spirv/spirv'
     out_lib = BUILD / 'app-ios/NarutoShaders.metallib'
     store_dir = BUILD / 'shader-store'
-    latest_cache = store_dir / 'NarutoShaders-latest.metallib'
-    if not spv_dir.is_dir() or not list(spv_dir.glob('*.spv')):
-        if latest_cache.is_file():
-            shutil.copy2(latest_cache, out_lib)
-            print(f'[METAL][CACHE] Reused {latest_cache} ({out_lib.stat().st_size / 1024:.1f} KB)', flush=True)
-            return out_lib
-        raise RuntimeError(f'[METAL][FATAL] No .spv files in {spv_dir} and no cached metallib!')
+    store_dir.mkdir(parents=True, exist_ok=True)
     run(
         'python3', script,
         '--spv-dir', spv_dir,
@@ -417,8 +413,6 @@ def build_metal_shader_library(jobs: int) -> Path | None:
         '--store', store_dir,
         '--jobs', str(jobs),
     )
-    store_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(out_lib, latest_cache)
     return out_lib
 
 
@@ -713,7 +707,7 @@ def main():
     h_sdk = hashlib.sha256()
     h_sdk.update((ROOT / 'ios_patcher.py').read_bytes())
     h_sdk.update(best_cpu.encode())
-    h_sdk.update(b'perf_v13_6_native_metal')
+    h_sdk.update(b'perf_v13_7_native_metal')
     h_sdk.update(b'fast_dev' if args.fast_dev else (b'full_lto' if use_full_lto else b'thin_lto'))
     h_sdk.update(b'perf_off' if perf_off else b'perf_on')
     h_sdk.update(ENV.get('DEVELOPER_DIR', '').encode())

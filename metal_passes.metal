@@ -123,6 +123,14 @@ fragment half4 naruto_sample_resolve_ps(
     if (p.sample_index >= 0) {
         return source.read(coord, uint(p.sample_index));
     }
+    if (p.samples == 4u) {
+        half4 s0 = source.read(coord, 0) + source.read(coord, 1);
+        half4 s1 = source.read(coord, 2) + source.read(coord, 3);
+        return (s0 + s1) * half(0.25h);
+    }
+    if (p.samples == 2u) {
+        return (source.read(coord, 0) + source.read(coord, 1)) * half(0.5h);
+    }
     half4 sum = source.read(coord, 0);
     for (uint i = 1; i < p.samples; ++i) {
         sum += source.read(coord, i);

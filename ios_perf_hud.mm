@@ -146,13 +146,16 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
 @property (nonatomic, strong) UILabel* pillLabel;
 @property (nonatomic, strong) UIView* panelView;
 @property (nonatomic, strong) UIButton* wideButton;
+@property (nonatomic, strong) UIButton* fxButton;
 @property (nonatomic, strong) UIButton* fpsButton;
 @property (nonatomic, strong) UIButton* mtlButton;
 @property (nonatomic, strong) UILabel* toastLabel;
 @property (nonatomic, strong) NSTimer* tickTimer;
 @property (nonatomic, assign) int wideMode;          // 0=16:9, 1=Stretch, 2=Zoom
+@property (nonatomic, assign) int fxMode;            // 0=OFF, 1=ON, 2=AUTO(Thermal)
 @property (nonatomic, assign) BOOL fpsEnabled;
 @property (nonatomic, assign) BOOL mtlHudEnabled;
+@property (nonatomic, assign) NSUInteger toastSeq;
 @property (nonatomic, assign) BOOL mtlHudArmedAtBoot;
 @property (nonatomic, assign) BOOL panelExpanded;
 @property (nonatomic, assign) BOOL started;
@@ -179,6 +182,7 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         const char* envHud = getenv("MTL_HUD_ENABLED");
         _mtlHudArmedAtBoot = (envHud && envHud[0] == '1');
         _wideMode = 1;
+        _fxMode = 2;
         _fpsEnabled = YES;
         _mtlHudEnabled = _mtlHudArmedAtBoot;
         _panelExpanded = NO;
@@ -205,14 +209,16 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         _pillCenterYRatio = (CGFloat)[ud doubleForKey:@"naruto_ios_pill_y"];
     }
 
-    bool hasWide = false, hasFps = false, hasMtl = false;
+    bool hasWide = false, hasFx = false, hasFps = false, hasMtl = false;
     int w = hudGetBackendInt("naruto_ios_get_wide_mode", 1, &hasWide);
+    int fx = hudGetBackendInt("naruto_ios_get_metalfx_enabled", 2, &hasFx);
     int f = hudGetBackendInt("naruto_ios_get_fps_meter_enabled", 1, &hasFps);
     int m = hudGetBackendInt("naruto_ios_get_metal_hud_enabled", _mtlHudArmedAtBoot ? 1 : 0, &hasMtl);
     if (hasWide) _wideMode = (w >= 0 && w <= 2) ? w : 1;
+    if (hasFx) _fxMode = (fx >= 0 && fx <= 2) ? fx : 2;
     if (hasFps) _fpsEnabled = (f != 0);
     if (hasMtl) _mtlHudEnabled = (m != 0);
-    if (hasWide && hasFps && hasMtl) return;
+    if (hasWide && hasFx && hasFps && hasMtl) return;
 
     NSString* path = narutoTogglesFilePath();
     if (!path) return;
@@ -228,6 +234,9 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         if (!hasWide && [key isEqualToString:@"WIDE"]) {
             int iv = [val intValue];
             _wideMode = (iv >= 0 && iv <= 2) ? iv : 1;
+        } else if (!hasFx && [key isEqualToString:@"NARUTO_IOS_METALFX"]) {
+            int iv = [val intValue];
+            _fxMode = (iv >= 0 && iv <= 2) ? iv : 2;
         } else if (!hasFps && ([key isEqualToString:@"FPS"] || [key isEqualToString:@"NARUTO_IOS_FPS_HUD"])) {
             _fpsEnabled = [val isEqualToString:@"1"];
         } else if (!hasMtl && ([key isEqualToString:@"MTL_HUD"] || [key isEqualToString:@"MTL_HUD_ENABLED"]) && !getenv("MTL_HUD_ENABLED")) {
@@ -372,6 +381,10 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
     [self styleButton:self.wideButton
                 title:wideTitle
                active:(self.wideMode != 0)];
+    NSString* fxTitle = (self.fxMode == 2) ? @"FX: AUTO" : (self.fxMode == 1 ? @"FX: ON" : @"FX: OFF");
+    [self styleButton:self.fxButton
+                title:fxTitle
+               active:(self.fxMode != 0)];
     [self styleButton:self.fpsButton
                 title:self.fpsEnabled ? @"FPS: ON" : @"FPS: OFF"
                active:self.fpsEnabled];
@@ -423,7 +436,7 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         UIPanGestureRecognizer* pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPillPan:)];
         [pill addGestureRecognizer:pan];
 
-        UIView* panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 224, 36)];
+        UIView* panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 294, 36)];
         panel.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.88];
         panel.layer.cornerRadius = 11.0;
         panel.layer.borderWidth = 1.0;
@@ -432,13 +445,16 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         panel.hidden = !self.panelExpanded;
 
         self.wideButton = [self makeToggleButton:@selector(onToggleWide:)];
+        self.fxButton   = [self makeToggleButton:@selector(onToggleMetalFx:)];
         self.fpsButton  = [self makeToggleButton:@selector(onToggleFps:)];
         self.mtlButton  = [self makeToggleButton:@selector(onToggleMtlHud:)];
 
         self.wideButton.frame = CGRectMake(5,   4, 74, 28);
-        self.fpsButton.frame  = CGRectMake(83,  4, 66, 28);
-        self.mtlButton.frame  = CGRectMake(153, 4, 66, 28);
+        self.fxButton.frame   = CGRectMake(83,  4, 68, 28);
+        self.fpsButton.frame  = CGRectMake(155, 4, 65, 28);
+        self.mtlButton.frame  = CGRectMake(224, 4, 65, 28);
         [panel addSubview:self.wideButton];
+        [panel addSubview:self.fxButton];
         [panel addSubview:self.fpsButton];
         [panel addSubview:self.mtlButton];
 
@@ -524,7 +540,7 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
     self.pillView.center = CGPointMake(cx, cy);
     self.pillLabel.frame = self.pillView.bounds;
 
-    CGFloat panelW = 224.0;
+    CGFloat panelW = 294.0;
     CGFloat panelH = 36.0;
     CGFloat minPx = leftPad + panelW * 0.5;
     CGFloat maxPx = b.size.width - rightPad - panelW * 0.5;
@@ -540,6 +556,7 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
 
 - (void)showToast:(NSString*)msg {
     if (!self.toastLabel) return;
+    NSUInteger seq = ++self.toastSeq;
     self.toastLabel.text = msg;
     [self layoutOverlay];
     [UIView animateWithDuration:0.18 animations:^{
@@ -547,6 +564,7 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
     } completion:^(BOOL finished) {
         (void)finished;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (self.toastSeq != seq) return;
             [UIView animateWithDuration:0.25 animations:^{
                 self.toastLabel.alpha = 0.0;
             }];
@@ -655,6 +673,22 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
     NSString* msg = (self.wideMode == 1) ? @"WIDE: Stretch (Direct Scanout)"
                   : (self.wideMode == 2) ? @"WIDE: Zoom (1:1 без растяжения)"
                                          : @"WIDE: 16:9 (Оригинал)";
+    [self showToast:msg];
+}
+
+- (void)onToggleMetalFx:(UIButton*)sender {
+    (void)sender;
+    self.fxMode = (self.fxMode == 0) ? 2 : (self.fxMode == 2 ? 1 : 0);
+    if (!hudSetBackendInt("naruto_ios_set_metalfx_enabled", self.fxMode)) {
+        char buf[4];
+        snprintf(buf, sizeof(buf), "%d", self.fxMode);
+        setenv("NARUTO_IOS_METALFX", buf, 1);
+        [self saveStatePreservingUnknownKeys];
+    }
+    [self refreshButtons];
+    NSString* msg = (self.fxMode == 2) ? @"MetalFX: AUTO (Thermal Governor)"
+                  : (self.fxMode == 1) ? @"MetalFX: ON (Spatial Upscaling)"
+                                       : @"MetalFX: OFF (1-pass Bilinear)";
     [self showToast:msg];
 }
 

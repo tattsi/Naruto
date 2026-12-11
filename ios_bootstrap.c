@@ -57,11 +57,13 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
         FILE *tmpl = fopen(env_path, "w");
         if (tmpl) {
             fputs(
-                "# Optional low-level overrides for Naruto Rise iOS (A19 v13.6 NATIVE METAL 3)\n"
+                "# Optional low-level overrides for Naruto Rise iOS (A19 v13.7 NATIVE METAL 3)\n"
                 "# Resolution, MSAA, FPS limit and VSync are controlled directly inside the game's DISPLAY / QUALITY menus.\n"
                 "# Remove '#' from any line and relaunch in LiveContainer (no IPA rebuild needed):\n"
                 "# NARUTO_IOS_BACKEND=vulkan    # uncomment to fall back to MoltenVK/Vulkan (default: metal)\n"
                 "# NARUTO_IOS_METALFX=2         # 0=OFF, 1=ON, 2=AUTO (Thermal Governor linked, default: 2)\n"
+                "# NARUTO_IOS_PRIVATE_TEX=0     # set 0 to fall back to Shared textures (default: 1 Private)\n"
+                "# NARUTO_IOS_FP16_MSAA_RESOLVE=0 # set 0 to fall back to StoreAndMultisampleResolve (default: 1 FP16)\n"
                 "# NARUTO_IOS_METAL_SCALE=2.0   # CAMetalLayer UI scale (default 2.0, native 3.0)\n"
                 "# NARUTO_IOS_VSYNC=0           # set 0 to force Vulkan IMMEDIATE present mode\n"
                 "# NARUTO_IOS_MASK_SUBOPTIMAL=0 # set 0 to disable steady-state SUBOPTIMAL mask\n"
@@ -278,7 +280,7 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         setvbuf(stdout, NULL, _IOFBF, 16384);
         setvbuf(stderr, NULL, _IOLBF, 0);
-        fprintf(stderr, "[ios_bootstrap] v13.6-native-metal3 argbuf=tier2 uma=shared metalfx=thermal-auto wide=direct-scanout 1cb/frame\n");
+        fprintf(stderr, "[ios_bootstrap] v13.7-native-metal3 privTex=1 zcStage=1 fp16Msaa=1 metalfx=thermal-auto wide=direct-scanout 1cb/frame\n");
     }
 
     /* 5. Одноразовый сброс кеша пайплайнов при смене флагов MoltenVK */

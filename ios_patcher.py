@@ -5347,10 +5347,11 @@ def patch_ios_native_settings(pc: Path):
             '      {\n'
             '        int fx_mode = ios_get("naruto_ios_get_metalfx_enabled", 2);\n'
             '        if (fx_mode < 0 || fx_mode > 2) fx_mode = 2;\n'
-            '        std::string fx_val = (fx_mode == 2) ? std::string("Auto (Thermal)") : Bool(fx_mode != 0);\n'
+            '        using BoolValT = decltype(Bool(true));\n'
+            '        BoolValT fx_val = (fx_mode == 2) ? BoolValT("Auto (Thermal)") : Bool(fx_mode != 0);\n'
             '        PanelRow row{"ios_metalfx", "MetalFX Spatial Upscaling", std::move(fx_val),\n'
             '            "Apple MetalFX upscaler. Auto suspends on Serious/Critical heat to hold 60 FPS.",\n'
-            '            false, false, {Text("off"), Text("on"), std::string("Auto (Thermal)")}, fx_mode,\n'
+            '            false, false, {Text("off"), Text("on"), "Auto (Thermal)"}, fx_mode,\n'
             '            [this, ios_set](int value) {\n'
             '              ios_set("naruto_ios_set_metalfx_enabled", value);\n'
             '              Redraw("ios_metalfx");\n'
@@ -5362,9 +5363,9 @@ def patch_ios_native_settings(pc: Path):
             '        int wide_mode = ios_get("naruto_ios_get_wide_mode", 1);\n'
             '        if (wide_mode < 0 || wide_mode > 2) wide_mode = 1;\n'
             '        const char* wide_names[3] = {"16:9", "Stretch", "Zoom"};\n'
-            '        PanelRow row{"ios_wide", "Wide Screen (Direct Scanout)", std::string(wide_names[wide_mode]),\n'
+            '        PanelRow row{"ios_wide", "Wide Screen (Direct Scanout)", wide_names[wide_mode],\n'
             '            "Native Metal 3 screen fit without UIKit compositing overhead.",\n'
-            '            false, false, {std::string("16:9"), std::string("Stretch"), std::string("Zoom")}, wide_mode,\n'
+            '            false, false, {"16:9", "Stretch", "Zoom"}, wide_mode,\n'
             '            [this, ios_set](int value) {\n'
             '              ios_set("naruto_ios_set_wide_mode", value);\n'
             '              Redraw("ios_wide");\n'
@@ -5386,7 +5387,7 @@ def patch_ios_native_settings(pc: Path):
 
 
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v13.6 FINAL NATIVE METAL 3 + THERMAL-METALFX + DIRECT-WIDE + 1CB/FRAME + RESIDENCYSET + UNRET-CB + ZERO-ARC + AFBC + FP16 + VPAD11 + IOS MENU)...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v13.7 FINAL NATIVE METAL 3 + PRIV-TEX + ZC-STAGE + FP16-MSAA + THERMAL-METALFX + 1CB/FRAME + RESIDENCYSET + UNRET-CB + ZERO-ARC + AFBC + FP16 + VPAD11 + IOS MENU)...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)

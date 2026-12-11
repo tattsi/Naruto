@@ -184,7 +184,7 @@ void PersistIosTogglesLocked() {
   }
   const std::string tmp = path + ".tmp";
   if (FILE* f = std::fopen(tmp.c_str(), "w")) {
-    std::fprintf(f, "# Managed by NarutoRise iOS v13.6 (unified toggles)\n");
+    std::fprintf(f, "# Managed by NarutoRise iOS v13.7 (unified toggles)\n");
     for (const auto& l : preserved) std::fprintf(f, "%s\n", l.c_str());
     std::fprintf(f, "WIDE=%d\n", g_ios_wide_mode.load(std::memory_order_relaxed));
     std::fprintf(f, "FPS=%d\n", g_ios_fps_meter_on.load(std::memory_order_relaxed) ? 1 : 0);
@@ -1013,6 +1013,8 @@ struct Backend::State {
   id<MTLResidencySet> residency_set = nil;
   bool residency_dirty = false;
   bool use_unretained_cb = true;
+  bool use_private_tex = true;
+  bool use_fp16_msaa_resolve = true;
   bool supports_bc = false;
   std::vector<uint8_t> bc_decode_scratch;
 
@@ -1065,8 +1067,12 @@ struct Backend::State {
   struct Batch {
     uint64_t sequence = 0;
     id<MTLCommandBuffer> cmd_buf = nil;
+    id<MTLCommandBuffer> pre_blit_cb = nil;
     id<MTLRenderCommandEncoder> render_enc = nil;
     id<MTLBlitCommandEncoder> blit_enc = nil;
+    id<MTLBlitCommandEncoder> pre_blit_enc = nil;
+    id<MTLSharedEvent> pre_event = nil;
+    uint64_t pre_event_val = 0;
     std::vector<UploadPage> pages;
     std::vector<id> retained_objs;
     std::vector<std::shared_ptr<void>> retained_cpp;
@@ -1221,9 +1227,13 @@ struct Backend::State {
   uint64_t staged_frames = 0, presents = 0;
   struct StageSlot {
     id<MTLTexture> texture = nil;
+    id<MTLTexture> borrowed_tex = nil;
     uint32_t width = 0, height = 0;
+    uint32_t source_key = 0;
     uint64_t last_use = 0;
     bool staged = false, presented = true;
+    bool is_borrowed = false;
+    bool source_is_surface = false;
   };
   std::array<StageSlot, 2> stages;
   std::array<uint16_t, 768> gamma{};
@@ -1264,6 +1274,7 @@ struct Backend::State {
   uint64_t prof_win_start_ns = 0;
   uint32_t prof_frames = 0, prof_rp = 0, prof_draws = 0, prof_resolves = 0, prof_clears = 0;
   uint32_t prof_tex_up = 0, prof_buf_up = 0, prof_kept_d = 0, prof_kept_c = 0;
+  uint32_t prof_zc_stage = 0, prof_fp16_res = 0, prof_priv_tex = 0;
   std::atomic<uint32_t> prof_pso_new{0};
   uint64_t total_draws = 0, total_passes = 0;
 
@@ -1323,6 +1334,13 @@ struct Backend::State {
     batch.draw_color_surf = nullptr;
     batch.draw_depth_surf = nullptr;
     batch.bindings_valid = false;
+    batch.bound_vs_arg_buf = nullptr;
+    batch.bound_fs_arg_buf = nullptr;
+    for (unsigned ai = 0; ai < 4; ++ai) {
+      batch.bound_vs_arg_off[ai] = NSUIntegerMax;
+      batch.bound_fs_arg_off[ai] = NSUIntegerMax;
+    }
+    batch.bound_stream_count = 0;
     batch.used_resources.clear();
   }
 
@@ -1332,6 +1350,61 @@ struct Backend::State {
       batch.blit_enc = [batch.cmd_buf blitCommandEncoder];
     }
     return batch.blit_enc;
+  }
+
+  // Uploads MTLStorageModePrivate textures into a pre-batch command buffer committed strictly
+  // BEFORE batch.cmd_buf -> ZERO DrawPass breaks, full Apple10 GPU tiling & SLC savings!
+  id<MTLBlitCommandEncoder> PreBlitEncoder() {
+    if (!batch.pre_blit_cb) {
+      batch.pre_blit_cb = [queue commandBuffer];
+    }
+    if (!batch.pre_blit_cb) return nil;
+    if (!batch.pre_blit_enc) {
+      batch.pre_blit_enc = [batch.pre_blit_cb blitCommandEncoder];
+    }
+    return batch.pre_blit_enc;
+  }
+
+  void EndPreBlitEncoder() {
+    if (batch.pre_blit_enc) {
+      [batch.pre_blit_enc endEncoding];
+      batch.pre_blit_enc = nil;
+    }
+  }
+
+  // Copy-on-Write safety for Zero-Copy StageFront: materializes a borrowed stage texture ONLY
+  // if the game tries to mutate or release the source before Present() consumes it.
+  bool MaterializeBorrowedStage(uint32_t match_key, bool is_surface, bool match_all, std::string& evidence) {
+    for (auto& st : stages) {
+      if (!st.staged || st.presented || !st.is_borrowed || !st.borrowed_tex) continue;
+      if (!match_all && (st.source_key != match_key || st.source_is_surface != is_surface)) continue;
+      const char* reason = nullptr;
+      if (!OpenBatch(reason)) return MetalError(evidence, reason);
+      @autoreleasepool {
+        if (!st.texture || st.texture.width != st.width || st.texture.height != st.height) {
+          if (st.texture) batch.retained_objs.push_back(st.texture);
+          MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                       width:st.width height:st.height mipmapped:NO];
+          d.storageMode = MTLStorageModePrivate;
+          d.usage = MTLTextureUsageShaderRead;
+          st.texture = [device newTextureWithDescriptor:d];
+          if (!st.texture) return MetalError(evidence, "native-stage-cow-image");
+        }
+        id<MTLBlitCommandEncoder> blit = BlitEncoder();
+        [blit copyFromTexture:st.borrowed_tex
+                  sourceSlice:0 sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(st.width, st.height, 1)
+                    toTexture:st.texture
+             destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        batch.retained_objs.push_back(st.borrowed_tex);
+        st.borrowed_tex = nil;
+        st.is_borrowed = false;
+        st.last_use = batch.sequence;
+      }
+    }
+    return true;
   }
 
   void Reclaim(uint64_t completed) {
@@ -1353,8 +1426,10 @@ struct Backend::State {
         done.used_resources.clear();
         done.arg_groups.clear();
         done.cmd_buf = nil;
+        done.pre_blit_cb = nil;
         done.render_enc = nil;
         done.blit_enc = nil;
+        done.pre_blit_enc = nil;
         free_batches.push_back(std::move(done));
       }
     }
@@ -1414,6 +1489,12 @@ struct Backend::State {
         batch.vs_version = batch.ps_version = 0;
         batch.vs_constants = batch.ps_constants = 0;
         batch.bindings_valid = false;
+        batch.bound_vs_arg_buf = nullptr;
+        batch.bound_fs_arg_buf = nullptr;
+        for (unsigned ai = 0; ai < 4; ++ai) {
+          batch.bound_vs_arg_off[ai] = NSUIntegerMax;
+          batch.bound_fs_arg_off[ai] = NSUIntegerMax;
+        }
         batch.bound_stream_count = 0;
       } else {
         batch = Batch{};
@@ -1421,12 +1502,26 @@ struct Backend::State {
       }
       batch.sequence = next_sequence;
       batch.cmd_buf = cb;
+      batch.pre_blit_cb = nil;
+      batch.pre_blit_enc = nil;
+      if (use_private_tex) {
+        if (!batch.pre_event) {
+          batch.pre_event = [device newSharedEvent];
+          batch.pre_event_val = 0;
+        }
+        if (batch.pre_event) {
+          ++batch.pre_event_val;
+          [cb encodeWaitForEvent:batch.pre_event value:batch.pre_event_val];
+        }
+      }
       batch_open = true;
     }
     return true;
   }
 
-  bool SubmitCommandBuffer(id<MTLCommandBuffer> cb, uint64_t seq, const char*& reason) {
+  bool SubmitCommandBuffer(id<MTLCommandBuffer> cb, uint64_t seq, const char*& reason,
+                           id<MTLCommandBuffer> pre_cb = nil,
+                           id<MTLSharedEvent> pre_event = nil, uint64_t pre_event_val = 0) {
     naruto_ios_gpu_enter();
     MetalCompletion* comp = completion.get();
     [cb addCompletedHandler:^(id<MTLCommandBuffer> doneCb) {
@@ -1451,6 +1546,12 @@ struct Backend::State {
     const bool authorized = failures->Authorize([&] {
       unproved_execution = true;
       comp->OnSubmitted(seq);
+      if (pre_cb) {
+        if (pre_event) [pre_cb encodeSignalEvent:pre_event value:pre_event_val];
+        [pre_cb commit];
+      } else if (pre_event) {
+        pre_event.signaledValue = pre_event_val;
+      }
       [cb commit];
       committed = true;
     });
@@ -1476,10 +1577,14 @@ struct Backend::State {
     profile::Timer submit_time(profile::kEngineSubmit);
     EndDrawPass();
     EndBlitEncoder();
+    EndPreBlitEncoder();
     batch_open = false;
     const uint64_t seq = batch.sequence;
     id<MTLCommandBuffer> cb = batch.cmd_buf;
-    if (!SubmitCommandBuffer(cb, seq, reason)) {
+    id<MTLCommandBuffer> pre_cb = batch.pre_blit_cb;
+    id<MTLSharedEvent> pre_ev = batch.pre_event;
+    const uint64_t pre_val = batch.pre_event_val;
+    if (!SubmitCommandBuffer(cb, seq, reason, pre_cb, pre_ev, pre_val)) {
       batch = Batch{};
       return false;
     }
@@ -1948,7 +2053,7 @@ struct Backend::State {
     EndDrawPass();
     EndBlitEncoder();
     @autoreleasepool {
-      MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+      MTLRenderPassDescriptor* rp = FreshAuxRp();
       if (surface.desc.format == SurfaceFormat::DepthStencil) {
         rp.depthAttachment.texture = surface.texture;
         rp.depthAttachment.loadAction = surface.pending_clear_depth ? MTLLoadActionClear : MTLLoadActionLoad;
@@ -1985,7 +2090,7 @@ struct Backend::State {
       id<MTLRenderPipelineState> pso = is_depth
           ? (source.desc.samples > 1 ? pso_depth_resolve_ms : pso_depth_resolve_single)
           : pso_sample_resolve;
-      MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+      MTLRenderPassDescriptor* rp = FreshAuxRp();
       rp.colorAttachments[0].texture = dest.texture;
       rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
       rp.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -2216,6 +2321,11 @@ struct Backend::State {
       id<MTLTexture> out_t = [device newTextureWithDescriptor:out_d];
       if (!in_t || !out_t) return false;
 
+      if (batch_open) {
+        if (fx_scaler) batch.retained_objs.push_back(fx_scaler);
+        if (fx_input) batch.retained_objs.push_back(fx_input);
+        if (fx_output) batch.retained_objs.push_back(fx_output);
+      }
       fx_scaler = scaler;
       fx_input = in_t;
       fx_output = out_t;
@@ -2257,11 +2367,11 @@ struct Backend::State {
       int has_rset = 0;
       if (@available(iOS 18.0, *)) { has_rset = (residency_set != nil) ? 1 : 0; }
       std::fprintf(stderr,
-                   "[ios_mtl_prof] fps=%.1f (%.1fms) | rp=%.1f draws=%.0f res=%.1f clr=%.1f | "
-                   "texUp=%.1f bufUp=%.1f | kept_d=%.1f kept_c=%.1f | psoNew=%u fx=%d(t=%d,susp=%d) wide=%d rset=%d\n",
-                   fps, 1000.0 / fps, prof_rp * inv, prof_draws * inv, prof_resolves * inv,
-                   prof_clears * inv, prof_tex_up * inv, prof_buf_up * inv,
-                   prof_kept_d * inv, prof_kept_c * inv, pso_n, used_metalfx ? 1 : 0,
+                   "[ios_mtl_prof] fps=%.1f (%.1fms) | rp=%.1f draws=%.0f res=%.1f(fp16=%.1f) clr=%.1f | "
+                   "texUp=%.1f(priv=%.1f) bufUp=%.1f | kept_d=%.1f kept_c=%.1f zc=%.0f%% | psoNew=%u fx=%d(t=%d,susp=%d) wide=%d rset=%d\n",
+                   fps, 1000.0 / fps, prof_rp * inv, prof_draws * inv, prof_resolves * inv, prof_fp16_res * inv,
+                   prof_clears * inv, prof_tex_up * inv, prof_priv_tex * inv, prof_buf_up * inv,
+                   prof_kept_d * inv, prof_kept_c * inv, prof_zc_stage * inv * 100.0, pso_n, used_metalfx ? 1 : 0,
                    naruto_ios_get_thermal_state(), thermal_fx_suspended ? 1 : 0,
                    naruto_ios_get_wide_mode(), has_rset);
       if (archive_added.load(std::memory_order_relaxed) != archive_saved && pso_n == 0) {
@@ -2271,6 +2381,7 @@ struct Backend::State {
     prof_win_start_ns = now_ns;
     prof_frames = prof_rp = prof_draws = prof_resolves = prof_clears = 0;
     prof_tex_up = prof_buf_up = prof_kept_d = prof_kept_c = 0;
+    prof_zc_stage = prof_fp16_res = prof_priv_tex = 0;
   }
 
   static void LifecycleDrainCb(void* ctx) {
@@ -2313,6 +2424,10 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
     {
       const char* env_ucb = std::getenv("NARUTO_IOS_UNRETAINED_CB");
       state_->use_unretained_cb = !(env_ucb && env_ucb[0] == '0');
+      const char* env_pt = std::getenv("NARUTO_IOS_PRIVATE_TEX");
+      state_->use_private_tex = !(env_pt && env_pt[0] == '0');
+      const char* env_fr = std::getenv("NARUTO_IOS_FP16_MSAA_RESOLVE");
+      state_->use_fp16_msaa_resolve = !(env_fr && env_fr[0] == '0');
     }
     if (@available(iOS 18.0, *)) {
       const char* env_rset = std::getenv("NARUTO_IOS_RESIDENCY_SET");
@@ -2455,9 +2570,10 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
     const std::string dev_name = state_->device.name ? state_->device.name.UTF8String : "Apple GPU";
     int has_rset = 0;
     if (@available(iOS 18.0, *)) { has_rset = (state_->residency_set != nil) ? 1 : 0; }
-    std::fprintf(stderr, "[ios_metal] Native Metal 3 v13.6 FINAL READY on %s (argbufTier=%ld, msaa=%u, bc=%d, rset=%d, unret=%d, 1cb=1, directWide=1, fxThermal=1)\n",
+    std::fprintf(stderr, "[ios_metal] Native Metal 3 v13.7 FINAL READY on %s (argbufTier=%ld, msaa=%u, bc=%d, rset=%d, unret=%d, privTex=%d, fp16Msaa=%d, zcStage=1, 1cb=1, directWide=1, fxThermal=1)\n",
                  dev_name.c_str(), (long)state_->device.argumentBuffersSupport, state_->render_mode.msaa_samples,
-                 state_->supports_bc ? 1 : 0, has_rset, state_->use_unretained_cb ? 1 : 0);
+                 state_->supports_bc ? 1 : 0, has_rset, state_->use_unretained_cb ? 1 : 0,
+                 state_->use_private_tex ? 1 : 0, state_->use_fp16_msaa_resolve ? 1 : 0);
     evidence = fmt::format("{{\"backend\":\"Native/Metal3\",\"device_name\":\"{}\",\"msaa_samples\":{},"
                            "\"argument_buffers_tier\":{},\"readiness_criteria_met\":true}}",
                            JsonText(dev_name), state_->render_mode.msaa_samples,
@@ -2496,6 +2612,7 @@ bool Backend::Shutdown(std::string& evidence) {
   naruto_ios_gpu_register_idle_fn(nullptr, nullptr);
   state_->EndDrawPass();
   state_->EndBlitEncoder();
+  state_->EndPreBlitEncoder();
   state_->batch_open = false;
   state_->batch = State::Batch{};
   g_ios_metal_backend_active.store(0, std::memory_order_release);
@@ -2632,6 +2749,7 @@ bool Backend::DestroySurface(uint32_t key, std::string& evidence) {
     return MetalError(evidence, "native-surface-owner");
   auto it = state_->surfaces.find(key);
   if (it == state_->surfaces.end()) return MetalError(evidence, "native-surface-unknown");
+  if (!state_->MaterializeBorrowedStage(key, true, false, evidence)) return false;
   if (state_->batch.draw_color_surf == &it->second || state_->batch.draw_depth_surf == &it->second) {
     state_->EndDrawPass();
   }
@@ -2677,6 +2795,7 @@ bool Backend::ClearSurfaces(const ClearRequest& request, uint64_t& fence, std::s
     for (auto* surface : colors) {
       HostRect rect;
       if (!ClearRect(state_->render_mode.scale, request, surface->desc.width, surface->desc.height, rect)) continue;
+      if (!state_->MaterializeBorrowedStage(surface->desc.key, true, false, evidence)) return false;
       if (rect.left == 0 && rect.top == 0 && rect.right == int32_t(surface->desc.width) &&
           rect.bottom == int32_t(surface->desc.height)) {
         if (state_->batch.draw_pass_active && state_->batch.draw_color_surf == surface) state_->EndDrawPass();
@@ -2687,12 +2806,14 @@ bool Backend::ClearSurfaces(const ClearRequest& request, uint64_t& fence, std::s
         state_->EndDrawPass();
         state_->EndBlitEncoder();
         if (!state_->EnsureBuiltInPipelines(evidence)) return false;
-        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        MTLRenderPassDescriptor* rp = state_->FreshAuxRp();
         rp.colorAttachments[0].texture = surface->texture;
         rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderPipelineState> clear_pso = state_->GetClearColorPso(surface->desc.samples);
+        if (!clear_pso) return MetalError(evidence, "native-metal-clear-color-pso");
         id<MTLRenderCommandEncoder> enc = [state_->batch.cmd_buf renderCommandEncoderWithDescriptor:rp];
-        [enc setRenderPipelineState:state_->GetClearColorPso(surface->desc.samples)];
+        [enc setRenderPipelineState:clear_pso];
         [enc setViewport:{0.0, 0.0, double(surface->desc.width), double(surface->desc.height), 0.0, 1.0}];
         [enc setScissorRect:{NSUInteger(rect.left), NSUInteger(rect.top),
                              NSUInteger(rect.right - rect.left), NSUInteger(rect.bottom - rect.top)}];
@@ -2717,15 +2838,17 @@ bool Backend::ClearSurfaces(const ClearRequest& request, uint64_t& fence, std::s
           state_->EndDrawPass();
           state_->EndBlitEncoder();
           if (!state_->EnsureBuiltInPipelines(evidence)) return false;
-          MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+          MTLRenderPassDescriptor* rp = state_->FreshAuxRp();
           rp.depthAttachment.texture = depth->texture;
           rp.depthAttachment.loadAction = MTLLoadActionLoad;
           rp.depthAttachment.storeAction = MTLStoreActionStore;
           rp.stencilAttachment.texture = depth->texture;
           rp.stencilAttachment.loadAction = MTLLoadActionLoad;
           rp.stencilAttachment.storeAction = MTLStoreActionStore;
+          id<MTLRenderPipelineState> clear_pso = state_->GetClearDepthPso(depth->desc.samples);
+          if (!clear_pso) return MetalError(evidence, "native-metal-clear-depth-pso");
           id<MTLRenderCommandEncoder> enc = [state_->batch.cmd_buf renderCommandEncoderWithDescriptor:rp];
-          [enc setRenderPipelineState:state_->GetClearDepthPso(depth->desc.samples)];
+          [enc setRenderPipelineState:clear_pso];
           id<MTLDepthStencilState> dss = (request.clear_depth && request.clear_stencil) ? state_->dss_clear_ds
                                        : request.clear_depth ? state_->dss_clear_depth
                                                              : state_->dss_clear_stencil;
@@ -2891,6 +3014,7 @@ bool Backend::Reconfigure(const RenderMode& requested, const PresentMode& presen
     if (!desc.width || !desc.height || desc.width > 8192 || desc.height > 8192)
       return MetalError(evidence, "native-reconfigure-surface-size");
   }
+  if (!s.MaterializeBorrowedStage(0, false, true, evidence)) return false;
   if (!WaitIdle(evidence)) return false;
 
   const auto old_render = s.render_mode;
@@ -2952,30 +3076,52 @@ bool Backend::StageFront(uint32_t key, uint32_t& slot, std::string& evidence) {
   if (!s.OpenBatch(reason)) return MetalError(evidence, reason);
   if (surf_to_flush && surf_to_flush->HasPendingClear()) s.FlushPendingClear(*surf_to_flush);
 
-  @autoreleasepool {
-    if (!stage.texture || stage.width != width || stage.height != height) {
-      if (stage.texture) s.batch.retained_objs.push_back(stage.texture);
-      MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                   width:width height:height mipmapped:NO];
-      d.storageMode = MTLStorageModePrivate;
-      d.usage = MTLTextureUsageShaderRead;
-      stage.texture = [s.device newTextureWithDescriptor:d];
-      if (!stage.texture) return MetalError(evidence, "native-stage-image");
-      stage.width = width;
-      stage.height = height;
-    }
+  const auto copies = PresentCopies(s.render_mode.scale, width, height);
+  const bool zero_copy_ok = (copies.size() == 1 &&
+                             copies[0].dest_x == 0 && copies[0].dest_y == 0 &&
+                             copies[0].source.left == 0 && copies[0].source.top == 0 &&
+                             copies[0].source.right == int32_t(width) &&
+                             copies[0].source.bottom == int32_t(height));
 
-    id<MTLBlitCommandEncoder> blit = s.BlitEncoder();
-    for (const GapCopy& g : PresentCopies(s.render_mode.scale, width, height)) {
-      [blit copyFromTexture:src_tex
-                sourceSlice:0
-                sourceLevel:0
-               sourceOrigin:MTLOriginMake(g.source.left, g.source.top, 0)
-                 sourceSize:MTLSizeMake(g.source.right - g.source.left, g.source.bottom - g.source.top, 1)
-                  toTexture:stage.texture
-           destinationSlice:0
-           destinationLevel:0
-          destinationOrigin:MTLOriginMake(g.dest_x, g.dest_y, 0)];
+  if (zero_copy_ok) {
+    // Zero-Copy StageFront: skip full-frame blit; Present() samples src_tex directly in the same CB!
+    stage.borrowed_tex = src_tex;
+    stage.width = width;
+    stage.height = height;
+    stage.source_key = key;
+    stage.source_is_surface = (surf_to_flush != nullptr);
+    stage.is_borrowed = true;
+    ++s.prof_zc_stage;
+  } else {
+    @autoreleasepool {
+      if (!stage.texture || stage.width != width || stage.height != height) {
+        if (stage.texture) s.batch.retained_objs.push_back(stage.texture);
+        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                     width:width height:height mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = MTLTextureUsageShaderRead;
+        stage.texture = [s.device newTextureWithDescriptor:d];
+        if (!stage.texture) return MetalError(evidence, "native-stage-image");
+        stage.width = width;
+        stage.height = height;
+      }
+      stage.borrowed_tex = nil;
+      stage.is_borrowed = false;
+      stage.source_key = 0;
+      stage.source_is_surface = false;
+
+      id<MTLBlitCommandEncoder> blit = s.BlitEncoder();
+      for (const GapCopy& g : copies) {
+        [blit copyFromTexture:src_tex
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(g.source.left, g.source.top, 0)
+                   sourceSize:MTLSizeMake(g.source.right - g.source.left, g.source.bottom - g.source.top, 1)
+                    toTexture:stage.texture
+             destinationSlice:0
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake(g.dest_x, g.dest_y, 0)];
+      }
     }
   }
 
@@ -3001,6 +3147,8 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
 
   auto skipped = [&](const char* why) {
     stage.presented = true;
+    stage.borrowed_tex = nil;
+    stage.is_borrowed = false;
     evidence = fmt::format("{{\"presented\":false,\"skipped\":\"{}\"}}", why);
     return true;
   };
@@ -3108,12 +3256,18 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
          {src_org_x, src_org_y}, {src_ext_x, src_ext_y},
          s.gamma_is_identity ? 1u : 0u, 0u};
 
+    id<MTLTexture> present_src = stage.is_borrowed ? stage.borrowed_tex : stage.texture;
+    if (!present_src) return MetalError(evidence, "native-present-source-null");
+    s.batch.retained_objs.push_back(present_src);
+
     id<MTLRenderCommandEncoder> present_enc = nil;
     if (use_fx) {
+      s.batch.retained_objs.push_back(s.fx_scaler);
       s.batch.retained_objs.push_back(s.fx_output);
-      id<MTLTexture> fx_src = stage.texture;
+      id<MTLTexture> fx_src = present_src;
       const bool direct_fx_input = s.gamma_is_identity &&
-          ((stage.texture.usage & s.fx_scaler.colorTextureUsage) == s.fx_scaler.colorTextureUsage);
+          (present_src.pixelFormat == MTLPixelFormatRGBA8Unorm) &&
+          ((present_src.usage & s.fx_scaler.colorTextureUsage) == s.fx_scaler.colorTextureUsage);
       if (!direct_fx_input) {
         s.batch.retained_objs.push_back(s.fx_input);
         // Pass 1: Gamma ramp into fx_input
@@ -3124,7 +3278,7 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
         id<MTLRenderCommandEncoder> e1 = [cb renderCommandEncoderWithDescriptor:rp1];
         [e1 setRenderPipelineState:s.pso_present_gamma];
         [e1 setViewport:{0.0, 0.0, double(stage.width), double(stage.height), 0.0, 1.0}];
-        [e1 setFragmentTexture:stage.texture atIndex:0];
+        [e1 setFragmentTexture:present_src atIndex:0];
         [e1 setFragmentBuffer:s.gamma_ramp_buf offset:0 atIndex:0];
         [e1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [e1 endEncoding];
@@ -3158,7 +3312,7 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
       present_enc = [cb renderCommandEncoderWithDescriptor:rp];
       [present_enc setRenderPipelineState:s.pso_present];
       [present_enc setViewport:{0.0, 0.0, double(dw), double(dh), 0.0, 1.0}];
-      [present_enc setFragmentTexture:stage.texture atIndex:0];
+      [present_enc setFragmentTexture:present_src atIndex:0];
       [present_enc setFragmentBuffer:s.gamma_ramp_buf offset:0 atIndex:0];
       [present_enc setFragmentBytes:&pp length:sizeof(pp) atIndex:1];
       [present_enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -3205,8 +3359,17 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
 
     [cb presentDrawable:drawable];
     stage.last_use = seq;
+    if (stage.is_borrowed) {
+      if (stage.source_is_surface) {
+        if (auto sit = s.surfaces.find(stage.source_key); sit != s.surfaces.end()) sit->second.last_use = seq;
+      } else {
+        if (auto tit = s.textures.find(stage.source_key); tit != s.textures.end()) tit->second.last_use = seq;
+      }
+    }
     if (!s.CloseBatch(reason)) return MetalError(evidence, reason);
     stage.presented = true;
+    stage.borrowed_tex = nil;
+    stage.is_borrowed = false;
     if (++s.presents == 1) {
       std::fprintf(stderr, "[ios_metal] First frame presented (%ux%u, stage=%ux%u, ui=%d, fx=%d, wide=%d, gammaIdent=%d)\n",
                    dw, dh, stage.width, stage.height, ui ? 1 : 0, use_fx ? 1 : 0, wide_mode, s.gamma_is_identity ? 1 : 0);
@@ -3286,6 +3449,7 @@ bool Backend::ReleaseTexture(uint32_t key, std::string& evidence) {
   if (!state_->ready || state_->owner_thread != rex::thread::current_thread_system_id())
     return MetalError(evidence, "native-texture-release-owner");
   if (auto it = state_->textures.find(key); it != state_->textures.end()) {
+    if (!state_->MaterializeBorrowedStage(key, false, false, evidence)) return false;
     if (state_->InFlight(it->second.last_use)) {
       state_->retired_textures.push_back(std::move(it->second));
       ++state_->textures_retired;
@@ -3336,6 +3500,8 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
   const HostResolve host = ResolveInHost(s.render_mode.scale, request);
   const bool sampled = !depth && source.desc.samples > 1 && request.sample >= 0;
 
+  if (!s.MaterializeBorrowedStage(request.dest_key, false, false, evidence)) return false;
+
   @autoreleasepool {
     auto& dest = s.textures[request.dest_key];
     if (!dest.texture || dest.width != host.dest_width || dest.height != host.dest_height ||
@@ -3382,17 +3548,22 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
       if (!s.ResolvePass(source, dest, request.sample, evidence)) return false;
       if (depth) ++s.depth_resolves;
     } else if (source.desc.samples > 1) {
-      // Native Apple TBDR hardware MSAA resolve!
-      s.EndDrawPass();
-      s.EndBlitEncoder();
-      MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-      rp.colorAttachments[0].texture = source.texture;
-      rp.colorAttachments[0].resolveTexture = dest.texture;
-      rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
-      rp.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
-      id<MTLRenderCommandEncoder> enc = [s.batch.cmd_buf renderCommandEncoderWithDescriptor:rp];
-      [enc endEncoding];
-      ++s.prof_rp;
+      if (s.use_fp16_msaa_resolve) {
+        // FP16 half4 resolve reads 4x MSAA and writes ONLY 1x dest (5x bandwidth vs 9x with StoreAndMultisampleResolve!)
+        if (!s.ResolvePass(source, dest, -1, evidence)) return false;
+        ++s.prof_fp16_res;
+      } else {
+        s.EndDrawPass();
+        s.EndBlitEncoder();
+        MTLRenderPassDescriptor* rp = s.FreshAuxRp();
+        rp.colorAttachments[0].texture = source.texture;
+        rp.colorAttachments[0].resolveTexture = dest.texture;
+        rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
+        id<MTLRenderCommandEncoder> enc = [s.batch.cmd_buf renderCommandEncoderWithDescriptor:rp];
+        [enc endEncoding];
+        ++s.prof_rp;
+      }
       // Fill half-pixel edge gaps if scaled > 1x
       const auto copies = ResolveCopies(s.render_mode.scale, {0, 0, dest.width, dest.height}, 0, 0);
       if (copies.size() > 1) {
@@ -3568,7 +3739,7 @@ bool Backend::UploadSampled(const DrawTexture& t, std::string& evidence) {
       d.height = t.height;
       d.mipmapLevelCount = t.levels;
       d.arrayLength = 1;
-      d.storageMode = MTLStorageModeShared;
+      d.storageMode = s.use_private_tex ? MTLStorageModePrivate : MTLStorageModeShared;
       d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
       entry.texture = [s.device newTextureWithDescriptor:d];
       if (!entry.texture) {
@@ -3585,37 +3756,88 @@ bool Backend::UploadSampled(const DrawTexture& t, std::string& evidence) {
       entry.decoded_bc = decode_bc;
     }
 
-    for (uint32_t i = 0; i < subresources; ++i) {
-      const uint32_t level = i % t.levels;
-      const uint32_t face = i / t.levels;
-      const uint32_t lw = std::max(t.width >> level, 1u);
-      const uint32_t lh = std::max(t.height >> level, 1u);
-      const LevelRows rows = RowsOfLevel(t.format, t.width, t.height, level);
-      const uint8_t* src_bytes = t.data[i].data();
-      NSUInteger row_bytes = rows.row_bytes;
-      NSUInteger img_bytes = size_t(rows.rows) * rows.row_bytes;
-      if (decode_bc) {
-        DecodeBcToRgba8(t.format, src_bytes, lw, lh, rows.row_bytes, s.bc_decode_scratch);
-        src_bytes = s.bc_decode_scratch.data();
-        row_bytes = size_t(lw) * 4u;
-        img_bytes = size_t(lw) * lh * 4u;
+    if (s.use_private_tex) {
+      const char* reason = nullptr;
+      if (!s.OpenBatch(reason)) return MetalError(evidence, reason);
+      auto align256 = [](size_t n) { return (n + 255) & ~size_t(255); };
+      size_t staged_bytes = 0;
+      for (uint32_t i = 0; i < subresources; ++i) {
+        const uint32_t level = i % t.levels;
+        const uint32_t lw = std::max(t.width >> level, 1u);
+        const uint32_t lh = std::max(t.height >> level, 1u);
+        const LevelRows rows = RowsOfLevel(t.format, t.width, t.height, level);
+        const size_t img_bytes = decode_bc ? (size_t(lw) * lh * 4u) : (size_t(rows.rows) * rows.row_bytes);
+        staged_bytes += align256(img_bytes);
       }
-      if (t.cube) {
-        [entry.texture replaceRegion:MTLRegionMake2D(0, 0, lw, lh)
-                         mipmapLevel:level
-                               slice:face
-                           withBytes:src_bytes
-                         bytesPerRow:row_bytes
-                       bytesPerImage:img_bytes];
-      } else {
-        [entry.texture replaceRegion:MTLRegionMake2D(0, 0, lw, lh)
-                         mipmapLevel:level
-                           withBytes:src_bytes
-                         bytesPerRow:row_bytes];
+      State::UploadPage* page = nullptr;
+      size_t base = 0;
+      if (!s.Upload(staged_bytes, page, base)) return MetalError(evidence, "native-metal-tex-staging");
+      id<MTLBlitCommandEncoder> pblit = s.PreBlitEncoder();
+      if (!pblit) return MetalError(evidence, "native-metal-pre-blit-encoder");
+      size_t cur_off = 0;
+      for (uint32_t i = 0; i < subresources; ++i) {
+        const uint32_t level = i % t.levels;
+        const uint32_t face = i / t.levels;
+        const uint32_t lw = std::max(t.width >> level, 1u);
+        const uint32_t lh = std::max(t.height >> level, 1u);
+        const LevelRows rows = RowsOfLevel(t.format, t.width, t.height, level);
+        const uint8_t* src_bytes = t.data[i].data();
+        NSUInteger row_bytes = rows.row_bytes;
+        NSUInteger img_bytes = size_t(rows.rows) * rows.row_bytes;
+        if (decode_bc) {
+          DecodeBcToRgba8(t.format, src_bytes, lw, lh, rows.row_bytes, s.bc_decode_scratch);
+          src_bytes = s.bc_decode_scratch.data();
+          row_bytes = size_t(lw) * 4u;
+          img_bytes = size_t(lw) * lh * 4u;
+        }
+        std::memcpy(page->mapped + base + cur_off, src_bytes, img_bytes);
+        [pblit copyFromBuffer:page->buffer
+                 sourceOffset:(base + cur_off)
+            sourceBytesPerRow:row_bytes
+          sourceBytesPerImage:img_bytes
+                   sourceSize:MTLSizeMake(lw, lh, 1)
+                    toTexture:entry.texture
+             destinationSlice:(t.cube ? face : 0)
+             destinationLevel:level
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        cur_off += align256(img_bytes);
       }
+      entry.version = t.version;
+      entry.last_use = s.batch.sequence;
+      ++s.prof_priv_tex;
+    } else {
+      for (uint32_t i = 0; i < subresources; ++i) {
+        const uint32_t level = i % t.levels;
+        const uint32_t face = i / t.levels;
+        const uint32_t lw = std::max(t.width >> level, 1u);
+        const uint32_t lh = std::max(t.height >> level, 1u);
+        const LevelRows rows = RowsOfLevel(t.format, t.width, t.height, level);
+        const uint8_t* src_bytes = t.data[i].data();
+        NSUInteger row_bytes = rows.row_bytes;
+        NSUInteger img_bytes = size_t(rows.rows) * rows.row_bytes;
+        if (decode_bc) {
+          DecodeBcToRgba8(t.format, src_bytes, lw, lh, rows.row_bytes, s.bc_decode_scratch);
+          src_bytes = s.bc_decode_scratch.data();
+          row_bytes = size_t(lw) * 4u;
+          img_bytes = size_t(lw) * lh * 4u;
+        }
+        if (t.cube) {
+          [entry.texture replaceRegion:MTLRegionMake2D(0, 0, lw, lh)
+                           mipmapLevel:level
+                                 slice:face
+                             withBytes:src_bytes
+                           bytesPerRow:row_bytes
+                         bytesPerImage:img_bytes];
+        } else {
+          [entry.texture replaceRegion:MTLRegionMake2D(0, 0, lw, lh)
+                           mipmapLevel:level
+                             withBytes:src_bytes
+                           bytesPerRow:row_bytes];
+        }
+      }
+      entry.version = t.version;
+      entry.last_use = s.batch_open ? s.batch.sequence : 0;
     }
-    entry.version = t.version;
-    entry.last_use = s.batch_open ? s.batch.sequence : 0;
   }
 
   profile::Count(profile::kUploadBytes, total_bytes);
@@ -3892,6 +4114,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
   }
   if (skip_draw) return true;
 
+  if (color && !s.MaterializeBorrowedStage(color->desc.key, true, false, evidence)) return false;
   const char* reason = nullptr;
   if (!s.OpenBatch(reason)) return MetalError(evidence, reason);
   s.EndBlitEncoder();
@@ -4129,6 +4352,12 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       s.batch.draw_color_surf = color;
       s.batch.draw_depth_surf = depth;
       s.batch.bindings_valid = false;
+      s.batch.bound_vs_arg_buf = nullptr;
+      s.batch.bound_fs_arg_buf = nullptr;
+      for (unsigned ai = 0; ai < 4; ++ai) {
+        s.batch.bound_vs_arg_off[ai] = NSUIntegerMax;
+        s.batch.bound_fs_arg_off[ai] = NSUIntegerMax;
+      }
       s.batch.bound_stream_count = 0;
       ++s.prof_rp;
       ++s.total_passes;
