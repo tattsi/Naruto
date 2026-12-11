@@ -78,7 +78,7 @@ def normalize_entry_point_buffers(msl: str, fn_name: str) -> tuple[str, dict]:
             new_parts.append(p)
             continue
         buf_idx = int(bm.group(1))
-        set_m = re.search(r'\bspvDescriptorSet(\d+)\b', p)
+        set_m = re.search(r'\bspvDescriptorSet(?:Buffer)?(\d+)\b', p)
         if set_m:
             set_idx = int(set_m.group(1))
             info['sets'].append(set_idx)
@@ -119,6 +119,12 @@ def compile_one_shader(task):
         '--msl-ios',
         '--msl-argument-buffers',
         '--msl-argument-buffer-tier', '2',
+        '--msl-device-argument-buffer', '0',
+        '--msl-device-argument-buffer', '1',
+        '--msl-device-argument-buffer', '2',
+        '--msl-device-argument-buffer', '3',
+        '--msl-device-argument-buffer', '4',
+        '--msl-device-argument-buffer', '5',
         '--msl-force-active-argument-buffer-resources',
         '--msl-decoration-binding',
         '--rename-entry-point', 'main', fn_name, stage,
@@ -149,7 +155,7 @@ def compile_one_shader(task):
         if fn_name in line and ('vertex ' in line or 'fragment ' in line):
             sig_line = line.strip()
             break
-    set_structs = re.findall(r'struct\s+spvDescriptorSet\d+[\s\S]*?\};', msl_src)
+    set_structs = re.findall(r'struct\s+spvDescriptorSet(?:Buffer)?\d+[\s\S]*?\};', msl_src)
     return (stem, stage, str(air_path), None, {'info': info, 'sig': sig_line, 'structs': set_structs})
 
 
@@ -240,9 +246,13 @@ def main():
                 if meta:
                     if meta['info'].get('aux_buffers'):
                         aux_hits += 1
-                    if stage == 'vert' and len(vs_samples) < 2:
-                        vs_samples.append((stem, meta['sig'], meta['info'], meta.get('structs') or []))
-                    elif stage == 'frag' and (len(ps_samples) < 2 or (meta.get('structs') and not any(x[3] for x in ps_samples))):
+                    has_sets = bool(meta['info'].get('sets'))
+                    if stage == 'vert' and (len(vs_samples) < 2 or (has_sets and not any(x[2].get('sets') for x in vs_samples))):
+                        if len(vs_samples) >= 2:
+                            vs_samples[-1] = (stem, meta['sig'], meta['info'], meta.get('structs') or [])
+                        else:
+                            vs_samples.append((stem, meta['sig'], meta['info'], meta.get('structs') or []))
+                    elif stage == 'frag' and (len(ps_samples) < 2 or (has_sets and not any(x[2].get('sets') for x in ps_samples))):
                         if len(ps_samples) >= 2:
                             ps_samples[-1] = (stem, meta['sig'], meta['info'], meta.get('structs') or [])
                         else:
@@ -274,8 +284,11 @@ def main():
             resource.setrlimit(resource.RLIMIT_NOFILE, (target_nofile, hard))
     except Exception:
         pass
-    link_res = subprocess.run(['xcrun', '-sdk', 'iphoneos', 'metallib', *sorted_airs, '-o', str(args.out)])
-    if link_res.returncode != 0:
+    try:
+        link_rc = subprocess.run(['xcrun', '-sdk', 'iphoneos', 'metallib', *sorted_airs, '-o', str(args.out)]).returncode
+    except OSError:
+        link_rc = 1
+    if link_rc != 0:
         print('[METAL][WARN] Direct metallib link failed, falling back to metal-ar (.metalar)...', flush=True)
         ar_path = args.work / 'naruto_all.metalar'
         if ar_path.exists():
