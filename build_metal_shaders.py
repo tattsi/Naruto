@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import resource
 import shutil
 import struct
 import subprocess
@@ -148,7 +149,8 @@ def compile_one_shader(task):
         if fn_name in line and ('vertex ' in line or 'fragment ' in line):
             sig_line = line.strip()
             break
-    return (stem, stage, str(air_path), None, {'info': info, 'sig': sig_line})
+    set_structs = re.findall(r'struct\s+spvDescriptorSet\d+[\s\S]*?\};', msl_src)
+    return (stem, stage, str(air_path), None, {'info': info, 'sig': sig_line, 'structs': set_structs})
 
 
 def ensure_spirv_cross() -> str:
@@ -204,7 +206,7 @@ def main():
 
     metal_cmd = [
         'xcrun', '-sdk', 'iphoneos', 'metal',
-        '-std=ios-metal3.0',
+        '-std=metal3.0',
         '-mios-version-min=18.0',
         '-O2',
         '-ffast-math',
@@ -239,12 +241,20 @@ def main():
                     if meta['info'].get('aux_buffers'):
                         aux_hits += 1
                     if stage == 'vert' and len(vs_samples) < 2:
-                        vs_samples.append((stem, meta['sig'], meta['info']))
-                    elif stage == 'frag' and len(ps_samples) < 2:
-                        ps_samples.append((stem, meta['sig'], meta['info']))
+                        vs_samples.append((stem, meta['sig'], meta['info'], meta.get('structs') or []))
+                    elif stage == 'frag' and (len(ps_samples) < 2 or (meta.get('structs') and not any(x[3] for x in ps_samples))):
+                        if len(ps_samples) >= 2:
+                            ps_samples[-1] = (stem, meta['sig'], meta['info'], meta.get('structs') or [])
+                        else:
+                            ps_samples.append((stem, meta['sig'], meta['info'], meta.get('structs') or []))
 
+    printed_struct = False
     for s in vs_samples + ps_samples:
         print(f'[METAL][SAMPLE] {s[0]}: {s[1]} | {s[2]}', flush=True)
+        if s[3] and not printed_struct:
+            printed_struct = True
+            for st in s[3]:
+                print(f'[METAL][STRUCT] {st}', flush=True)
     if aux_hits:
         print(f'[METAL][WARN] {aux_hits} shader(s) had extra aux buffers (check sample log)', flush=True)
 
@@ -254,22 +264,29 @@ def main():
             print('  ', e, flush=True)
         raise SystemExit(1)
 
-    # 3. Link all .air into single NarutoShaders.metallib (chunked to avoid EMFILE/ARG_MAX on 3300+ files)
+    # 3. Link all .air into single NarutoShaders.metallib
     args.out.parent.mkdir(parents=True, exist_ok=True)
     sorted_airs = sorted(air_files)
-    chunk_size = 200
-    if len(sorted_airs) <= chunk_size:
-        subprocess.run(['xcrun', '-sdk', 'iphoneos', 'metallib', *sorted_airs, '-o', str(args.out)], check=True)
-    else:
-        chunk_libs = []
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target_nofile = min(hard, 16384) if hard != resource.RLIM_INFINITY else 16384
+        if soft < target_nofile:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target_nofile, hard))
+    except Exception:
+        pass
+    link_res = subprocess.run(['xcrun', '-sdk', 'iphoneos', 'metallib', *sorted_airs, '-o', str(args.out)])
+    if link_res.returncode != 0:
+        print('[METAL][WARN] Direct metallib link failed, falling back to metal-ar (.metalar)...', flush=True)
+        ar_path = args.work / 'naruto_all.metalar'
+        if ar_path.exists():
+            ar_path.unlink()
+        chunk_size = 200
         for idx in range(0, len(sorted_airs), chunk_size):
-            chunk_out = args.work / f'chunk_{idx // chunk_size:03d}.metallib'
             subprocess.run(
-                ['xcrun', '-sdk', 'iphoneos', 'metallib', *sorted_airs[idx:idx + chunk_size], '-o', str(chunk_out)],
+                ['xcrun', '-sdk', 'iphoneos', 'metal-ar', 'rcs', str(ar_path), *sorted_airs[idx:idx + chunk_size]],
                 check=True,
             )
-            chunk_libs.append(str(chunk_out))
-        subprocess.run(['xcrun', '-sdk', 'iphoneos', 'metallib', *chunk_libs, '-o', str(args.out)], check=True)
+        subprocess.run(['xcrun', '-sdk', 'iphoneos', 'metallib', str(ar_path), '-o', str(args.out)], check=True)
     print(f'[METAL][OK] Built {args.out} ({len(air_files)} modules, {args.out.stat().st_size / 1024:.1f} KB)', flush=True)
 
     if cached:
