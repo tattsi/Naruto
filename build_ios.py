@@ -390,7 +390,39 @@ def fix_macho_deps(binary: Path, bundled_dylibs: set[str], is_dylib: bool = Fals
             )
 
 
-def package_ipa(moltenvk_fw):
+
+def build_metal_shader_library(jobs: int) -> Path | None:
+    """Compiles all SPIR-V game shaders + metal_passes.metal offline into NarutoShaders.metallib."""
+    script = ROOT / 'build_metal_shaders.py'
+    passes = ROOT / 'metal_passes.metal'
+    if not script.is_file() or not passes.is_file():
+        print('[METAL][SKIP] build_metal_shaders.py or metal_passes.metal missing', flush=True)
+        return None
+    spv_dir = BUILD / 'app-ios/shader_cache/work/spirv/spirv'
+    out_lib = BUILD / 'app-ios/NarutoShaders.metallib'
+    store_dir = BUILD / 'shader-store'
+    latest_cache = store_dir / 'NarutoShaders-latest.metallib'
+    if not spv_dir.is_dir() or not list(spv_dir.glob('*.spv')):
+        if latest_cache.is_file():
+            shutil.copy2(latest_cache, out_lib)
+            print(f'[METAL][CACHE] Reused {latest_cache} ({out_lib.stat().st_size / 1024:.1f} KB)', flush=True)
+            return out_lib
+        raise RuntimeError(f'[METAL][FATAL] No .spv files in {spv_dir} and no cached metallib!')
+    run(
+        'python3', script,
+        '--spv-dir', spv_dir,
+        '--passes-metal', passes,
+        '--out', out_lib,
+        '--work', BUILD / 'metal-shaders-work',
+        '--store', store_dir,
+        '--jobs', str(jobs),
+    )
+    store_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(out_lib, latest_cache)
+    return out_lib
+
+
+def package_ipa(moltenvk_fw, metal_lib: Path | None = None):
     binaries = BUILD / 'app-ios'
     sdk_ios_install = BUILD / 'sdk-ios-install'
     payload = BUILD / 'Payload'
@@ -405,8 +437,11 @@ def package_ipa(moltenvk_fw):
     shutil.copy2(exe, target_exe)
     strip_binary(target_exe)
 
-    # Копируем MoltenVK.framework
+    # Копируем MoltenVK.framework (fallback при NARUTO_IOS_BACKEND=vulkan)
     shutil.copytree(moltenvk_fw, frameworks / 'MoltenVK.framework', dirs_exist_ok=True)
+    if metal_lib and metal_lib.is_file():
+        shutil.copy2(metal_lib, app_dir / 'NarutoShaders.metallib')
+        print(f'[IPA] Bundled Native Metal shader library: NarutoShaders.metallib ({metal_lib.stat().st_size / 1024:.1f} KB)', flush=True)
 
     # Собираем ВСЕ .dylib из app-ios, sdk-ios-install и sdk/out/ios-arm64 (librexruntime, librexgpu-xenos, модули игры)
     bundled_dylibs: set[str] = set()
@@ -678,7 +713,7 @@ def main():
     h_sdk = hashlib.sha256()
     h_sdk.update((ROOT / 'ios_patcher.py').read_bytes())
     h_sdk.update(best_cpu.encode())
-    h_sdk.update(b'perf_v12_15_rp_merge')
+    h_sdk.update(b'perf_v13_0_native_metal')
     h_sdk.update(b'fast_dev' if args.fast_dev else (b'full_lto' if use_full_lto else b'thin_lto'))
     h_sdk.update(b'perf_off' if perf_off else b'perf_on')
     h_sdk.update(ENV.get('DEVELOPER_DIR', '').encode())
@@ -722,7 +757,8 @@ def main():
                      if f.name != 'default' and (f / 'sources.cmake').is_file())
     run('cmake', '--build', BUILD / 'app-ios', '--target', 'narutorise', *modules, '--parallel', args.jobs, *ninja_keep)
 
-    package_ipa(moltenvk_fw)
+    metal_lib = build_metal_shader_library(args.jobs)
+    package_ipa(moltenvk_fw, metal_lib)
 
 
 if __name__ == '__main__':

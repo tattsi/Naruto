@@ -5039,8 +5039,79 @@ def patch_vulkan_tbdr_and_uma(pc: Path):
             raise RuntimeError(f'[PATCH][FATAL] Post-write verification failed for {dst}')
         print(f'[PATCH][OK] {dst.name} ({tag}) [ATOMIC]', flush=True)
 
+
+
+def hook_ios_metal_backend(root: Path, pc: Path):
+    """Installs native Apple Metal 3 backend (backend_metal.mm) alongside Vulkan fallback."""
+    src = root / 'backend_metal.mm'
+    if not src.is_file():
+        print('[PATCH][WARN] backend_metal.mm not found, skipping native Metal backend', flush=True)
+        return
+    dst_dir = pc / 'app/src/gpu/backend/metal'
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst_dir / 'backend_metal.mm')
+    print('[PATCH][OK] Copied backend_metal.mm -> app/src/gpu/backend/metal/', flush=True)
+
+    # 1. Declare CreateMetalBackend in app/src/gpu/backend/backend.h
+    backend_h = pc / 'app/src/gpu/backend/backend.h'
+    def patch_backend_h(text: str) -> str:
+        needle = 'std::unique_ptr<Backend> CreateVulkanBackend(std::shared_ptr<FailureChannel> failures);'
+        if needle not in text:
+            raise RuntimeError('[PATCH][FATAL] Anchor miss in backend.h')
+        return text.replace(
+            needle,
+            needle + '\n'
+            '#if defined(NARUTORISE_NATIVE_METAL)\n'
+            'std::unique_ptr<Backend> CreateMetalBackend(std::shared_ptr<FailureChannel> failures);\n'
+            '#endif',
+            1,
+        )
+    patch_file(backend_h, patch_backend_h, tag='METAL_BACKEND_H_V1')
+
+    # 2. Route engine.cpp to CreateMetalBackend by default on iOS (NARUTO_IOS_BACKEND=vulkan falls back to Vulkan)
+    engine_cpp = pc / 'app/src/gpu/backend/engine.cpp'
+    def patch_engine_cpp(text: str) -> str:
+        needle = '    if (mode.api == GraphicsApi::kVulkan) backend_ = CreateVulkanBackend(failures_);'
+        if needle not in text:
+            raise RuntimeError('[PATCH][FATAL] Anchor miss in engine.cpp')
+        hdr = '#include <cstdlib>\n#include <string_view>\n'
+        repl = (
+            '    if (mode.api == GraphicsApi::kVulkan) {\n'
+            '#if defined(NARUTORISE_NATIVE_METAL)\n'
+            '      const char* env_be = std::getenv("NARUTO_IOS_BACKEND");\n'
+            '      if (!env_be || std::string_view(env_be) != "vulkan") {\n'
+            '        backend_ = CreateMetalBackend(failures_);\n'
+            '      } else {\n'
+            '        backend_ = CreateVulkanBackend(failures_);\n'
+            '      }\n'
+            '#else\n'
+            '      backend_ = CreateVulkanBackend(failures_);\n'
+            '#endif\n'
+            '    }'
+        )
+        return hdr + text.replace(needle, repl, 1)
+    patch_file(engine_cpp, patch_engine_cpp, tag='METAL_ENGINE_CPP_V1')
+
+    # 3. Compile backend_metal.mm with ARC & link Metal + MetalFX on iOS in app/CMakeLists.txt
+    cmakelists = pc / 'app/CMakeLists.txt'
+    def patch_cmake_metal(text: str) -> str:
+        if 'src/gpu/backend/metal/backend_metal.mm' in text:
+            return text
+        return (
+            text + '\n'
+            'if(IOS)\n'
+            '    enable_language(OBJCXX)\n'
+            '    target_sources(narutorise PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/backend/metal/backend_metal.mm")\n'
+            '    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/backend/metal/backend_metal.mm" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")\n'
+            '    target_compile_definitions(narutorise PRIVATE NARUTORISE_NATIVE_METAL=1)\n'
+            '    target_link_libraries(narutorise PRIVATE "-framework Metal" "-framework MetalFX" "-framework QuartzCore" "-framework Foundation")\n'
+            'endif()\n'
+        )
+    patch_file(cmakelists, patch_cmake_metal, tag='METAL_CMAKE_V1', is_cmake=True)
+
+
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v12.15 RP-MERGE+VPAD8 (STICKY_DEPTH + STICKY_COLOR + EDP_PROF + CLEAN_VPAD8 + FULL_LTO + 60HZ))...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v13.0 NATIVE METAL 3 + METALFX + VPAD9 + VULKAN FALLBACK)...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)
@@ -5067,4 +5138,5 @@ def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
     hook_ios_bootstrap(root, pc)
     hook_ios_vpad(root, pc)
     hook_ios_perf_hud(root, pc)
+    hook_ios_metal_backend(root, pc)
     return {'perf_counters_stubbed': perf_stubbed}
