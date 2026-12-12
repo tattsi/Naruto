@@ -103,9 +103,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-ios/shader-store
-          key: ${{ runner.os }}-naruto-shaders-v19-${{ steps.xcode.outputs.tag }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-${{ hashFiles('metal_passes.metal') }}
+          key: ${{ runner.os }}-naruto-shaders-v19b-${{ steps.xcode.outputs.tag }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-${{ hashFiles('metal_passes.metal') }}
           restore-keys: |
-            ${{ runner.os }}-naruto-shaders-v19-${{ steps.xcode.outputs.tag }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-
+            ${{ runner.os }}-naruto-shaders-v19b-${{ steps.xcode.outputs.tag }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-
 
       - name: Restore ccache
         if: ${{ !inputs.audit_only }}
@@ -193,7 +193,7 @@ jobs:
           if [ -d build-ios/ccache ]; then
             echo "has_ccache=true" >> "$GITHUB_OUTPUT"
           fi
-          if [ -d build-ios/shader-store ] && [ -n "$(ls -A build-ios/shader-store 2>/dev/null)" ]; then
+          if ls build-ios/shader-store/game_shaders-*.metalar >/dev/null 2>&1; then
             echo "has_shaders=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -222,7 +222,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: build-ios/shader-store
-          key: ${{ runner.os }}-naruto-shaders-v19-${{ steps.xcode.outputs.tag }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-${{ hashFiles('metal_passes.metal') }}
+          key: ${{ runner.os }}-naruto-shaders-v19b-${{ steps.xcode.outputs.tag }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-${{ hashFiles('metal_passes.metal') }}
 
       - name: Save ccache
         if: always() && steps.check_host.outputs.has_ccache == 'true'
