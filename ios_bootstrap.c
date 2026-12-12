@@ -55,22 +55,39 @@ static void apply_toggles_file(const char *toggles_path) {
     fclose(f);
 }
 
-static void apply_ios_env_file(const char *env_path, const char *pipe_cache, const char *cfg_path, const char *cfg_stamp) {
+static void apply_ios_env_file(const char *env_path, const char *pipe_cache, const char *metal_cache_old, const char *metal_cache_v16, const char *metal_cache_v18, const char *metal_cache_v19, const char *cfg_path, const char *cfg_stamp) {
     if (access(env_path, F_OK) != 0) {
         FILE *tmpl = fopen(env_path, "w");
         if (tmpl) {
             fputs(
-                "# Optional low-level overrides for Naruto Rise iOS (A19 v15.0 ULTRA METAL 3)\n"
+                "# Optional low-level overrides for Naruto Rise iOS (A19 v19.0 MAX-TBDR METAL 3)\n"
                 "# Resolution, MSAA, FPS limit and VSync are controlled directly inside the game's DISPLAY / QUALITY menus.\n"
                 "# Remove '#' from any line and relaunch in LiveContainer (no IPA rebuild needed):\n"
-                "# NARUTO_IOS_BACKEND=vulkan    # uncomment to fall back to MoltenVK/Vulkan (default: metal)\n"
-                "# NARUTO_IOS_METALFX=2         # 0=OFF, 1=ON, 2=AUTO (suspends on Fair/Serious, default: 2)\n"
-                "# NARUTO_IOS_MIDFRAME_KICK=750 # draw threshold for mid-frame GPU kick (0=off, default: 750)\n"
-                "# NARUTO_IOS_60HZ=1            # set 0 to disable 60Hz Metal present pacing (default: 1)\n"
-                "# NARUTO_IOS_LAZY_AFBC=1       # set 0 to disable lazy AFBC lossless compression (default: 1)\n"
-                "# NARUTO_IOS_IMP_CACHE=1       # set 0 to disable ObjC IMP encoder cache (default: 1)\n"
-                "# NARUTO_IOS_PRIVATE_TEX=0     # set 0 to force all Shared textures (default: 1 Hybrid Ring)\n"
-                "# NARUTO_IOS_FP16_MSAA_RESOLVE=0 # set 0 to fall back to StoreAndMultisampleResolve (default: 1 FP16)\n"
+                "# NARUTO_IOS_BACKEND=vulkan      # uncomment to fall back to MoltenVK/Vulkan (default: metal)\n"
+                "# NARUTO_IOS_METALFX=2           # 0=OFF, 1=ON, 2=AUTO (suspends on Fair/Serious, default: 2)\n"
+                "# NARUTO_IOS_DEFERRED_PASS=1     # E1 deferred render pass + unused attachment pruning (default: 1)\n"
+                "# NARUTO_IOS_INLINE_MSAA_RESOLVE=1 # v19 inline TBDR hardware MSAA resolve inside draw pass (def: 1)\n"
+                "# NARUTO_IOS_OPAQUE_FIRST=1      # F1 solid-before-foliage Early-Z sorting inside pass (default: 1)\n"
+                "# NARUTO_IOS_DISPLAYLINK=1       # v18 CAMetalDisplayLink native ProMotion pacing (default: 1)\n"
+                "# NARUTO_IOS_ADAPTIVE_48HZ=1     # v18 smooth 60<->48Hz switch on sustained Fair GPU load (default: 1)\n"
+                "# NARUTO_IOS_SHADOW_HALFRATE=1   # v18 30Hz square shadow maps on Fair+ (0=off, 1=Fair+, 2=always, def: 1)\n"
+                "# NARUTO_IOS_AUX_RT_SCALE=1      # v18 0.75x bloom/blur pyramid RTs, 720p/UI untouched (default: 1)\n"
+                "# NARUTO_IOS_MIDFRAME_KICK=750   # adaptive mid-frame GPU kick threshold (0=off, default: 750)\n"
+                "# NARUTO_IOS_60HZ=1              # fallback 60Hz Metal present pacing when DisplayLink=0 (default: 1)\n"
+                "# NARUTO_IOS_TEX_DEDUP=1         # set 0 to disable 64-bit texture content dedup (default: 1)\n"
+                "# NARUTO_IOS_LAZY_RESOLVE=1      # set 0 to disable Lazy CoW 1x color resolve (default: 1)\n"
+                "# NARUTO_IOS_LATE_DRAWABLE=1     # set 0 to acquire drawable before 3D CB commit (default: 1)\n"
+                "# NARUTO_IOS_THERMAL_MIP=1       # set 0 to keep trilinear mip filter on Fair/Serious (default: 1)\n"
+                "# NARUTO_IOS_UPLOAD_WC=1         # set 0 to disable WriteCombined upload pages (default: 1)\n"
+                "# NARUTO_IOS_SMART_CONST=1       # set 0 to disable VS/PS/Shared constant dedup (default: 1)\n"
+                "# NARUTO_IOS_STORE_DONTCARE=1    # set 0 to disable stencil/color DontCare store actions (default: 1)\n"
+                "# NARUTO_IOS_IMP_CACHE=1         # set 0 to disable ObjC IMP encoder cache (default: 1)\n"
+                "# NARUTO_IOS_PRIVATE_TEX=1       # set 0 to force all Shared textures (default: 1 Hybrid Ring)\n"
+                "# NARUTO_IOS_FP16_MSAA_RESOLVE=1 # set 0 to fall back to StoreAndMultisampleResolve (default: 1 FP16)\n"
+                "# NARUTO_IOS_LAZY_AFBC=0         # keep 0 (1 causes magenta corner artifact on A19)\n"
+                "# NARUTO_IOS_DIAG_1X1_TEX=1      # diagnostic: force 1x1 textures to measure bandwidth\n"
+                "# NARUTO_IOS_DIAG_NULL_PS=1      # diagnostic: skip fragment shading\n"
+                "# NARUTO_IOS_DIAG_SKIP_DRAW=1    # diagnostic: skip draw calls to measure pure CPU\n"
                 "# NARUTO_IOS_METAL_SCALE=1.8   # CAMetalLayer UI scale (default 1.8 = 1573x724, native 3.0)\n"
                 "# NARUTO_IOS_VSYNC=0           # set 0 to force Vulkan IMMEDIATE present mode\n"
                 "# NARUTO_IOS_MASK_SUBOPTIMAL=0 # set 0 to disable steady-state SUBOPTIMAL mask\n"
@@ -115,7 +132,19 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
 
         if (strcmp(key, "CLEAR_PIPELINE_CACHE") == 0 && strcmp(val, "1") == 0) {
             if (unlink(pipe_cache) == 0) {
-                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared pipeline cache: %s\n", pipe_cache);
+                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Vulkan pipeline cache: %s\n", pipe_cache);
+            }
+            if (unlink(metal_cache_old) == 0) {
+                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared legacy Metal pipeline cache: %s\n", metal_cache_old);
+            }
+            if (unlink(metal_cache_v16) == 0) {
+                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Metal v16 pipeline cache: %s\n", metal_cache_v16);
+            }
+            if (unlink(metal_cache_v18) == 0) {
+                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Metal v18 pipeline cache: %s\n", metal_cache_v18);
+            }
+            if (unlink(metal_cache_v19) == 0) {
+                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Metal v19 pipeline cache: %s\n", metal_cache_v19);
             }
             continue;
         }
@@ -277,6 +306,11 @@ static void naruto_ios_a19_bootstrap(void) {
     char stdio_log[PATH_MAX];
     char pipe_cache[PATH_MAX];
     char pipe_stamp[PATH_MAX];
+    char metal_cache_old[PATH_MAX];
+    char metal_cache_v16[PATH_MAX];
+    char metal_cache_v18[PATH_MAX];
+    char metal_cache_v19[PATH_MAX];
+    char metal_stamp[PATH_MAX];
 
     snprintf(docs, sizeof(docs), "%s/Documents", home);
     snprintf(game_dir, sizeof(game_dir), "%s/game", docs);
@@ -291,6 +325,11 @@ static void naruto_ios_a19_bootstrap(void) {
     snprintf(stdio_log, sizeof(stdio_log), "%s/ios_stdio.log", logs_dir);
     snprintf(pipe_cache, sizeof(pipe_cache), "%s/native-vulkan-pipelines.bin", cache_dir);
     snprintf(pipe_stamp, sizeof(pipe_stamp), "%s/.mvk_a19_v12_3", cache_dir);
+    snprintf(metal_cache_old, sizeof(metal_cache_old), "%s/native-metal-pipelines.metallib", cache_dir);
+    snprintf(metal_cache_v16, sizeof(metal_cache_v16), "%s/native-metal-pipelines-v16.metallib", cache_dir);
+    snprintf(metal_cache_v18, sizeof(metal_cache_v18), "%s/native-metal-pipelines-v18.metallib", cache_dir);
+    snprintf(metal_cache_v19, sizeof(metal_cache_v19), "%s/native-metal-pipelines-v19.metallib", cache_dir);
+    snprintf(metal_stamp, sizeof(metal_stamp), "%s/.metal_a19_v19_0", cache_dir);
 
     ensure_dir(docs);
     ensure_dir(game_dir);
@@ -308,7 +347,7 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         setvbuf(stdout, NULL, _IOFBF, 16384);
         setvbuf(stderr, NULL, _IOLBF, 0);
-        fprintf(stderr, "[ios_bootstrap] v15.1-ultra-metal3 spirvOpt=1 lazyAfbc=1 impCache=1 smartConst=1 hybridRingTex=1 midKick=750 60hz=1\n");
+        fprintf(stderr, "[ios_bootstrap] v19.0-max-tbdr-metal3 defPass=1 inMsaa=1 lazySten=1 zeroMsgId=1 opaqueFirst=1 dispLink=1 adapt48=1 shHalf=1 auxScale=0.75\n");
     }
 #if defined(NARUTO_IOS_PGO_GENERATE)
     {
@@ -335,9 +374,27 @@ static void naruto_ios_a19_bootstrap(void) {
         }
     }
 
+    /* 5b. Одноразовая очистка старого v15/v16 Metal PSO кэша при переходе на v18 */
+    if (access(metal_stamp, F_OK) != 0) {
+        if (unlink(metal_cache_old) == 0) {
+            fprintf(stderr, "[ios_bootstrap] cleared legacy Metal pipeline cache: %s\n", metal_cache_old);
+        }
+        if (unlink(metal_cache_v16) == 0) {
+            fprintf(stderr, "[ios_bootstrap] cleared v16 Metal pipeline cache: %s\n", metal_cache_v16);
+        }
+        if (unlink(metal_cache_v18) == 0) {
+            fprintf(stderr, "[ios_bootstrap] cleared v18 Metal pipeline cache: %s\n", metal_cache_v18);
+        }
+        FILE *ms = fopen(metal_stamp, "w");
+        if (ms) {
+            fputs("v19_0_max_tbdr\n", ms);
+            fclose(ms);
+        }
+    }
+
     /* 6. Чтение UI-тумблеров и ручных overrides из ios_env.txt */
     apply_toggles_file(toggles_path);
-    apply_ios_env_file(env_path, pipe_cache, cfg_path, cfg_stamp);
+    apply_ios_env_file(env_path, pipe_cache, metal_cache_old, metal_cache_v16, metal_cache_v18, metal_cache_v19, cfg_path, cfg_stamp);
 
     setenv("XDG_CONFIG_HOME", user_dir, 1);
     setenv("XDG_DATA_HOME", user_dir, 1);

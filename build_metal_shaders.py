@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v13.6)."""
+"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v19 MAX-TBDR)."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import hashlib
@@ -94,11 +94,69 @@ def normalize_entry_point_buffers(msl: str, fn_name: str) -> tuple[str, dict]:
     return patched, info
 
 
-def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: Path | None = None) -> tuple[list[str], str, list[str], str]:
+def inject_invariant_position(msl: str) -> tuple[str, bool]:
+    """Marks vertex shader [[position]] output as [[position, invariant]] so depth-only
+    and color passes compute bit-identical depth values on Apple10 GPU (eliminates shadow Z-fighting)."""
+    if 'invariant' in msl and '[[position' in msl:
+        return msl, False
+    updated, n = re.subn(r'\[\[position\]\]', '[[position, invariant]]', msl)
+    return updated, (n > 0)
+
+
+_STRICT_PS_PAT = re.compile(
+    r'\[\[depth\(|depth2d|depthcube|sample_compare|as_type<|discard_fragment|'
+    r'\b(?:dfdx|dfdy|fwidth|isnan|isinf|floor|fract|ceil|round)\s*\(|'
+    r'\b(?:step|smoothstep)\s*\('
+)
+_CMP_OP_PAT = re.compile(r'(?:<=|>=|(?<!-)\s<\s|\s>\s)')
+
+
+def is_safe_fast_math_ps(msl: str, stem: str, mode: str, fast_mask: str) -> bool:
+    """Conservatively decides whether a fragment shader can safely use -ffast-math.
+    All VS, depth/shadow/alpha-test/derivative/float-compare PS stay strictly -fno-fast-math."""
+    if mode == 'off':
+        return False
+    if fast_mask:
+        # Bisect support: comma-separated hex prefixes or 'hash%N==K'
+        if fast_mask.startswith('mod:'):
+            parts = fast_mask.split(':')
+            if len(parts) == 3:
+                try:
+                    mod_n, mod_k = int(parts[1]), int(parts[2])
+                    h = int(hashlib.sha256(stem.encode()).hexdigest()[:8], 16)
+                    if (h % max(1, mod_n)) != mod_k:
+                        return False
+                except ValueError:
+                    pass
+        else:
+            prefixes = [x.strip().lower() for x in fast_mask.split(',') if x.strip()]
+            low = stem.lower()
+            if prefixes and not any(low.startswith(px) or px in low for px in prefixes):
+                return False
+    if mode == 'all':
+        return True
+    # 'safe' mode: reject anything touching depth, bit-casts, discard, derivatives, or float comparisons
+    if _STRICT_PS_PAT.search(msl):
+        return False
+    # Strip preprocessor & template brackets before checking float comparison ops
+    body_idx = msl.find('{')
+    body = msl[body_idx:] if body_idx >= 0 else msl
+    body_no_tpl = re.sub(r'[A-Za-z0-9_]+<[^>]+>', '', body)
+    if _CMP_OP_PAT.search(body_no_tpl):
+        return False
+    return True
+
+
+def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: Path | None = None):
     """Probes Xcode metal & spirv-cross capabilities for highest safe iOS 18 / A19 MSL optimization."""
     probe_src = work_dir / '_probe.metal'
     probe_air = work_dir / '_probe.air'
-    probe_src.write_text('#include <metal_stdlib>\nusing namespace metal;\nvertex float4 _p(uint v [[vertex_id]]) { return float4(float(v)); }\n', encoding='utf-8')
+    probe_src.write_text(
+        '#include <metal_stdlib>\nusing namespace metal;\n'
+        'struct _POut { float4 pos [[position, invariant]]; };\n'
+        'vertex _POut _p(uint v [[vertex_id]]) { _POut o; o.pos = float4(float(v)); return o; }\n',
+        encoding='utf-8',
+    )
 
     metal_ver = subprocess.run(
         ['xcrun', '-sdk', 'iphoneos', 'metal', '--version'],
@@ -106,21 +164,38 @@ def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: P
     ).stdout.strip()
     sc_help = subprocess.run([spirv_cross, '--help'], capture_output=True, text=True).stdout
 
-    # Pick newest MSL standard supported by both Xcode metal compiler & iOS 18.0 deployment target
     best_std = 'metal3.0'
     best_msl_ver = '30000'
+    supports_invariant = False
     for std_flag, msl_num in (('metal3.2', '30200'), ('metal3.1', '30100'), ('metal3.0', '30000')):
         r = subprocess.run(
             ['xcrun', '-sdk', 'iphoneos', 'metal', f'-std={std_flag}', '-mios-version-min=18.0',
-             '-O2', '-ffast-math', '-c', str(probe_src), '-o', str(probe_air)],
+             '-O2', '-c', str(probe_src), '-o', str(probe_air)],
             capture_output=True, text=True,
         )
         if r.returncode == 0:
             best_std = std_flag
             best_msl_ver = msl_num
+            supports_invariant = True
             break
 
-    # Probe -O3 and -fno-fast-math (strict IEEE depth/shadow precision prevents shadow acne/banding on Apple10)
+    if not supports_invariant:
+        probe_src.write_text(
+            '#include <metal_stdlib>\nusing namespace metal;\n'
+            'vertex float4 _p(uint v [[vertex_id]]) { return float4(float(v)); }\n',
+            encoding='utf-8',
+        )
+        for std_flag, msl_num in (('metal3.2', '30200'), ('metal3.1', '30100'), ('metal3.0', '30000')):
+            r = subprocess.run(
+                ['xcrun', '-sdk', 'iphoneos', 'metal', f'-std={std_flag}', '-mios-version-min=18.0',
+                 '-O2', '-c', str(probe_src), '-o', str(probe_air)],
+                capture_output=True, text=True,
+            )
+            if r.returncode == 0:
+                best_std = std_flag
+                best_msl_ver = msl_num
+                break
+
     opt_flag = '-O2'
     r_o3 = subprocess.run(
         ['xcrun', '-sdk', 'iphoneos', 'metal', f'-std={best_std}', '-mios-version-min=18.0',
@@ -130,36 +205,43 @@ def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: P
     if r_o3.returncode == 0:
         opt_flag = '-O3'
 
-    math_flags: list[str] = []
+    strict_math: list[str] = []
     r_nfm = subprocess.run(
         ['xcrun', '-sdk', 'iphoneos', 'metal', f'-std={best_std}', '-mios-version-min=18.0',
          opt_flag, '-fno-fast-math', '-c', str(probe_src), '-o', str(probe_air)],
         capture_output=True, text=True,
     )
     if r_nfm.returncode == 0:
-        math_flags.append('-fno-fast-math')
+        strict_math.append('-fno-fast-math')
+
+    fast_math: list[str] = []
+    r_fm = subprocess.run(
+        ['xcrun', '-sdk', 'iphoneos', 'metal', f'-std={best_std}', '-mios-version-min=18.0',
+         opt_flag, '-ffast-math', '-c', str(probe_src), '-o', str(probe_air)],
+        capture_output=True, text=True,
+    )
+    if r_fm.returncode == 0:
+        fast_math.append('-ffast-math')
 
     probe_src.unlink(missing_ok=True)
     probe_air.unlink(missing_ok=True)
 
-    metal_cmd = [
+    base_cmd = [
         'xcrun', '-sdk', 'iphoneos', 'metal',
         f'-std={best_std}',
         '-mios-version-min=18.0',
         opt_flag,
-        *math_flags,
         '-Wno-unused-variable',
     ]
+    metal_cmd_strict = [*base_cmd, *strict_math]
+    metal_cmd_fast = [*base_cmd, *fast_math] if fast_math else metal_cmd_strict
 
     extra_sc_flags: list[str] = []
-    # Native C arrays avoid spvUnsafeArray wrapper overhead & improve A19 register allocation
     if '--msl-force-native-arrays' in sc_help:
         extra_sc_flags.append('--msl-force-native-arrays')
-    # Hardware SIMD-group ops on Apple GPU when present in SPIR-V
     if '--msl-ios-use-simdgroup-functions' in sc_help:
         extra_sc_flags.append('--msl-ios-use-simdgroup-functions')
 
-    # Verify spirv-cross actually accepts best_msl_ver (older Homebrew spirv-cross may cap at 30100/30000)
     if sample_spv and sample_spv.is_file():
         candidates = [v for v in ('30200', '30100', '30000') if int(v) <= int(best_msl_ver)]
         for cand_ver in candidates:
@@ -172,12 +254,21 @@ def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: P
                 best_msl_ver = cand_ver
                 break
 
-    print(f'[METAL][OPT] Selected -std={best_std} (sc_msl={best_msl_ver}) {opt_flag} math={math_flags or ["strict-default"]} | sc_extra={extra_sc_flags}', flush=True)
-    return metal_cmd, best_msl_ver, extra_sc_flags, metal_ver
+    print(
+        f'[METAL][OPT] Selected -std={best_std} (sc_msl={best_msl_ver}) {opt_flag} '
+        f'invariant={int(supports_invariant)} strict={strict_math or ["default"]} '
+        f'fast={fast_math or ["default"]} | sc_extra={extra_sc_flags}',
+        flush=True,
+    )
+    return metal_cmd_strict, metal_cmd_fast, best_msl_ver, extra_sc_flags, metal_ver, supports_invariant
 
 
 def compile_one_shader(task):
-    spv_path, work_dir, spirv_cross, spirv_opt, metal_cmd, msl_ver, extra_sc_flags = task
+    (
+        spv_path, work_dir, spirv_cross, spirv_opt,
+        metal_cmd_strict, metal_cmd_fast, msl_ver, extra_sc_flags,
+        supports_invariant, fast_math_ps_mode, fast_mask, overrides_dir,
+    ) = task
     spv_path = Path(spv_path)
     work_dir = Path(work_dir)
     stem = spv_path.stem
@@ -190,61 +281,100 @@ def compile_one_shader(task):
     if stage not in ('vert', 'frag'):
         return (stem, stage, None, None, None)
 
-    def translate_and_compile(src_spv: Path):
-        cmd = [
-            spirv_cross,
-            str(src_spv),
-            '--msl',
-            '--msl-version', msl_ver,
-            '--msl-ios',
-            '--msl-argument-buffers',
-            '--msl-argument-buffer-tier', '2',
-            '--msl-device-argument-buffer', '0',
-            '--msl-device-argument-buffer', '1',
-            '--msl-device-argument-buffer', '2',
-            '--msl-device-argument-buffer', '3',
-            '--msl-force-active-argument-buffer-resources',
-            '--msl-decoration-binding',
-            *extra_sc_flags,
-            '--rename-entry-point', 'main', fn_name, stage,
-        ]
-        if stage == 'vert':
-            cmd.append('--flip-vert-y')
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0 and extra_sc_flags:
-            cmd_fb = [c for c in cmd if c not in extra_sc_flags]
-            res = subprocess.run(cmd_fb, capture_output=True, text=True)
-        if res.returncode != 0:
-            return None, None, f'spirv-cross failed: {res.stderr.strip()}'
-        try:
-            msl_s, inf = normalize_entry_point_buffers(res.stdout, fn_name)
-        except Exception as exc:
-            return None, None, f'normalize failed: {exc}'
+    # Check manual shader override in shader_overrides/
+    override_used = False
+    msl_override = None
+    if overrides_dir:
+        od = Path(overrides_dir)
+        for cand in (od / f'{fn_name}.metal', od / f'{stem}.metal'):
+            if cand.is_file():
+                msl_override = cand.read_text(encoding='utf-8')
+                override_used = True
+                break
+
+    def translate_and_compile(src_spv: Path, allow_fast_math: bool):
+        if override_used and msl_override is not None:
+            msl_s = msl_override
+            inf = {'sets': [], 'push_rewritten': False, 'aux_buffers': [], 'override': True}
+        else:
+            cmd = [
+                spirv_cross,
+                str(src_spv),
+                '--msl',
+                '--msl-version', msl_ver,
+                '--msl-ios',
+                '--msl-argument-buffers',
+                '--msl-argument-buffer-tier', '2',
+                '--msl-device-argument-buffer', '0',
+                '--msl-device-argument-buffer', '1',
+                '--msl-device-argument-buffer', '2',
+                '--msl-device-argument-buffer', '3',
+                '--msl-force-active-argument-buffer-resources',
+                '--msl-decoration-binding',
+                *extra_sc_flags,
+                '--rename-entry-point', 'main', fn_name, stage,
+            ]
+            if stage == 'vert':
+                cmd.append('--flip-vert-y')
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0 and extra_sc_flags:
+                cmd_fb = [c for c in cmd if c not in extra_sc_flags]
+                res = subprocess.run(cmd_fb, capture_output=True, text=True)
+            if res.returncode != 0:
+                return None, None, f'spirv-cross failed: {res.stderr.strip()}', False, False
+            try:
+                msl_s, inf = normalize_entry_point_buffers(res.stdout, fn_name)
+            except Exception as exc:
+                return None, None, f'normalize failed: {exc}', False, False
+
+        inv_applied = False
+        if stage == 'vert' and supports_invariant:
+            msl_s, inv_applied = inject_invariant_position(msl_s)
+
+        use_fast = False
+        if allow_fast_math and stage == 'frag' and not override_used:
+            use_fast = is_safe_fast_math_ps(msl_s, stem, fast_math_ps_mode, fast_mask)
+        elif override_used and stage == 'frag' and '/* FAST_MATH */' in msl_s:
+            use_fast = True
+
         msl_path.write_text(msl_s, encoding='utf-8')
+        chosen_cmd = metal_cmd_fast if use_fast else metal_cmd_strict
         mres = subprocess.run(
-            [*metal_cmd, '-c', str(msl_path), '-o', str(air_path)],
+            [*chosen_cmd, '-c', str(msl_path), '-o', str(air_path)],
             capture_output=True,
             text=True,
         )
+        if mres.returncode != 0 and inv_applied:
+            # Safety fallback if [[position, invariant]] fails on an unusual VS
+            msl_s = msl_s.replace('[[position, invariant]]', '[[position]]')
+            inv_applied = False
+            msl_path.write_text(msl_s, encoding='utf-8')
+            mres = subprocess.run(
+                [*chosen_cmd, '-c', str(msl_path), '-o', str(air_path)],
+                capture_output=True,
+                text=True,
+            )
         if mres.returncode != 0:
-            return None, inf, f'metal compile failed: {mres.stderr.strip()}'
-        return msl_s, inf, None
+            return None, inf, f'metal compile failed: {mres.stderr.strip()}', inv_applied, use_fast
+        return msl_s, inf, None, inv_applied, use_fast
 
+    # v16: spirv-opt -O is NEVER run on VS (and disabled globally unless explicitly requested via --enable-spirv-opt)
     spv_optimized = False
     msl_src = info = err_msg = None
-    if spirv_opt:
+    inv_applied = used_fast = False
+    if spirv_opt and stage == 'frag' and not override_used:
         opt_spv = work_dir / f'{fn_name}.opt.spv'
         r_opt = subprocess.run(
             [spirv_opt, '-O', str(spv_path), '-o', str(opt_spv)],
             capture_output=True, text=True,
         )
         if r_opt.returncode == 0 and opt_spv.is_file():
-            msl_src, info, err_msg = translate_and_compile(opt_spv)
+            msl_src, info, err_msg, inv_applied, used_fast = translate_and_compile(opt_spv, allow_fast_math=True)
             if err_msg is None:
                 spv_optimized = True
 
     if not spv_optimized:
-        msl_src, info, err_msg = translate_and_compile(spv_path)
+        msl_src, info, err_msg, inv_applied, used_fast = translate_and_compile(spv_path, allow_fast_math=True)
         if err_msg is not None:
             return (stem, stage, None, err_msg, info)
 
@@ -254,7 +384,17 @@ def compile_one_shader(task):
             sig_line = line.strip()
             break
     set_structs = re.findall(r'struct\s+spvDescriptorSet(?:Buffer)?\d+[\s\S]*?\};', msl_src)
-    return (stem, stage, str(air_path), None, {'info': info, 'sig': sig_line, 'structs': set_structs, 'opt': spv_optimized})
+    samples_cnt = msl_src.count('.sample(') + msl_src.count('.read(') if stage == 'frag' else 0
+    has_disc = ('discard_fragment(' in msl_src) if stage == 'frag' else False
+    f4_cnt = msl_src.count('float4 ') if stage == 'frag' else 0
+    return (
+        stem, stage, str(air_path), None,
+        {
+            'info': info, 'sig': sig_line, 'structs': set_structs,
+            'opt': spv_optimized, 'inv': inv_applied, 'fast': used_fast, 'ovr': override_used,
+            'samples': samples_cnt, 'disc': has_disc, 'f4': f4_cnt,
+        },
+    )
 
 
 def ensure_spirv_cross() -> str:
@@ -288,7 +428,6 @@ def pack_metalar(air_files: list[str], ar_path: Path):
 def link_metallib_from_archive(game_ar: Path, passes_air: Path, work_dir: Path, out_lib: Path):
     """Links precompiled game_shaders.metalar + freshly compiled naruto_passes.air into out_lib."""
     out_lib.parent.mkdir(parents=True, exist_ok=True)
-    # Try direct 2-input metallib link first; fall back to merging into a temp .metalar if needed
     rc = subprocess.run(
         ['xcrun', '-sdk', 'iphoneos', 'metallib', str(game_ar), str(passes_air), '-o', str(out_lib)],
         capture_output=True, text=True,
@@ -314,6 +453,12 @@ def main():
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--store', type=Path, default=None)
     parser.add_argument('--spirv-opt', type=Path, default=None)
+    parser.add_argument('--enable-spirv-opt', action='store_true',
+                        help='Opt-in spirv-opt -O on fragment shaders (OFF by default to prevent shadow flicker)')
+    parser.add_argument('--fast-math-ps', choices=('safe', 'off', 'all'), default='safe',
+                        help='Per-shader -ffast-math for fragment shaders: safe (pure-color PS only), off, all')
+    parser.add_argument('--overrides-dir', type=Path, default=None,
+                        help='Optional directory with manual shader_overrides/<name>.metal files')
     parser.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
     args = parser.parse_args()
 
@@ -332,65 +477,73 @@ def main():
     spirv_cross = ensure_spirv_cross()
     sc_ver = subprocess.run([spirv_cross, '--version'], capture_output=True, text=True).stdout.strip()
     spirv_opt_str = None
-    spv_opt_ver = 'none'
-    if args.spirv_opt and args.spirv_opt.is_file():
-        spirv_opt_str = str(args.spirv_opt)
-    elif shutil.which('spirv-opt'):
-        spirv_opt_str = shutil.which('spirv-opt')
-    if spirv_opt_str:
-        spv_opt_ver = subprocess.run([spirv_opt_str, '--version'], capture_output=True, text=True).stdout.strip()
-    print(f'[METAL] spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_str or "DISABLED"}', flush=True)
+    spv_opt_ver = 'disabled-v18'
+    if args.enable_spirv_opt:
+        if args.spirv_opt and args.spirv_opt.is_file():
+            spirv_opt_str = str(args.spirv_opt)
+        elif shutil.which('spirv-opt'):
+            spirv_opt_str = shutil.which('spirv-opt')
+        if spirv_opt_str:
+            spv_opt_ver = subprocess.run([spirv_opt_str, '--version'], capture_output=True, text=True).stdout.strip()
+    fast_mask = os.environ.get('NARUTO_FAST_MASK', '').strip()
+    overrides_dir = args.overrides_dir if (args.overrides_dir and args.overrides_dir.is_dir()) else None
+    print(
+        f'[METAL] v18 spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_str or "DISABLED (shadow-safe)"} '
+        f'| fast_math_ps={args.fast_math_ps} mask={fast_mask or "none"} overrides={overrides_dir or "none"}',
+        flush=True,
+    )
 
     spv_files = sorted(args.spv_dir.glob('*.spv')) if args.spv_dir.is_dir() else []
     sample_spv = spv_files[0] if spv_files else None
-    metal_cmd, msl_ver, extra_sc_flags, metal_ver = detect_metal_toolchain_flags(args.work, spirv_cross, sample_spv)
+    (
+        metal_cmd_strict, metal_cmd_fast, msl_ver, extra_sc_flags, metal_ver, supports_invariant,
+    ) = detect_metal_toolchain_flags(args.work, spirv_cross, sample_spv)
 
     script_bytes = Path(__file__).read_bytes()
     passes_bytes = args.passes_metal.read_bytes()
 
-    # Toolchain + script signature (invalidates game_shaders.metalar on Xcode / spirv-cross / script upgrade)
     h_tc = hashlib.sha256()
+    h_tc.update(b'v18_ultimate_shadow_safe_invariant')
     h_tc.update(script_bytes)
     h_tc.update(metal_ver.encode())
     h_tc.update(sc_ver.encode())
     h_tc.update(spv_opt_ver.encode())
-    h_tc.update(' '.join(metal_cmd).encode())
+    h_tc.update(' '.join(metal_cmd_strict).encode())
+    h_tc.update(' '.join(metal_cmd_fast).encode())
     h_tc.update(msl_ver.encode())
     h_tc.update(' '.join(extra_sc_flags).encode())
+    h_tc.update(f'inv={int(supports_invariant)}|fm={args.fast_math_ps}|mask={fast_mask}'.encode())
+    if overrides_dir:
+        for ov in sorted(overrides_dir.glob('*.metal')):
+            h_tc.update(ov.name.encode())
+            h_tc.update(ov.read_bytes())
     tc_sig = h_tc.hexdigest()[:16]
 
     passes_sig = hashlib.sha256(passes_bytes + tc_sig.encode()).hexdigest()[:16]
-
     game_ar_cache = (args.store / f'game_shaders-{tc_sig}.metalar') if args.store else None
 
-    # Fast path 1: no .spv files (reused CMake shader-store), relink fresh metal_passes.metal against cached .metalar!
+    # Fast path 1: reused CMake shader-store -> ONLY accept EXACT tc_sig match (never stale v15.1 spirv-opt archive!)
     if not spv_files:
-        use_ar = game_ar_cache if (game_ar_cache and game_ar_cache.is_file()) else None
-        if not use_ar and args.store and args.store.is_dir():
-            cands = sorted(args.store.glob('game_shaders-*.metalar'), key=lambda p: p.stat().st_mtime, reverse=True)
-            if cands:
-                use_ar = cands[0]
-                print(f'[METAL][WARN] Exact {game_ar_cache.name} missing (minor runner update); falling back to {use_ar.name}', flush=True)
-        if use_ar:
-            ar_key = use_ar.stem
+        if game_ar_cache and game_ar_cache.is_file():
+            ar_key = game_ar_cache.stem
             fast_cached_lib = args.store / f'NarutoShaders-{ar_key}-{passes_sig}.metallib'
             if fast_cached_lib.is_file():
                 args.out.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(fast_cached_lib, args.out)
                 print(f'[METAL][CACHE] Exact hit {fast_cached_lib.name} ({args.out.stat().st_size / 1024:.1f} KB)', flush=True)
                 return
-            print(f'[METAL][FAST-RELINK] Recompiling {args.passes_metal.name} against cached {use_ar.name}...', flush=True)
+            print(f'[METAL][FAST-RELINK] Recompiling {args.passes_metal.name} (-ffast-math) against exact {game_ar_cache.name}...', flush=True)
             passes_air = args.work / 'naruto_passes.air'
-            subprocess.run([*metal_cmd, '-c', str(args.passes_metal), '-o', str(passes_air)], check=True)
-            link_metallib_from_archive(use_ar, passes_air, args.work, args.out)
+            subprocess.run([*metal_cmd_fast, '-c', str(args.passes_metal), '-o', str(passes_air)], check=True)
+            link_metallib_from_archive(game_ar_cache, passes_air, args.work, args.out)
             shutil.copy2(args.out, fast_cached_lib)
             print(f'[METAL][OK] Fast-relinked {args.out} ({args.out.stat().st_size / 1024:.1f} KB)', flush=True)
             return
         raise SystemExit(
-            f'[METAL][FATAL] No .spv files in {args.spv_dir} and no cached game_shaders-*.metalar in {args.store}!'
+            f'[METAL][FATAL] No .spv files in {args.spv_dir} and exact {game_ar_cache} missing! '
+            f'Clear shader-store cache or bump cache key so fresh .spv files are generated.'
         )
 
-    # Full signature including all .spv + metal_passes.metal + toolchain
     h_spv = hashlib.sha256()
     h_spv.update(tc_sig.encode())
     for p in spv_files:
@@ -406,11 +559,11 @@ def main():
         print(f'[METAL][CACHE] Reused {cached.name} ({args.out.stat().st_size / 1024:.1f} KB)', flush=True)
         return
 
-    # 1. Compile native Metal pass shaders (metal_passes.metal)
+    # 1. Compile native Metal pass shaders (metal_passes.metal) with -ffast-math (100% safe hand-written half4 passes)
     passes_air = args.work / 'naruto_passes.air'
-    subprocess.run([*metal_cmd, '-c', str(args.passes_metal), '-o', str(passes_air)], check=True)
+    subprocess.run([*metal_cmd_fast, '-c', str(args.passes_metal), '-o', str(passes_air)], check=True)
 
-    # 2. Translate & compile all game shaders in parallel (or reuse game_ar_cache if game_sig matched)
+    # 2. Translate & compile all game shaders in parallel
     game_ar_work = args.work / 'game_shaders.metalar'
     game_ar_sig_file = (args.store / f'game_shaders-{tc_sig}.sig') if args.store else None
     if game_ar_cache and game_ar_cache.is_file() and game_ar_sig_file and game_ar_sig_file.is_file() \
@@ -419,13 +572,27 @@ def main():
         shutil.copy2(game_ar_cache, game_ar_work)
         game_count = -1
     else:
-        tasks = [(str(p), str(args.work), spirv_cross, spirv_opt_str, metal_cmd, msl_ver, extra_sc_flags) for p in spv_files]
+        tasks = [
+            (
+                str(p), str(args.work), spirv_cross, spirv_opt_str,
+                metal_cmd_strict, metal_cmd_fast, msl_ver, extra_sc_flags,
+                supports_invariant, args.fast_math_ps, fast_mask,
+                str(overrides_dir) if overrides_dir else None,
+            )
+            for p in spv_files
+        ]
         game_airs = []
         errors = []
         aux_hits = 0
         opt_hits = 0
+        inv_hits = 0
+        fast_hits = 0
+        ovr_hits = 0
+        vs_count = 0
+        ps_count = 0
         vs_samples = []
         ps_samples = []
+        heavy_ps = []
 
         with ProcessPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             futs = [pool.submit(compile_one_shader, t) for t in tasks]
@@ -435,9 +602,22 @@ def main():
                     errors.append(f'{stem} ({stage}): {err}')
                 elif air_path:
                     game_airs.append(air_path)
+                    if stage == 'vert':
+                        vs_count += 1
+                    elif stage == 'frag':
+                        ps_count += 1
+                        if meta:
+                            score = meta.get('samples', 0) * 10 + (25 if meta.get('disc') else 0) + meta.get('f4', 0)
+                            heavy_ps.append((score, stem, meta.get('samples', 0), meta.get('disc', False), meta.get('f4', 0), meta.get('fast', False)))
                     if meta:
                         if meta.get('opt'):
                             opt_hits += 1
+                        if meta.get('inv'):
+                            inv_hits += 1
+                        if meta.get('fast'):
+                            fast_hits += 1
+                        if meta.get('ovr'):
+                            ovr_hits += 1
                         if meta['info'].get('aux_buffers'):
                             aux_hits += 1
                         has_sets = bool(meta['info'].get('sets'))
@@ -469,7 +649,17 @@ def main():
             raise SystemExit(1)
 
         game_count = len(game_airs)
-        print(f'[METAL][SPIRV-OPT] Optimized {opt_hits}/{game_count} shaders with spirv-opt -O', flush=True)
+        print(
+            f'[METAL][V19] Compiled {game_count} shaders (VS={vs_count} invariant={inv_hits}, '
+            f'PS={ps_count} fastMath={fast_hits} strict={ps_count - fast_hits}, '
+            f'spirvOpt={opt_hits}, overrides={ovr_hits})',
+            flush=True,
+        )
+        if heavy_ps:
+            heavy_ps.sort(reverse=True)
+            print('[METAL][HEAVY_PS] Top 12 heaviest fragment shaders (score, stem, samples, discard, float4, fastMath):', flush=True)
+            for sc, st, smp, dsc, f4, fm in heavy_ps[:12]:
+                print(f'  score={sc:3d} {st} samples={smp} discard={int(dsc)} float4={f4} fast={int(fm)}', flush=True)
         pack_metalar(sorted(game_airs), game_ar_work)
         if game_ar_cache:
             game_ar_cache.parent.mkdir(parents=True, exist_ok=True)

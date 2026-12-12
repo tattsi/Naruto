@@ -189,8 +189,8 @@ def run_audit():
         if max_lines is not None and len(lines) > max_lines:
             out.append(f'... <truncated {len(lines) - max_lines} lines>')
 
-    # 1. Дерево файлов app/src/gpu и tools/native-renderer
-    for rel_dir in ('app/src/gpu', 'tools/native-renderer'):
+    # 1. Дерево файлов app/src/gpu, tools/native-renderer и sdk codegen (для v17)
+    for rel_dir in ('app/src/gpu', 'tools/native-renderer', 'sdk/include/rex/codegen', 'sdk/src/codegen'):
         base = PC / rel_dir
         out.append(f'\n===== TREE: {rel_dir} =====')
         if base.is_dir():
@@ -225,6 +225,26 @@ def run_audit():
         'tools/native-renderer/build-shader-cache.py',
     ):
         dump_file(f'PC {rel}', PC / rel)
+
+    # 4. Расширенный аудит для v17: app/src/gpu/d3d/*, sdk codegen ppc_context/barriers
+    d3d_dir = PC / 'app/src/gpu/d3d'
+    if d3d_dir.is_dir():
+        for p in sorted(d3d_dir.rglob('*')):
+            if p.is_file() and p.suffix in ('.h', '.hpp', '.cpp', '.cc'):
+                dump_file(f'D3D {p.relative_to(d3d_dir).as_posix()}', p, max_lines=350)
+    for rel in (
+        'sdk/include/rex/runtime/guest/context.h',
+        'sdk/include/rex/codegen/ppc_context.h',
+        'sdk/include/rex/ppc/context.h',
+        'sdk/src/runtime/guest/memory.cpp',
+    ):
+        if (PC / rel).is_file():
+            dump_file(f'SDK {rel}', PC / rel, max_lines=300)
+    for p in sorted((SDK / 'include').rglob('*context*.h')) if (SDK / 'include').is_dir() else []:
+        dump_file(f'SDK_CTX {p.relative_to(SDK).as_posix()}', p, max_lines=260)
+    for p in sorted((SDK / 'include').rglob('*ppc*.h')) if (SDK / 'include').is_dir() else []:
+        if 'context' not in p.name:
+            dump_file(f'SDK_PPC {p.relative_to(SDK).as_posix()}', p, max_lines=220)
 
     AUDIT_OUT.write_text('\n'.join(out) + '\n', encoding='utf-8')
     print(f'[AUDIT] Written {AUDIT_OUT} ({AUDIT_OUT.stat().st_size / 1024:.1f} KB)', flush=True)
@@ -461,7 +481,14 @@ def build_metal_shader_library(jobs: int, spirv_opt: Path | None = None) -> Path
     out_lib = BUILD / 'app-ios/NarutoShaders.metallib'
     store_dir = BUILD / 'shader-store'
     store_dir.mkdir(parents=True, exist_ok=True)
-    extra_opt = ['--spirv-opt', spirv_opt] if (spirv_opt and spirv_opt.is_file()) else []
+    extra_args = []
+    if ENV.get('NARUTO_ENABLE_SPIRV_OPT', '').strip() == '1' and spirv_opt and spirv_opt.is_file():
+        extra_args.extend(['--enable-spirv-opt', '--spirv-opt', spirv_opt])
+    overrides_dir = ROOT / 'shader_overrides'
+    if overrides_dir.is_dir():
+        extra_args.extend(['--overrides-dir', overrides_dir])
+    fast_ps = ENV.get('NARUTO_FAST_MATH_PS', 'safe').strip() or 'safe'
+    extra_args.extend(['--fast-math-ps', fast_ps])
     run(
         'python3', script,
         '--spv-dir', spv_dir,
@@ -469,7 +496,7 @@ def build_metal_shader_library(jobs: int, spirv_opt: Path | None = None) -> Path
         '--out', out_lib,
         '--work', BUILD / 'metal-shaders-work',
         '--store', store_dir,
-        *extra_opt,
+        *extra_args,
         '--jobs', str(jobs),
     )
     return out_lib
@@ -751,7 +778,7 @@ def main():
     elif pgo_state == 'use' and pgo_profdata:
         opt_c += f' -fprofile-instr-use={pgo_profdata} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date'
     perf_define = ' -DNARUTO_IOS_PERF_STUB=1' if perf_off else ''
-    opt_cxx = f'{opt_c} -fvisibility-inlines-hidden -DSPDLOG_ACTIVE_LEVEL=4{perf_define}'
+    opt_cxx = f'{opt_c} -fvisibility-inlines-hidden -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE -DSPDLOG_ACTIVE_LEVEL=4{perf_define}'
     print(f'[A19 OPT] REXGLUE_ENABLE_PERF_COUNTERS={"OFF (zero-overhead stub)" if perf_off else "ON (fallback)"}', flush=True)
     sdk_ios_install = BUILD / 'sdk-ios-install'
     ios_flags = [
@@ -777,7 +804,7 @@ def main():
     h_sdk = hashlib.sha256()
     h_sdk.update((ROOT / 'ios_patcher.py').read_bytes())
     h_sdk.update(best_cpu.encode())
-    h_sdk.update(b'perf_v15_1_ultra_metal')
+    h_sdk.update(b'perf_v19_0_max_tbdr_metal')
     h_sdk.update(pgo_tag.encode())
     h_sdk.update(b'fast_dev' if args.fast_dev else (b'full_lto' if use_full_lto else b'thin_lto'))
     h_sdk.update(b'perf_off' if perf_off else b'perf_on')

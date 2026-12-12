@@ -31,7 +31,7 @@ static void vpadSetLiveToggle(const char* sym, int val) {
     if (auto fn = reinterpret_cast<SetFn>(dlsym(RTLD_DEFAULT, sym))) fn(val);
 }
 
-constexpr int kVPadConfigVersion = 12;
+constexpr int kVPadConfigVersion = 13;
 
 enum VPadControlId {
     VPAD_CTL_LSTICK = 0,
@@ -110,8 +110,8 @@ struct VPadProfile {
     bool dynamicRightStick = false;
     bool autoCenterStick = true;
     bool hapticsEnabled = true;
-    bool cameraSwipeEnabled = true;
-    CGFloat cameraSensitivity = 1.50;
+    bool cameraSwipeEnabled = false;
+    CGFloat cameraSensitivity = 2.20;
     CGFloat masterOpacity = 0.72;
     CGFloat stickDeadzone = 0.07;
     VPadItemConfig items[VPAD_CTL_COUNT];
@@ -197,7 +197,7 @@ static VPadItemConfig defaultItemFor(int idx) {
     VPadItemConfig c{};
     c.scale = 1.0;
     c.itemAlpha = 1.0;
-    c.hidden = (idx == VPAD_CTL_L3 || idx == VPAD_CTL_R3); // Hide rarely used L3/R3 by default (toggle in EDIT)
+    c.hidden = (idx == VPAD_CTL_L3 || idx == VPAD_CTL_R3 || idx == VPAD_CTL_DPAD); // Hide L3/R3/D-Pad by default (toggle in EDIT)
     c.locked = false;
     c.toggleMode = (idx == VPAD_CTL_LT); // LT hybrid tap/hold for effortless 2-thumb Jutsu seals
     c.shape = defaultShapeFor(idx);
@@ -213,7 +213,7 @@ static VPadItemConfig defaultItemFor(int idx) {
         case VPAD_CTL_LB:     c.nx = 0.076; c.ny = 0.355; c.scale = 1.00; break;
         case VPAD_CTL_LT:     c.nx = 0.180; c.ny = 0.355; c.scale = 1.00; break;
         case VPAD_CTL_LSTICK: c.nx = 0.104; c.ny = 0.735; c.scale = 1.00; break;
-        case VPAD_CTL_DPAD:   c.nx = 0.248; c.ny = 0.725; c.scale = 1.00; break;
+        case VPAD_CTL_DPAD:   c.nx = 0.275; c.ny = 0.725; c.scale = 1.00; break;
 
         case VPAD_CTL_RT:     c.nx = 0.815; c.ny = 0.320; c.scale = 1.00; break;
         case VPAD_CTL_RB:     c.nx = 0.918; c.ny = 0.320; c.scale = 1.00; break;
@@ -243,8 +243,8 @@ static void resetProfileLocked() {
     p.dynamicRightStick = false;
     p.autoCenterStick = true;
     p.hapticsEnabled = true;
-    p.cameraSwipeEnabled = true;
-    p.cameraSensitivity = 1.50;
+    p.cameraSwipeEnabled = false;
+    p.cameraSensitivity = 2.20;
     p.masterOpacity = 0.72;
     p.stickDeadzone = 0.07;
     for (int i = 0; i < VPAD_CTL_COUNT; ++i) {
@@ -390,7 +390,7 @@ static void parseProfileDictLocked(NSDictionary* dict) {
     if ([dict[@"cameraSwipeEnabled"] respondsToSelector:@selector(boolValue)])
         p.cameraSwipeEnabled = [dict[@"cameraSwipeEnabled"] boolValue];
     if ([dict[@"cameraSensitivity"] respondsToSelector:@selector(doubleValue)])
-        p.cameraSensitivity = std::clamp((CGFloat)[dict[@"cameraSensitivity"] doubleValue], (CGFloat)0.5, (CGFloat)3.5);
+        p.cameraSensitivity = std::clamp((CGFloat)[dict[@"cameraSensitivity"] doubleValue], (CGFloat)0.5, (CGFloat)4.5);
     if ([dict[@"masterOpacity"] respondsToSelector:@selector(doubleValue)])
         p.masterOpacity = std::clamp((CGFloat)[dict[@"masterOpacity"] doubleValue], (CGFloat)0.15, (CGFloat)1.0);
     if ([dict[@"stickDeadzone"] respondsToSelector:@selector(doubleValue)])
@@ -1077,24 +1077,24 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 
     float mag = std::hypot(dx, dy);
     if (mag > 0.25f) {
-        float userSens = 1.50f;
+        float userSens = 2.20f;
         {
             VPadLockGuard lock(g_vpadMtx);
             userSens = static_cast<float>(activeProfileLocked().cameraSensitivity);
         }
-        // Compensate Xbox 360 right-stick deadzone (~0.26) so slow & fast swipes both respond crisply.
-        constexpr float kGameDeadzoneFloor = 0.28f;
-        constexpr float kBaseGain = 0.115f;
+        // Compensate Xbox 360 right-stick deadzone (~0.26) with responsive 2.1x higher gain.
+        constexpr float kGameDeadzoneFloor = 0.30f;
+        constexpr float kBaseGain = 0.240f;
         float scaled = std::clamp(mag * kBaseGain * userSens, 0.0f, 1.0f);
         float outMag = kGameDeadzoneFloor + (1.0f - kGameDeadzoneFloor) * scaled;
         float targetX = (dx / mag) * outMag;
         float targetY = (dy / mag) * outMag;
-        _outX = _outX * 0.22f + targetX * 0.78f;
-        _outY = _outY * 0.22f + targetY * 0.78f;
+        _outX = _outX * 0.18f + targetX * 0.82f;
+        _outY = _outY * 0.18f + targetY * 0.82f;
     } else {
-        // Finger resting still on screen: stop cleanly within 1 frame.
-        _outX *= 0.25f;
-        _outY *= 0.25f;
+        // Finger resting still on screen: smooth brief decay then stop cleanly.
+        _outX *= 0.40f;
+        _outY *= 0.40f;
         if (std::hypot(_outX, _outY) < 0.22f) {
             _outX = 0.0f;
             _outY = 0.0f;
@@ -2144,7 +2144,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     self.auxSliderLbl.text = @"Sens"; self.auxSliderLbl.textColor = [UIColor cyanColor];
     self.auxSliderLbl.font = [UIFont boldSystemFontOfSize:10];
     self.deadzoneSlider = [[UISlider alloc] initWithFrame:CGRectMake(406, 72, 82, 30)];
-    self.deadzoneSlider.minimumValue = 0.6f; self.deadzoneSlider.maximumValue = 3.2f;
+    self.deadzoneSlider.minimumValue = 0.6f; self.deadzoneSlider.maximumValue = 4.5f;
     [self.deadzoneSlider addTarget:self action:@selector(onDeadzoneChanged:) forControlEvents:UIControlEventValueChanged];
 
     UIButton* saveBtn = [self makePill:@"Save & Exit" frame:CGRectMake(496, 74, 116, 28)
@@ -2283,7 +2283,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         self.auxSliderLbl.text = @"Sens";
         self.auxSliderLbl.textColor = [UIColor cyanColor];
         self.deadzoneSlider.minimumValue = 0.6f;
-        self.deadzoneSlider.maximumValue = 3.2f;
+        self.deadzoneSlider.maximumValue = 4.5f;
         self.deadzoneSlider.value = (float)p.cameraSensitivity;
     } else {
         self.auxSliderLbl.text = @"DZ";
@@ -2531,7 +2531,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         VPadLockGuard lock(g_vpadMtx);
         VPadProfile& p = activeProfileLocked();
         if (p.cameraSwipeEnabled) {
-            p.cameraSensitivity = std::clamp((CGFloat)sender.value, (CGFloat)0.6, (CGFloat)3.2);
+            p.cameraSensitivity = std::clamp((CGFloat)sender.value, (CGFloat)0.6, (CGFloat)4.5);
         } else {
             p.stickDeadzone = std::clamp((CGFloat)sender.value, (CGFloat)0.0, (CGFloat)0.35);
         }

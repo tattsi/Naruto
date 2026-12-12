@@ -533,6 +533,11 @@ static void narutoIOSResumeAudioSequenced(void) {
                     session, setCatSel, catName, &err);
             }
             err = nil;
+            SEL setDurSel = NSSelectorFromString(@"setPreferredIOBufferDuration:error:");
+            if ([session respondsToSelector:setDurSel]) {
+                ((BOOL (*)(id, SEL, double, NSError**))objc_msgSend)(session, setDurSel, 0.025, &err);
+            }
+            err = nil;
             SEL setActiveSel = NSSelectorFromString(@"setActive:error:");
             if ([session respondsToSelector:setActiveSel]) {
                 ((BOOL (*)(id, SEL, BOOL, NSError**))objc_msgSend)(session, setActiveSel, YES, &err);
@@ -1565,7 +1570,7 @@ def patch_plume(pc: Path, plume: Path):
             '\n#endif\n'
         )
 
-    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V25')
+    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V26')
 
 
 def patch_volk_ios(plume: Path):
@@ -5540,7 +5545,7 @@ def patch_ios_native_settings(pc: Path):
 
 
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v15.1 ULTRA METAL 3 + SPIRV-OPT + LAZY-AFBC + IMP-CACHE + SMART-CONST + HYBRID-RING-TEX + MID-KICK + 60HZ + PGO-READY + VPAD12 + CLEAN-MENU)...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v19.0 MAX-TBDR METAL 3 + INLINE-MSAA + LAZY-STENCIL + ZERO-OBJC-BIND + E1/F1 + DISPLAYLINK-48HZ + SHADOW-30HZ + AUX-0.75X + PGO + VPAD13)...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)

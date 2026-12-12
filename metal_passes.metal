@@ -170,3 +170,7 @@ fragment half4 naruto_ui_ps(
 {
     return tex.sample(smp, in.uv) * in.color;
 }
+
+fragment half4 naruto_diag_null_ps() {
+    return half4(0.5h, 0.5h, 0.5h, 1.0h);
+}
