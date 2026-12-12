@@ -1,4 +1,4 @@
-// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v19.0 MAX-TBDR METAL 3).
+// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v20.2 AUDITED-SPIRV-FP16 METAL 3).
 // Self-contained, ARC-enabled, zero CAMetalLayer swizzle, zero background timer when FPS is OFF.
 // Synchronized with backend_metal.mm (SETTINGS -> DISPLAY & EDIT -> A19 GFX) via ios_toggles.cfg.
 #import <Foundation/Foundation.h>
@@ -255,7 +255,8 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
             NSString* t = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
             if (t.length == 0) continue;
             if ([t hasPrefix:@"WIDE="] || [t hasPrefix:@"FPS="] || [t hasPrefix:@"MTL_HUD="] ||
-                [t hasPrefix:@"MTL_HUD_ENABLED="] || [t hasPrefix:@"NARUTO_IOS_FPS_HUD="]) {
+                [t hasPrefix:@"MTL_HUD_ENABLED="] || [t hasPrefix:@"NARUTO_IOS_FPS_HUD="] ||
+                [t hasPrefix:@"NARUTO_IOS_METALFX="]) {
                 continue;
             }
             [kept addObject:t];
@@ -264,6 +265,7 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
     [kept addObject:[NSString stringWithFormat:@"WIDE=%d", self.wideMode]];
     [kept addObject:[NSString stringWithFormat:@"FPS=%d", self.fpsEnabled ? 1 : 0]];
     [kept addObject:[NSString stringWithFormat:@"MTL_HUD=%d", self.mtlHudEnabled ? 1 : 0]];
+    [kept addObject:[NSString stringWithFormat:@"NARUTO_IOS_METALFX=%d", self.fxMode]];
     NSString* body = [[kept componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
     [body writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }

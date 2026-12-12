@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v19 MAX-TBDR)."""
+"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v20.0 FAST-MATH + FP16)."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import hashlib
@@ -103,21 +103,26 @@ def inject_invariant_position(msl: str) -> tuple[str, bool]:
     return updated, (n > 0)
 
 
-_STRICT_PS_PAT = re.compile(
-    r'\[\[depth\(|depth2d|depthcube|sample_compare|as_type<|discard_fragment|'
-    r'\b(?:dfdx|dfdy|fwidth|isnan|isinf|floor|fract|ceil|round)\s*\(|'
-    r'\b(?:step|smoothstep)\s*\('
+# v20.0: Only genuinely depth/NaN-sensitive PS stay -fno-fast-math.
+# Previously in v19, rejecting discard_fragment, floor, fract, as_type<, and any '<' / '>'
+# forced 1809/1809 PS (100%) to strict math. All VS still stay strictly -fno-fast-math + invariant!
+_STRICT_DEPTH_PS_PAT = re.compile(
+    r'\[\[depth\(|depth2d|depthcube|sample_compare|\b(?:isnan|isinf)\s*\('
 )
-_CMP_OP_PAT = re.compile(r'(?:<=|>=|(?<!-)\s<\s|\s>\s)')
+_ULTRA_STRICT_PS_PAT = re.compile(
+    r'\[\[depth\(|depth2d|depthcube|sample_compare|as_type<|discard_fragment|'
+    r'\b(?:dfdx|dfdy|fwidth|isnan|isinf|floor|fract|ceil|round|step|smoothstep)\s*\('
+)
 
 
 def is_safe_fast_math_ps(msl: str, stem: str, mode: str, fast_mask: str) -> bool:
-    """Conservatively decides whether a fragment shader can safely use -ffast-math.
-    All VS, depth/shadow/alpha-test/derivative/float-compare PS stay strictly -fno-fast-math."""
+    """Decides whether a fragment shader uses -ffast-math.
+    All VS stay strictly -fno-fast-math.
+    In 'safe' mode (v20 default): all color PS without depth output / depth samplers / isnan / isinf
+    use -ffast-math (~95%+ of PS, unlocking FMA fusion & fast rcp/rsqrt on Apple10 GPU)."""
     if mode == 'off':
         return False
     if fast_mask:
-        # Bisect support: comma-separated hex prefixes or 'hash%N==K'
         if fast_mask.startswith('mod:'):
             parts = fast_mask.split(':')
             if len(parts) == 3:
@@ -135,16 +140,278 @@ def is_safe_fast_math_ps(msl: str, stem: str, mode: str, fast_mask: str) -> bool
                 return False
     if mode == 'all':
         return True
-    # 'safe' mode: reject anything touching depth, bit-casts, discard, derivatives, or float comparisons
-    if _STRICT_PS_PAT.search(msl):
-        return False
-    # Strip preprocessor & template brackets before checking float comparison ops
-    body_idx = msl.find('{')
-    body = msl[body_idx:] if body_idx >= 0 else msl
-    body_no_tpl = re.sub(r'[A-Za-z0-9_]+<[^>]+>', '', body)
-    if _CMP_OP_PAT.search(body_no_tpl):
-        return False
-    return True
+    if mode == 'strict':
+        return not bool(_ULTRA_STRICT_PS_PAT.search(msl))
+    # 'safe' (v20 default): protect depth-writing / depth-comparing / NaN-testing PS
+    return not bool(_STRICT_DEPTH_PS_PAT.search(msl))
+
+
+# SPIR-V opcodes for exact SSA-graph RelaxedPrecision (FP16) injection
+_OP_EXT_INST = 12
+_OP_TYPE_FLOAT = 22
+_OP_TYPE_VECTOR = 23
+_OP_TYPE_POINTER = 32
+_OP_VARIABLE = 59
+_OP_LOAD = 61
+_OP_STORE = 62
+_OP_ACCESS_CHAIN = 65
+_OP_IN_BOUNDS_ACCESS_CHAIN = 66
+_OP_DECORATE = 71
+_OP_VECTOR_SHUFFLE = 79
+_OP_COMPOSITE_CONSTRUCT = 80
+_OP_COMPOSITE_EXTRACT = 81
+_OP_COMPOSITE_INSERT = 82
+_OP_IMAGE_SAMPLE_IMPLICIT_LOD = 87
+_OP_IMAGE_SAMPLE_EXPLICIT_LOD = 88
+_OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD = 89
+_OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD = 90
+_OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD = 91
+_OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD = 92
+_OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD = 93
+_OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD = 94
+_OP_IMAGE_FETCH = 95
+_OP_IMAGE_GATHER = 96
+_OP_IMAGE_DREF_GATHER = 97
+_OP_IMAGE_READ = 98
+_OP_CONVERT_F_TO_U = 109
+_OP_CONVERT_F_TO_S = 110
+_OP_BITCAST = 124
+_OP_FNEGATE = 127
+_OP_FADD = 129
+_OP_FSUB = 131
+_OP_FMUL = 133
+_OP_FDIV = 136
+_OP_FREM = 140
+_OP_FMOD = 141
+_OP_VECTOR_TIMES_SCALAR = 142
+_OP_DOT = 148
+_OP_SELECT = 169
+_OP_DPDX = 207
+_OP_DPDY = 208
+_OP_FWIDTH = 209
+_OP_DPDX_FINE = 210
+_OP_DPDY_FINE = 211
+_OP_FWIDTH_FINE = 212
+_OP_DPDX_COARSE = 213
+_OP_DPDY_COARSE = 214
+_OP_FWIDTH_COARSE = 215
+_OP_PHI = 245
+
+_PRE_TYPE_OPS = {
+    17, 10, 11, 14, 15, 16, 331,
+    7, 4, 3, 2, 5, 6, 330,
+    71, 72, 73, 74, 75,
+}
+_ARITH_PROMOTABLE_OPS = {
+    _OP_FNEGATE, _OP_FADD, _OP_FSUB, _OP_FMUL, _OP_FDIV, _OP_FREM, _OP_FMOD,
+    _OP_VECTOR_TIMES_SCALAR, _OP_DOT, _OP_SELECT, _OP_PHI,
+    _OP_VECTOR_SHUFFLE, _OP_COMPOSITE_CONSTRUCT, _OP_COMPOSITE_EXTRACT, _OP_COMPOSITE_INSERT,
+}
+_IMAGE_COLOR_SAMPLE_OPS = {
+    _OP_IMAGE_SAMPLE_IMPLICIT_LOD, _OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+    _OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD, _OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD,
+    _OP_IMAGE_FETCH, _OP_IMAGE_READ,
+}
+_IMAGE_DREF_OPS = {
+    _OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD, _OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+    _OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD, _OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD,
+    _OP_IMAGE_DREF_GATHER,
+}
+_DERIV_OPS = {
+    _OP_DPDX, _OP_DPDY, _OP_FWIDTH,
+    _OP_DPDX_FINE, _OP_DPDY_FINE, _OP_FWIDTH_FINE,
+    _OP_DPDX_COARSE, _OP_DPDY_COARSE, _OP_FWIDTH_COARSE,
+}
+
+
+def inject_spirv_relaxed_precision(spv_bytes: bytes, tier: str = 'full') -> tuple[bytes, int]:
+    """Injects SPIR-V OpDecorate %id RelaxedPrecision into the SSA graph before spirv-cross --msl.
+    - Keeps ALL UV coordinates, LOD/bias/grad, shadow Dref, screen derivatives, bitcasts,
+      address math, FragDepth, and [[stage_in]] inputs in exact FP32.
+    - Decorates remaining color/lighting/fog/toon float32 ALU + image samples + color outputs
+      so spirv-cross natively generates 100% type-safe MSL half/half2/half3/half4 with 'h' literals."""
+    if len(spv_bytes) < 20 or (len(spv_bytes) & 3) != 0:
+        return spv_bytes, 0
+    words = list(struct.unpack(f'<{len(spv_bytes) // 4}I', spv_bytes))
+    if words[0] != 0x07230203:
+        return spv_bytes, 0
+
+    n = len(words)
+    float32_types: set[int] = set()
+    vec_float32_types: set[int] = set()
+    ptr_to_float_out: set[int] = set()
+    ptr_to_float_fn: set[int] = set()
+    already_relaxed: set[int] = set()
+    builtin_vars: set[int] = set()
+    frag_depth_vars: set[int] = set()
+    output_color_vars: set[int] = set()
+    func_float_vars: set[int] = set()
+
+    res_type_of: dict[int, int] = {}
+    op_of: dict[int, int] = {}
+    deps_of: dict[int, list[int]] = {}
+    keep_fp32: set[int] = set()
+
+    insert_pos = 5
+    seen_post_annot = False
+
+    at = 5
+    while at < n:
+        w = words[at]
+        wc = w >> 16
+        op = w & 0xFFFF
+        if wc == 0 or at + wc > n:
+            return spv_bytes, 0
+        if not seen_post_annot:
+            if op in _PRE_TYPE_OPS:
+                insert_pos = at + wc
+            else:
+                seen_post_annot = True
+
+        if op == _OP_DECORATE and wc >= 3:
+            tid, dec = words[at + 1], words[at + 2]
+            if dec == 0:
+                already_relaxed.add(tid)
+            elif dec == 11 and wc >= 4:
+                builtin_vars.add(tid)
+                if words[at + 3] == 22:  # BuiltIn FragDepth
+                    frag_depth_vars.add(tid)
+        elif op == _OP_TYPE_FLOAT and wc >= 3 and words[at + 2] == 32:
+            float32_types.add(words[at + 1])
+        elif op == _OP_TYPE_VECTOR and wc >= 4:
+            if words[at + 2] in float32_types:
+                vec_float32_types.add(words[at + 1])
+        elif op == _OP_TYPE_POINTER and wc >= 4:
+            sc, elem_ty = words[at + 2], words[at + 3]
+            if elem_ty in vec_float32_types and sc == 3:  # Vector color Output only (keep scalar R32Float depth FP32)
+                ptr_to_float_out.add(words[at + 1])
+            elif (elem_ty in float32_types or elem_ty in vec_float32_types) and sc == 7:  # Function
+                ptr_to_float_fn.add(words[at + 1])
+        elif op == _OP_VARIABLE and wc >= 4:
+            ty, rid, sc = words[at + 1], words[at + 2], words[at + 3]
+            if sc == 3 and ty in ptr_to_float_out and rid not in builtin_vars:
+                output_color_vars.add(rid)
+            elif sc == 7 and ty in ptr_to_float_fn:
+                func_float_vars.add(rid)
+            elif sc == 1:  # Input ([[stage_in]] must stay float4 to match VS)
+                keep_fp32.add(rid)
+        elif op == _OP_STORE and wc >= 3:
+            ptr_id, val_id = words[at + 1], words[at + 2]
+            if ptr_id in frag_depth_vars:
+                keep_fp32.add(val_id)
+            else:
+                deps_of.setdefault(ptr_id, []).append(val_id)
+        elif op in _IMAGE_COLOR_SAMPLE_OPS or op in _IMAGE_DREF_OPS or op == _OP_IMAGE_GATHER:
+            if wc >= 5:
+                ty, rid = words[at + 1], words[at + 2]
+                res_type_of[rid] = ty
+                op_of[rid] = op
+                keep_fp32.add(words[at + 4])  # Coordinate
+                for k in range(5, wc):
+                    if op in _IMAGE_COLOR_SAMPLE_OPS and k == 5:
+                        continue  # ImageOperands bitmask
+                    if op in _IMAGE_DREF_OPS and k == 6:
+                        continue  # ImageOperands bitmask
+                    keep_fp32.add(words[at + k])
+                if op in _IMAGE_DREF_OPS or op == _OP_IMAGE_GATHER:
+                    keep_fp32.add(rid)
+        elif op in _DERIV_OPS and wc >= 4:
+            keep_fp32.add(words[at + 2])
+            keep_fp32.add(words[at + 3])
+        elif op in (_OP_CONVERT_F_TO_U, _OP_CONVERT_F_TO_S, _OP_BITCAST) and wc >= 4:
+            keep_fp32.add(words[at + 2])
+            keep_fp32.add(words[at + 3])
+        elif op in (_OP_ACCESS_CHAIN, _OP_IN_BOUNDS_ACCESS_CHAIN) and wc >= 4:
+            keep_fp32.add(words[at + 2])
+            keep_fp32.add(words[at + 3])  # Keep base pointer consistent in FP32
+            for k in range(4, wc):
+                keep_fp32.add(words[at + k])
+        elif op == _OP_LOAD and wc >= 4:
+            ty, rid, ptr = words[at + 1], words[at + 2], words[at + 3]
+            res_type_of[rid] = ty
+            op_of[rid] = op
+            deps_of.setdefault(rid, []).append(ptr)
+            if ptr not in func_float_vars:
+                keep_fp32.add(rid)
+        elif op == _OP_EXT_INST and wc >= 5:
+            ty, rid, ext_op = words[at + 1], words[at + 2], words[at + 4]
+            res_type_of[rid] = ty
+            op_of[rid] = op
+            deps_of.setdefault(rid, []).extend(words[at + 5:at + wc])
+            if ext_op in (35, 51, 73, 74, 75, 76):  # Modf / Frexp / InterpolateAt*
+                keep_fp32.add(rid)
+        elif op in _ARITH_PROMOTABLE_OPS and wc >= 4:
+            ty, rid = words[at + 1], words[at + 2]
+            res_type_of[rid] = ty
+            op_of[rid] = op
+            if op == _OP_VECTOR_SHUFFLE and wc >= 5:
+                deps_of.setdefault(rid, []).extend([words[at + 3], words[at + 4]])
+            elif op == _OP_COMPOSITE_EXTRACT and wc >= 4:
+                deps_of.setdefault(rid, []).append(words[at + 3])
+            elif op == _OP_COMPOSITE_INSERT and wc >= 5:
+                deps_of.setdefault(rid, []).extend([words[at + 3], words[at + 4]])
+            elif op == _OP_PHI:
+                for k in range(3, wc, 2):
+                    deps_of.setdefault(rid, []).append(words[at + k])
+            else:
+                deps_of.setdefault(rid, []).extend(words[at + 3:at + wc])
+        at += wc
+
+    if frag_depth_vars:
+        return spv_bytes, 0
+
+    all_f32 = float32_types | vec_float32_types
+    stack = list(keep_fp32)
+    while stack:
+        cur = stack.pop()
+        for dep in deps_of.get(cur, ()):
+            if dep not in keep_fp32:
+                keep_fp32.add(dep)
+                stack.append(dep)
+
+    to_decorate: list[int] = []
+    color_samples_dec = 0
+    if tier == 'full':
+        for vid in sorted(func_float_vars):
+            if vid not in keep_fp32 and vid not in already_relaxed:
+                to_decorate.append(vid)
+    for rid, ty in sorted(res_type_of.items()):
+        if ty not in all_f32 or rid in keep_fp32 or rid in already_relaxed:
+            continue
+        op = op_of.get(rid, 0)
+        if tier == 'tex_out':
+            if op in _IMAGE_COLOR_SAMPLE_OPS:
+                to_decorate.append(rid)
+                color_samples_dec += 1
+        else:
+            if op in _ARITH_PROMOTABLE_OPS or op in _IMAGE_COLOR_SAMPLE_OPS or op == _OP_EXT_INST or op == _OP_LOAD:
+                to_decorate.append(rid)
+                if op in _IMAGE_COLOR_SAMPLE_OPS:
+                    color_samples_dec += 1
+    if tier == 'tex_out' and color_samples_dec == 0:
+        return spv_bytes, 0
+    for vid in sorted(output_color_vars):
+        if vid not in keep_fp32 and vid not in already_relaxed:
+            to_decorate.append(vid)
+
+    if not to_decorate:
+        return spv_bytes, 0
+
+    dec_words: list[int] = []
+    dec_hdr = (3 << 16) | _OP_DECORATE
+    for tid in to_decorate:
+        dec_words.extend((dec_hdr, tid, 0))
+    out_words = words[:insert_pos] + dec_words + words[insert_pos:]
+    return struct.pack(f'<{len(out_words)}I', *out_words), len(to_decorate)
+
+
+def upgrade_msl_textures_to_half(msl: str) -> tuple[str, bool]:
+    """Upgrades texture2d<float> & texturecube<float> -> half for Apple10 2x hardware sample rate."""
+    if _STRICT_DEPTH_PS_PAT.search(msl):
+        return msl, False
+    out, n1 = re.subn(r'\btexture2d<\s*float\s*>', 'texture2d<half>', msl)
+    out, n2 = re.subn(r'\btexturecube<\s*float\s*>', 'texturecube<half>', out)
+    return out, (n1 + n2) > 0
 
 
 def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: Path | None = None):
@@ -267,7 +534,7 @@ def compile_one_shader(task):
     (
         spv_path, work_dir, spirv_cross, spirv_opt,
         metal_cmd_strict, metal_cmd_fast, msl_ver, extra_sc_flags,
-        supports_invariant, fast_math_ps_mode, fast_mask, overrides_dir,
+        supports_invariant, fast_math_ps_mode, fast_mask, fp16_ps_mode, overrides_dir,
     ) = task
     spv_path = Path(spv_path)
     work_dir = Path(work_dir)
@@ -281,7 +548,6 @@ def compile_one_shader(task):
     if stage not in ('vert', 'frag'):
         return (stem, stage, None, None, None)
 
-    # Check manual shader override in shader_overrides/
     override_used = False
     msl_override = None
     if overrides_dir:
@@ -321,11 +587,11 @@ def compile_one_shader(task):
                 cmd_fb = [c for c in cmd if c not in extra_sc_flags]
                 res = subprocess.run(cmd_fb, capture_output=True, text=True)
             if res.returncode != 0:
-                return None, None, f'spirv-cross failed: {res.stderr.strip()}', False, False
+                return None, None, f'spirv-cross failed: {res.stderr.strip()}', False, False, 0
             try:
                 msl_s, inf = normalize_entry_point_buffers(res.stdout, fn_name)
             except Exception as exc:
-                return None, None, f'normalize failed: {exc}', False, False
+                return None, None, f'normalize failed: {exc}', False, False, 0
 
         inv_applied = False
         if stage == 'vert' and supports_invariant:
@@ -337,15 +603,69 @@ def compile_one_shader(task):
         elif override_used and stage == 'frag' and '/* FAST_MATH */' in msl_s:
             use_fast = True
 
-        msl_path.write_text(msl_s, encoding='utf-8')
         chosen_cmd = metal_cmd_fast if use_fast else metal_cmd_strict
+        fp16_tier = 0  # 0=FP32, 1=Tex+Out FP16, 2=Full UV-safe ALU FP16
+
+        # v20.2: Compiler-grade SPIR-V RelaxedPrecision -> native spirv-cross FP16 (half/half4)
+        # Cascade: Tier-2+ (SPIR-V full ALU FP16 + texture<half>) -> Tier-2 (SPIR-V full ALU FP16)
+        #       -> Tier-1 (SPIR-V tex+out FP16 + texture<half>) -> FP32 (100% zero-failure guarantee)
+        if stage == 'frag' and not override_used and fp16_ps_mode != 'off' and not _STRICT_DEPTH_PS_PAT.search(msl_s):
+            f4_c = msl_s.count('float4 ')
+            smp_c = msl_s.count('.sample(') + msl_s.count('.read(')
+            want_full = (fp16_ps_mode == 'all') or (fp16_ps_mode == 'heavy' and f4_c >= 40 and smp_c >= 3) or (fp16_ps_mode == 'medium' and f4_c >= 24 and smp_c >= 2)
+            want_tex = (fp16_ps_mode in ('all', 'medium')) or (fp16_ps_mode == 'heavy' and f4_c >= 18 and smp_c >= 1)
+
+            def _try_spirv_fp16_tier(tier_kind: str, tier_code: int):
+                raw_spv_b = src_spv.read_bytes()
+                dec_spv_b, dec_n = inject_spirv_relaxed_precision(raw_spv_b, tier=tier_kind)
+                if dec_n < (6 if tier_kind == 'full' else 1):
+                    return None
+                tmp_spv = work_dir / f'{fn_name}_{tier_kind}.spv'
+                tmp_spv.write_bytes(dec_spv_b)
+                sc_cmd = [
+                    spirv_cross, str(tmp_spv), '--msl', '--msl-version', msl_ver, '--msl-ios',
+                    '--msl-argument-buffers', '--msl-argument-buffer-tier', '2',
+                    '--msl-device-argument-buffer', '0', '--msl-device-argument-buffer', '1',
+                    '--msl-device-argument-buffer', '2', '--msl-device-argument-buffer', '3',
+                    '--msl-force-active-argument-buffer-resources', '--msl-decoration-binding',
+                    *extra_sc_flags, '--rename-entry-point', 'main', fn_name, stage,
+                ]
+                sc_r = subprocess.run(sc_cmd, capture_output=True, text=True)
+                if sc_r.returncode != 0 and extra_sc_flags:
+                    sc_r = subprocess.run([c for c in sc_cmd if c not in extra_sc_flags], capture_output=True, text=True)
+                tmp_spv.unlink(missing_ok=True)
+                if sc_r.returncode != 0:
+                    return None
+                try:
+                    msl_rp, inf_rp = normalize_entry_point_buffers(sc_r.stdout, fn_name)
+                except Exception:
+                    return None
+                if 'half' not in msl_rp:
+                    return None
+                # Keep bindless spvDescriptorSet0 as texture2d<float> (Metal Spec requires float for R32Float/RGBA32Float)
+                # while SPIR-V RelaxedPrecision runs all color/lighting ALU & registers in native Apple10 FP16 (half4)!
+                msl_path.write_text(msl_rp, encoding='utf-8')
+                mr = subprocess.run([*chosen_cmd, '-c', str(msl_path), '-o', str(air_path)], capture_output=True, text=True)
+                if mr.returncode == 0:
+                    return (msl_rp, inf_rp, None, inv_applied, use_fast, tier_code)
+                return None
+
+            if want_full:
+                hit2 = _try_spirv_fp16_tier('full', 2)
+                if hit2 is not None:
+                    return hit2
+            if want_tex:
+                hit1 = _try_spirv_fp16_tier('tex_out', 1)
+                if hit1 is not None:
+                    return hit1
+
+        msl_path.write_text(msl_s, encoding='utf-8')
         mres = subprocess.run(
             [*chosen_cmd, '-c', str(msl_path), '-o', str(air_path)],
             capture_output=True,
             text=True,
         )
         if mres.returncode != 0 and inv_applied:
-            # Safety fallback if [[position, invariant]] fails on an unusual VS
             msl_s = msl_s.replace('[[position, invariant]]', '[[position]]')
             inv_applied = False
             msl_path.write_text(msl_s, encoding='utf-8')
@@ -355,13 +675,13 @@ def compile_one_shader(task):
                 text=True,
             )
         if mres.returncode != 0:
-            return None, inf, f'metal compile failed: {mres.stderr.strip()}', inv_applied, use_fast
-        return msl_s, inf, None, inv_applied, use_fast
+            return None, inf, f'metal compile failed: {mres.stderr.strip()}', inv_applied, use_fast, 0
+        return msl_s, inf, None, inv_applied, use_fast, fp16_tier
 
-    # v16: spirv-opt -O is NEVER run on VS (and disabled globally unless explicitly requested via --enable-spirv-opt)
     spv_optimized = False
     msl_src = info = err_msg = None
     inv_applied = used_fast = False
+    fp16_tier = 0
     if spirv_opt and stage == 'frag' and not override_used:
         opt_spv = work_dir / f'{fn_name}.opt.spv'
         r_opt = subprocess.run(
@@ -369,12 +689,12 @@ def compile_one_shader(task):
             capture_output=True, text=True,
         )
         if r_opt.returncode == 0 and opt_spv.is_file():
-            msl_src, info, err_msg, inv_applied, used_fast = translate_and_compile(opt_spv, allow_fast_math=True)
+            msl_src, info, err_msg, inv_applied, used_fast, fp16_tier = translate_and_compile(opt_spv, allow_fast_math=True)
             if err_msg is None:
                 spv_optimized = True
 
     if not spv_optimized:
-        msl_src, info, err_msg, inv_applied, used_fast = translate_and_compile(spv_path, allow_fast_math=True)
+        msl_src, info, err_msg, inv_applied, used_fast, fp16_tier = translate_and_compile(spv_path, allow_fast_math=True)
         if err_msg is not None:
             return (stem, stage, None, err_msg, info)
 
@@ -387,12 +707,13 @@ def compile_one_shader(task):
     samples_cnt = msl_src.count('.sample(') + msl_src.count('.read(') if stage == 'frag' else 0
     has_disc = ('discard_fragment(' in msl_src) if stage == 'frag' else False
     f4_cnt = msl_src.count('float4 ') if stage == 'frag' else 0
+    h4_cnt = msl_src.count('half4 ') if stage == 'frag' else 0
     return (
         stem, stage, str(air_path), None,
         {
             'info': info, 'sig': sig_line, 'structs': set_structs,
             'opt': spv_optimized, 'inv': inv_applied, 'fast': used_fast, 'ovr': override_used,
-            'samples': samples_cnt, 'disc': has_disc, 'f4': f4_cnt,
+            'fp16': fp16_tier, 'samples': samples_cnt, 'disc': has_disc, 'f4': f4_cnt, 'h4': h4_cnt,
         },
     )
 
@@ -455,8 +776,10 @@ def main():
     parser.add_argument('--spirv-opt', type=Path, default=None)
     parser.add_argument('--enable-spirv-opt', action='store_true',
                         help='Opt-in spirv-opt -O on fragment shaders (OFF by default to prevent shadow flicker)')
-    parser.add_argument('--fast-math-ps', choices=('safe', 'off', 'all'), default='safe',
-                        help='Per-shader -ffast-math for fragment shaders: safe (pure-color PS only), off, all')
+    parser.add_argument('--fast-math-ps', choices=('safe', 'strict', 'off', 'all'), default='safe',
+                        help='Per-shader -ffast-math for fragment shaders: safe (all non-depth color PS), strict, off, all')
+    parser.add_argument('--fp16-ps', choices=('heavy', 'medium', 'all', 'off'), default='heavy',
+                        help='UV-safe FP16 promotion for heavy color fragment shaders (default: heavy)')
     parser.add_argument('--overrides-dir', type=Path, default=None,
                         help='Optional directory with manual shader_overrides/<name>.metal files')
     parser.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
@@ -477,7 +800,7 @@ def main():
     spirv_cross = ensure_spirv_cross()
     sc_ver = subprocess.run([spirv_cross, '--version'], capture_output=True, text=True).stdout.strip()
     spirv_opt_str = None
-    spv_opt_ver = 'disabled-v18'
+    spv_opt_ver = 'disabled-v20'
     if args.enable_spirv_opt:
         if args.spirv_opt and args.spirv_opt.is_file():
             spirv_opt_str = str(args.spirv_opt)
@@ -488,8 +811,8 @@ def main():
     fast_mask = os.environ.get('NARUTO_FAST_MASK', '').strip()
     overrides_dir = args.overrides_dir if (args.overrides_dir and args.overrides_dir.is_dir()) else None
     print(
-        f'[METAL] v18 spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_str or "DISABLED (shadow-safe)"} '
-        f'| fast_math_ps={args.fast_math_ps} mask={fast_mask or "none"} overrides={overrides_dir or "none"}',
+        f'[METAL] v20.2 spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_str or "DISABLED"} '
+        f'| fast_math_ps={args.fast_math_ps} fp16_ps={args.fp16_ps} mask={fast_mask or "none"} overrides={overrides_dir or "none"}',
         flush=True,
     )
 
@@ -503,7 +826,7 @@ def main():
     passes_bytes = args.passes_metal.read_bytes()
 
     h_tc = hashlib.sha256()
-    h_tc.update(b'v18_ultimate_shadow_safe_invariant')
+    h_tc.update(b'v20_2_spirv_relaxed_fp16_heavy_invariant')
     h_tc.update(script_bytes)
     h_tc.update(metal_ver.encode())
     h_tc.update(sc_ver.encode())
@@ -512,7 +835,7 @@ def main():
     h_tc.update(' '.join(metal_cmd_fast).encode())
     h_tc.update(msl_ver.encode())
     h_tc.update(' '.join(extra_sc_flags).encode())
-    h_tc.update(f'inv={int(supports_invariant)}|fm={args.fast_math_ps}|mask={fast_mask}'.encode())
+    h_tc.update(f'inv={int(supports_invariant)}|fm={args.fast_math_ps}|fp16={args.fp16_ps}|mask={fast_mask}'.encode())
     if overrides_dir:
         for ov in sorted(overrides_dir.glob('*.metal')):
             h_tc.update(ov.name.encode())
@@ -522,7 +845,6 @@ def main():
     passes_sig = hashlib.sha256(passes_bytes + tc_sig.encode()).hexdigest()[:16]
     game_ar_cache = (args.store / f'game_shaders-{tc_sig}.metalar') if args.store else None
 
-    # Fast path 1: reused CMake shader-store -> ONLY accept EXACT tc_sig match (never stale v15.1 spirv-opt archive!)
     if not spv_files:
         if game_ar_cache and game_ar_cache.is_file():
             ar_key = game_ar_cache.stem
@@ -559,11 +881,9 @@ def main():
         print(f'[METAL][CACHE] Reused {cached.name} ({args.out.stat().st_size / 1024:.1f} KB)', flush=True)
         return
 
-    # 1. Compile native Metal pass shaders (metal_passes.metal) with -ffast-math (100% safe hand-written half4 passes)
     passes_air = args.work / 'naruto_passes.air'
     subprocess.run([*metal_cmd_fast, '-c', str(args.passes_metal), '-o', str(passes_air)], check=True)
 
-    # 2. Translate & compile all game shaders in parallel
     game_ar_work = args.work / 'game_shaders.metalar'
     game_ar_sig_file = (args.store / f'game_shaders-{tc_sig}.sig') if args.store else None
     if game_ar_cache and game_ar_cache.is_file() and game_ar_sig_file and game_ar_sig_file.is_file() \
@@ -576,7 +896,7 @@ def main():
             (
                 str(p), str(args.work), spirv_cross, spirv_opt_str,
                 metal_cmd_strict, metal_cmd_fast, msl_ver, extra_sc_flags,
-                supports_invariant, args.fast_math_ps, fast_mask,
+                supports_invariant, args.fast_math_ps, fast_mask, args.fp16_ps,
                 str(overrides_dir) if overrides_dir else None,
             )
             for p in spv_files
@@ -587,6 +907,8 @@ def main():
         opt_hits = 0
         inv_hits = 0
         fast_hits = 0
+        fp16_full_hits = 0
+        fp16_tex_hits = 0
         ovr_hits = 0
         vs_count = 0
         ps_count = 0
@@ -607,8 +929,12 @@ def main():
                     elif stage == 'frag':
                         ps_count += 1
                         if meta:
-                            score = meta.get('samples', 0) * 10 + (25 if meta.get('disc') else 0) + meta.get('f4', 0)
-                            heavy_ps.append((score, stem, meta.get('samples', 0), meta.get('disc', False), meta.get('f4', 0), meta.get('fast', False)))
+                            tot_v4 = meta.get('f4', 0) + meta.get('h4', 0)
+                            score = meta.get('samples', 0) * 10 + (25 if meta.get('disc') else 0) + tot_v4
+                            heavy_ps.append((
+                                score, stem, meta.get('samples', 0), meta.get('disc', False),
+                                meta.get('f4', 0), meta.get('h4', 0), meta.get('fast', False), meta.get('fp16', 0),
+                            ))
                     if meta:
                         if meta.get('opt'):
                             opt_hits += 1
@@ -616,6 +942,10 @@ def main():
                             inv_hits += 1
                         if meta.get('fast'):
                             fast_hits += 1
+                        if meta.get('fp16') == 2:
+                            fp16_full_hits += 1
+                        elif meta.get('fp16') == 1:
+                            fp16_tex_hits += 1
                         if meta.get('ovr'):
                             ovr_hits += 1
                         if meta['info'].get('aux_buffers'):
@@ -650,16 +980,17 @@ def main():
 
         game_count = len(game_airs)
         print(
-            f'[METAL][V19] Compiled {game_count} shaders (VS={vs_count} invariant={inv_hits}, '
+            f'[METAL][V20] Compiled {game_count} shaders (VS={vs_count} invariant={inv_hits}, '
             f'PS={ps_count} fastMath={fast_hits} strict={ps_count - fast_hits}, '
+            f'fp16Full={fp16_full_hits} fp16TexOut={fp16_tex_hits}, '
             f'spirvOpt={opt_hits}, overrides={ovr_hits})',
             flush=True,
         )
         if heavy_ps:
             heavy_ps.sort(reverse=True)
-            print('[METAL][HEAVY_PS] Top 12 heaviest fragment shaders (score, stem, samples, discard, float4, fastMath):', flush=True)
-            for sc, st, smp, dsc, f4, fm in heavy_ps[:12]:
-                print(f'  score={sc:3d} {st} samples={smp} discard={int(dsc)} float4={f4} fast={int(fm)}', flush=True)
+            print('[METAL][HEAVY_PS] Top 12 heaviest fragment shaders:', flush=True)
+            for sc, st, smp, dsc, f4, h4, fm, fp in heavy_ps[:12]:
+                print(f'  score={sc:3d} {st} samples={smp} discard={int(dsc)} float4={f4} half4={h4} fast={int(fm)} fp16Tier={fp}', flush=True)
         pack_metalar(sorted(game_airs), game_ar_work)
         if game_ar_cache:
             game_ar_cache.parent.mkdir(parents=True, exist_ok=True)
@@ -667,7 +998,6 @@ def main():
             if game_ar_sig_file:
                 game_ar_sig_file.write_text(game_sig)
 
-    # 3. Link game_shaders.metalar + naruto_passes.air into NarutoShaders.metallib
     link_metallib_from_archive(game_ar_work, passes_air, args.work, args.out)
     label = f'{game_count} game + 1 pass' if game_count >= 0 else 'cached game + fresh pass'
     print(f'[METAL][OK] Built {args.out} ({label}, {args.out.stat().st_size / 1024:.1f} KB)', flush=True)

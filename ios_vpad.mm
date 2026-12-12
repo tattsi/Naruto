@@ -18,6 +18,7 @@
 #include <time.h>
 #include <dlfcn.h>
 #include <type_traits>
+#import <objc/message.h>
 
 namespace {
 
@@ -111,7 +112,7 @@ struct VPadProfile {
     bool autoCenterStick = true;
     bool hapticsEnabled = true;
     bool cameraSwipeEnabled = false;
-    CGFloat cameraSensitivity = 2.20;
+    CGFloat cameraSensitivity = 2.60;
     CGFloat masterOpacity = 0.72;
     CGFloat stickDeadzone = 0.07;
     VPadItemConfig items[VPAD_CTL_COUNT];
@@ -244,7 +245,7 @@ static void resetProfileLocked() {
     p.autoCenterStick = true;
     p.hapticsEnabled = true;
     p.cameraSwipeEnabled = false;
-    p.cameraSensitivity = 2.20;
+    p.cameraSensitivity = 2.60;
     p.masterOpacity = 0.72;
     p.stickDeadzone = 0.07;
     for (int i = 0; i < VPAD_CTL_COUNT; ++i) {
@@ -390,7 +391,7 @@ static void parseProfileDictLocked(NSDictionary* dict) {
     if ([dict[@"cameraSwipeEnabled"] respondsToSelector:@selector(boolValue)])
         p.cameraSwipeEnabled = [dict[@"cameraSwipeEnabled"] boolValue];
     if ([dict[@"cameraSensitivity"] respondsToSelector:@selector(doubleValue)])
-        p.cameraSensitivity = std::clamp((CGFloat)[dict[@"cameraSensitivity"] doubleValue], (CGFloat)0.5, (CGFloat)4.5);
+        p.cameraSensitivity = std::clamp((CGFloat)[dict[@"cameraSensitivity"] doubleValue], (CGFloat)0.6, (CGFloat)6.0);
     if ([dict[@"masterOpacity"] respondsToSelector:@selector(doubleValue)])
         p.masterOpacity = std::clamp((CGFloat)[dict[@"masterOpacity"] doubleValue], (CGFloat)0.15, (CGFloat)1.0);
     if ([dict[@"stickDeadzone"] respondsToSelector:@selector(doubleValue)])
@@ -865,9 +866,46 @@ static void narutoVpadPauseAllSdlAudio(bool pause) {
 
 } // namespace
 
+static void narutoVpadConfigureAudioSessionOnce(void) {
+    static std::atomic<bool> configured{false};
+    if (configured.exchange(true, std::memory_order_acq_rel)) return;
+    Class avCls = NSClassFromString(@"AVAudioSession");
+    SEL sharedSel = NSSelectorFromString(@"sharedInstance");
+    if (!avCls || ![avCls respondsToSelector:sharedSel]) return;
+    id session = ((id (*)(id, SEL))objc_msgSend)(avCls, sharedSel);
+    if (!session) return;
+    const char* catEnv = std::getenv("SDL_AUDIO_CATEGORY");
+    NSString* catName = (catEnv && std::strcmp(catEnv, "playback") == 0)
+        ? @"AVAudioSessionCategoryPlayback"
+        : @"AVAudioSessionCategorySoloAmbient";
+    NSError* err = nil;
+    SEL setCatSel = NSSelectorFromString(@"setCategory:error:");
+    if ([session respondsToSelector:setCatSel]) {
+        ((BOOL (*)(id, SEL, NSString*, NSError**))objc_msgSend)(session, setCatSel, catName, &err);
+    }
+    err = nil;
+    SEL setRateSel = NSSelectorFromString(@"setPreferredSampleRate:error:");
+    if ([session respondsToSelector:setRateSel]) {
+        ((BOOL (*)(id, SEL, double, NSError**))objc_msgSend)(session, setRateSel, 48000.0, &err);
+    }
+    err = nil;
+    SEL setDurSel = NSSelectorFromString(@"setPreferredIOBufferDuration:error:");
+    if ([session respondsToSelector:setDurSel]) {
+        // Exact 1024 / 48000 = 21.333ms phase-lock with SDL_AUDIO_DEVICE_SAMPLE_FRAMES=1024
+        ((BOOL (*)(id, SEL, double, NSError**))objc_msgSend)(session, setDurSel, 1024.0 / 48000.0, &err);
+    }
+    fprintf(stderr, "[ios_audio] Pre-configured AVAudioSession 48000Hz / 1024f (21.3ms)\n");
+}
+
+extern "C" __attribute__((visibility("default"), used))
+void naruto_ios_prepare_audio_session(void) {
+    narutoVpadConfigureAudioSessionOnce();
+}
+
 extern "C" __attribute__((visibility("default"), used))
 void naruto_ios_register_sdl_audio_dev(uint32_t devId) {
     if (devId == 0) return;
+    narutoVpadConfigureAudioSessionOnce();
     SDL_AudioDeviceID id = static_cast<SDL_AudioDeviceID>(devId);
     bool shouldPauseNow = false;
     pthread_mutex_lock(&g_sdlAudioMtx);
@@ -913,7 +951,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 @end
 
 @interface NarutoVPadPassThroughView : UIView
-@property (nonatomic, copy) void (^onTouchActivity)(void);
 @end
 
 @implementation NarutoVPadPassThroughView
@@ -930,10 +967,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         if (sub.hidden || sub.alpha < 0.01 || !sub.userInteractionEnabled) continue;
         CGPoint local = [self convertPoint:point toView:sub];
         UIView* hit = [sub hitTest:local withEvent:event];
-        if (hit) {
-            if (self.onTouchActivity) self.onTouchActivity();
-            return hit;
-        }
+        if (hit) return hit;
     }
     return nil;
 }
@@ -992,8 +1026,11 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     CGPoint _lastPt;
     NSTimer* _tickTimer;
     CFTimeInterval _lastTickTime;
+    CFTimeInterval _lastMoveTime;
     float _accDx;
     float _accDy;
+    float _carryX;
+    float _carryY;
     float _outX;
     float _outY;
 }
@@ -1021,8 +1058,11 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     _camTouch = nil;
     _accDx = 0.0f;
     _accDy = 0.0f;
+    _carryX = 0.0f;
+    _carryY = 0.0f;
     _outX = 0.0f;
     _outY = 0.0f;
+    _lastMoveTime = 0.0;
     if (_tickTimer) {
         [_tickTimer invalidate];
         _tickTimer = nil;
@@ -1039,9 +1079,14 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     _lastPt = [t locationInView:self];
     _accDx = 0.0f;
     _accDy = 0.0f;
+    _carryX = 0.0f;
+    _carryY = 0.0f;
     _outX = 0.0f;
     _outY = 0.0f;
+    vpadSetAxis(2, 0.0f);
+    vpadSetAxis(3, 0.0f);
     _lastTickTime = CACurrentMediaTime();
+    _lastMoveTime = _lastTickTime;
     if (!_tickTimer) {
         _tickTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
                                                       target:self
@@ -1055,47 +1100,88 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     (void)event;
     if (!_camTouch || ![touches containsObject:_camTouch]) return;
     CGPoint cur = [_camTouch locationInView:self];
-    _accDx += static_cast<float>(cur.x - _lastPt.x);
-    _accDy += static_cast<float>(cur.y - _lastPt.y);
+    float ddx = static_cast<float>(cur.x - _lastPt.x);
+    float ddy = static_cast<float>(cur.y - _lastPt.y);
+    _accDx += ddx;
+    _accDy += ddy;
     _lastPt = cur;
+    if (std::hypot(ddx, ddy) > 0.12f) {
+        _lastMoveTime = CACurrentMediaTime();
+        if (_outX == 0.0f && _outY == 0.0f && std::hypot(_accDx, _accDy) > 0.40f) {
+            [self onCameraTick:nil];
+        }
+    }
 }
 - (void)onCameraTick:(NSTimer*)timer {
     (void)timer;
-    if (!_camTouch) {
-        [self resetCameraPad];
-        return;
-    }
     CFTimeInterval now = CACurrentMediaTime();
     float dt = static_cast<float>(now - _lastTickTime);
     _lastTickTime = now;
     float normDt = std::clamp(dt, 0.004f, 0.050f) * 60.0f;  // 1.0 at 60Hz
 
+    if (!_camTouch) {
+        float cMag = std::hypot(_carryX, _carryY);
+        if (cMag > 0.25f) {
+            float consume = std::min(cMag, normDt);
+            float outMag = std::clamp(0.40f + 0.60f * std::min(cMag, 1.0f), 0.0f, 1.0f);
+            _outX = (_carryX / cMag) * outMag;
+            _outY = (_carryY / cMag) * outMag;
+            float rem = std::max(0.0f, cMag - consume);
+            _carryX = (_carryX / cMag) * rem;
+            _carryY = (_carryY / cMag) * rem;
+            vpadSetAxis(2, std::clamp(_outX, -1.0f, 1.0f));
+            vpadSetAxis(3, std::clamp(_outY, -1.0f, 1.0f));
+            return;
+        }
+        [self resetCameraPad];
+        return;
+    }
+
     float dx = _accDx / normDt;
-    float dy = (_accDy * 0.85f) / normDt;
+    float dy = (_accDy * 0.88f) / normDt;
     _accDx = 0.0f;
     _accDy = 0.0f;
 
     float mag = std::hypot(dx, dy);
-    if (mag > 0.25f) {
-        float userSens = 2.20f;
+    if (mag > 0.16f) {
+        float userSens = 2.60f;
         {
             VPadLockGuard lock(g_vpadMtx);
             userSens = static_cast<float>(activeProfileLocked().cameraSensitivity);
         }
-        // Compensate Xbox 360 right-stick deadzone (~0.26) with responsive 2.1x higher gain.
-        constexpr float kGameDeadzoneFloor = 0.30f;
-        constexpr float kBaseGain = 0.240f;
-        float scaled = std::clamp(mag * kBaseGain * userSens, 0.0f, 1.0f);
-        float outMag = kGameDeadzoneFloor + (1.0f - kGameDeadzoneFloor) * scaled;
-        float targetX = (dx / mag) * outMag;
-        float targetY = (dy / mag) * outMag;
-        _outX = _outX * 0.18f + targetX * 0.82f;
-        _outY = _outY * 0.18f + targetY * 0.82f;
-    } else {
-        // Finger resting still on screen: smooth brief decay then stop cleanly.
-        _outX *= 0.40f;
-        _outY *= 0.40f;
-        if (std::hypot(_outX, _outY) < 0.22f) {
+        // v20.2 Proportional Curve + Bounded Flick Carryover (<= 108ms):
+        // Smooth slow drags + wide fast flicks that stop immediately on touch-down or rest
+        constexpr float kGameDeadzoneFloor = 0.34f;
+        constexpr float kBaseGain = 0.16f;
+        float raw = mag * kBaseGain * userSens;
+        float linear = std::clamp(raw, 0.0f, 1.0f);
+        float curved = std::pow(linear, 0.75f);
+        float outMag = kGameDeadzoneFloor + (1.0f - kGameDeadzoneFloor) * curved;
+        float dirX = dx / mag;
+        float dirY = dy / mag;
+        if (raw > 1.0f) {
+            float excess = (raw - 1.0f) * normDt * 0.65f;
+            _carryX += dirX * excess;
+            _carryY += dirY * excess;
+            float cm = std::hypot(_carryX, _carryY);
+            if (cm > 6.5f) {
+                _carryX = (_carryX / cm) * 6.5f;
+                _carryY = (_carryY / cm) * 6.5f;
+            }
+        } else {
+            _carryX *= 0.5f;
+            _carryY *= 0.5f;
+        }
+        float targetX = dirX * outMag;
+        float targetY = dirY * outMag;
+        _outX = _outX * 0.12f + targetX * 0.88f;
+        _outY = _outY * 0.12f + targetY * 0.88f;
+    } else if ((now - _lastMoveTime) > 0.032) {
+        _carryX = 0.0f;
+        _carryY = 0.0f;
+        _outX *= 0.42f;
+        _outY *= 0.42f;
+        if (std::hypot(_outX, _outY) < 0.24f) {
             _outX = 0.0f;
             _outY = 0.0f;
         }
@@ -1106,11 +1192,18 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     (void)event;
     if (_camTouch && [touches containsObject:_camTouch]) {
-        [self resetCameraPad];
+        _camTouch = nil;
+        CFTimeInterval now = CACurrentMediaTime();
+        if ((now - _lastMoveTime) > 0.045 || std::hypot(_carryX, _carryY) < 0.35f) {
+            [self resetCameraPad];
+        }
     }
 }
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    [self touchesEnded:touches withEvent:event];
+    (void)event;
+    if (_camTouch && [touches containsObject:_camTouch]) {
+        [self resetCameraPad];
+    }
 }
 @end
 
@@ -1918,8 +2011,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 @implementation NarutoVPadStudioController {
     UIView* _views[VPAD_CTL_COUNT];
     CGSize _baseSizes[VPAD_CTL_COUNT];
-    dispatch_block_t _idleDimBlock;
-    BOOL _isDimmed;
 }
 
 + (instancetype)shared {
@@ -2021,11 +2112,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     self.containerView = [[NarutoVPadPassThroughView alloc] initWithFrame:initFrame];
     self.containerView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.containerView.backgroundColor = [UIColor clearColor];
-    __weak typeof(self) weakActivitySelf = self;
-    self.containerView.onTouchActivity = ^{
-        __strong typeof(self) s = weakActivitySelf;
-        if (s) [s noteUserTouchActivity];
-    };
 
     self.cameraPadView = [[NarutoCameraPadView alloc] initWithFrame:initFrame];
     self.cameraPadView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -2144,7 +2230,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     self.auxSliderLbl.text = @"Sens"; self.auxSliderLbl.textColor = [UIColor cyanColor];
     self.auxSliderLbl.font = [UIFont boldSystemFontOfSize:10];
     self.deadzoneSlider = [[UISlider alloc] initWithFrame:CGRectMake(406, 72, 82, 30)];
-    self.deadzoneSlider.minimumValue = 0.6f; self.deadzoneSlider.maximumValue = 4.5f;
+    self.deadzoneSlider.minimumValue = 0.6f; self.deadzoneSlider.maximumValue = 6.0f;
     [self.deadzoneSlider addTarget:self action:@selector(onDeadzoneChanged:) forControlEvents:UIControlEventValueChanged];
 
     UIButton* saveBtn = [self makePill:@"Save & Exit" frame:CGRectMake(496, 74, 116, 28)
@@ -2283,7 +2369,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         self.auxSliderLbl.text = @"Sens";
         self.auxSliderLbl.textColor = [UIColor cyanColor];
         self.deadzoneSlider.minimumValue = 0.6f;
-        self.deadzoneSlider.maximumValue = 4.5f;
+        self.deadzoneSlider.maximumValue = 6.0f;
         self.deadzoneSlider.value = (float)p.cameraSensitivity;
     } else {
         self.auxSliderLbl.text = @"DZ";
@@ -2531,7 +2617,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         VPadLockGuard lock(g_vpadMtx);
         VPadProfile& p = activeProfileLocked();
         if (p.cameraSwipeEnabled) {
-            p.cameraSensitivity = std::clamp((CGFloat)sender.value, (CGFloat)0.6, (CGFloat)4.5);
+            p.cameraSensitivity = std::clamp((CGFloat)sender.value, (CGFloat)0.6, (CGFloat)6.0);
         } else {
             p.stickDeadzone = std::clamp((CGFloat)sender.value, (CGFloat)0.0, (CGFloat)0.35);
         }
@@ -2548,54 +2634,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     self.studioPanel.hidden = YES;
     [self.studioBtn setTitle:@"EDIT" forState:UIControlStateNormal];
     [self refreshAll];
-}
-
-- (void)cancelIdleDim {
-    if (_idleDimBlock) {
-        dispatch_block_cancel(_idleDimBlock);
-        _idleDimBlock = nil;
-    }
-}
-
-- (void)scheduleIdleDim {
-    [self cancelIdleDim];
-    __weak typeof(self) ws = self;
-    dispatch_block_t blk = dispatch_block_create((dispatch_block_flags_t)0, ^{
-        __strong typeof(self) s = ws;
-        if (!s) return;
-        bool canDim = false;
-        CGFloat masterOp = 0.72;
-        {
-            VPadLockGuard lock(g_vpadMtx);
-            const VPadProfile& p = activeProfileLocked();
-            canDim = p.enabled && !p.editMode;
-            masterOp = p.masterOpacity;
-        }
-        if (!canDim || s.controlsLayer.hidden) return;
-        s->_isDimmed = YES;
-        [UIView animateWithDuration:0.45 animations:^{
-            s.controlsLayer.alpha = masterOp * 0.55;
-        }];
-    });
-    _idleDimBlock = blk;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), blk);
-}
-
-- (void)noteUserTouchActivity {
-    bool editing = false;
-    CGFloat masterOp = 0.72;
-    {
-        VPadLockGuard lock(g_vpadMtx);
-        const VPadProfile& p = activeProfileLocked();
-        editing = p.editMode;
-        masterOp = p.masterOpacity;
-    }
-    if (editing) return;
-    if (_isDimmed) {
-        _isDimmed = NO;
-        self.controlsLayer.alpha = masterOp;
-    }
-    [self scheduleIdleDim];
 }
 
 - (void)refreshAll {
@@ -2638,14 +2676,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 
     bool hideForPhys = (!editing && hasPhysicalGameController());
     self.controlsLayer.hidden = (!enabled || hideForPhys);
-    if (editing || !enabled || hideForPhys) {
-        [self cancelIdleDim];
-        _isDimmed = NO;
-        self.controlsLayer.alpha = masterOp;
-    } else {
-        self.controlsLayer.alpha = _isDimmed ? (masterOp * 0.55) : masterOp;
-        if (!_idleDimBlock && !_isDimmed) [self scheduleIdleDim];
-    }
+    self.controlsLayer.alpha = masterOp;
 
     for (int i = 0; i < VPAD_CTL_COUNT; ++i) {
         UIView* v = _views[i];

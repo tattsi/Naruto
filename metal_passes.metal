@@ -39,7 +39,7 @@ struct PresentParams {
 };
 
 static inline half3 apply_gamma_ramp(half3 rgb, constant uint4* ramp) {
-    uint3 idx = uint3(rint(saturate(rgb) * half(255.0h)));
+    uint3 idx = min(uint3(rint(saturate(rgb) * half(255.0h))), uint3(255u));
     return half3(half(ramp[idx.x].x), half(ramp[idx.y].y), half(ramp[idx.z].z)) * half(1.0h / 1023.0h);
 }
 

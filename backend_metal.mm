@@ -1011,6 +1011,10 @@ inline bool IsAuxBloomSize(uint32_t w, uint32_t h) {
          (w == 80u && h == 45u) || (w == 40u && h == 22u);
 }
 
+inline bool IsDrsTargetSize(uint32_t w, uint32_t h) {
+  return w >= 640u && h >= 360u && w > h;
+}
+
 struct MetalPipelineObj {
   id<MTLRenderPipelineState> pso = nil;
   id<MTLDepthStencilState> dss = nil;
@@ -1038,7 +1042,7 @@ struct SwizzleViews {
     MTLResourceID rid{};
   };
   std::vector<Entry> views;
-  id<MTLTexture> GetWithId(__unsafe_unretained id<MTLTexture> base,
+  __unsafe_unretained id<MTLTexture> GetWithId(__unsafe_unretained id<MTLTexture> base,
                                                MTLResourceID base_rid,
                                                const ComponentMapping& mapping,
                                                MTLResourceID& out_rid,
@@ -1068,10 +1072,11 @@ struct SwizzleViews {
       return base;
     }
     const MTLResourceID rid = view.gpuResourceID;
-    views.push_back({key, view, rid});
+    __unsafe_unretained id<MTLTexture> raw_view = view;
+    views.push_back({key, std::move(view), rid});
     if (out_created) *out_created = true;
     out_rid = rid;
-    return views.back().view;
+    return raw_view;
   }
   void Clear() { views.clear(); }
 };
@@ -1432,8 +1437,14 @@ struct Backend::State {
   bool use_opaque_first = true;        // F1: Solid-before-foliage Early-Z sorting inside pass
   bool use_displaylink = true;      // v18: CAMetalDisplayLink native ProMotion pacing
   bool use_adaptive_48hz = true;    // v18: Smooth 60Hz <-> 48Hz on sustained Fair GPU load
-  int use_shadow_halfrate = 1;      // v18: 0=off, 1=30Hz square shadows on Fair+, 2=always
-  bool use_aux_rt_scale = true;     // v18: 0.75x bloom/blur pyramid RTs (720p/UI native)
+  int use_shadow_halfrate = 0;      // v20: OFF by default (avoids shadow target reuse artifacts; opt-in 1/2)
+  bool use_aux_rt_scale = true;     // v18: 0.75x bloom/blur pyramid RTs
+  int drs_mode = 1;                 // v20: 0=off(1.0x), 1=auto(1.00->0.85->0.75), 85=fixed 0.85x, 75=fixed 0.75x
+  float active_drs_scale = 1.0f;
+  float max_af_base = 8.0f;         // v20: 8x AF on cool tier (visually identical on 6.3" OLED, cooler SLC)
+  int gpu_load_tier = 0;            // v20: 0=cool, 1=sustained(ema>14.5ms), 2=hot(ema>17.0ms)
+  uint64_t tier_up_since_ns = 0;
+  uint64_t tier_down_since_ns = 0;
   bool diag_1x1_tex = false;
   bool diag_null_ps = false;
   bool diag_skip_draw = false;
@@ -1588,6 +1599,7 @@ struct Backend::State {
     bool has_stencil_data = false;
     bool stencil_is_zero_lazy = false;
     uint32_t alias_count = 0;
+    uint8_t cow_misses = 0;
     std::array<float, 4> clear_color_val{};
     float clear_depth_val = 1.0f;
     uint8_t clear_stencil_val = 0;
@@ -2132,19 +2144,24 @@ struct Backend::State {
     }
 
     if (use_opaque_first && eff_depth != nullptr && batch.rec_draws.size() >= 2) {
-      auto is_sortable = [](const RecordedDraw& d) -> bool {
-        return d.p && !d.p->blending_enabled && d.p->writes_color && !d.p->stencil_enable &&
-               d.p->depth_enable && d.p->depth_write && (d.p->depth_func == 1u || d.p->depth_func == 3u) &&
-               d.p->depth_bias == 0.0f && d.p->depth_slope == 0.0f;
+      auto z_dir = [](const RecordedDraw& d) -> int {
+        if (!d.p || d.p->blending_enabled || !d.p->writes_color || d.p->stencil_enable ||
+            !d.p->depth_enable || !d.p->depth_write || d.p->depth_bias != 0.0f || d.p->depth_slope != 0.0f) {
+          return 0;
+        }
+        if (d.p->depth_func == 1u || d.p->depth_func == 3u) return 1;   // Less / LessEqual
+        if (d.p->depth_func == 4u || d.p->depth_func == 6u) return -1;  // Greater / GreaterEqual (Reversed-Z)
+        return 0;
       };
       const size_t n = batch.rec_draws.size();
       size_t i = 0;
       while (i < n) {
-        if (!is_sortable(batch.rec_draws[i])) { ++i; continue; }
+        const int dir = z_dir(batch.rec_draws[i]);
+        if (dir == 0) { ++i; continue; }
         size_t j = i + 1;
         bool saw_discard = batch.rec_draws[i].p->has_discard;
         bool needs_sort = false;
-        while (j < n && is_sortable(batch.rec_draws[j])) {
+        while (j < n && z_dir(batch.rec_draws[j]) == dir) {
           if (batch.rec_draws[j].p->has_discard) {
             saw_discard = true;
           } else if (saw_discard) {
@@ -2204,6 +2221,7 @@ struct Backend::State {
         rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
       }
 
+      EndBlitEncoder();
       id<MTLRenderCommandEncoder> enc = [batch.cmd_buf renderCommandEncoderWithDescriptor:rp];
       if (!enc) {
         batch.rec_draws.clear();
@@ -2443,6 +2461,7 @@ struct Backend::State {
         t.has_pfv = t.owned_has_pfv;
         t.alias_surface_key = 0;
         if (src.alias_count > 0) --src.alias_count;
+        if (src.cow_misses < 255u) ++src.cow_misses;
         src.last_use = t.last_use = batch.sequence;
         ++prof_cow_mat;
       }
@@ -2767,7 +2786,7 @@ struct Backend::State {
     return it->second;
   }
 
-  MTLResourceID GetSamplerId(const DrawTexture& t, int thermal_st) {
+  MTLResourceID GetSamplerId(const DrawTexture& t, int eff_tier) {
     const float max_af = std::max(1.0f, std::min(16.0f, thermal_aniso_cap));
     const uint32_t af = t.anisotropic ? uint32_t(std::clamp(float(t.max_anisotropy), 1.0f, max_af)) : 1u;
     const float min_lod = t.min_lod;
@@ -2776,7 +2795,7 @@ struct Backend::State {
     if (t.border_color[3] >= 0.5f) {
       border_kind = (t.border_color[0] == 1.0f && t.border_color[1] == 1.0f && t.border_color[2] == 1.0f) ? 2u : 1u;
     }
-    const bool mip_linear = !(use_thermal_mip && thermal_st >= 1) && (t.mip_filter == Filter::kLinear);
+    const bool mip_linear = !(use_thermal_mip && eff_tier >= 1) && (t.mip_filter == Filter::kLinear);
     const SamplerKey key{
         uint64_t(t.min_filter) | (uint64_t(t.mag_filter) << 4) | (uint64_t(mip_linear ? 1u : 0u) << 8) |
             (uint64_t(t.address_u) << 12) | (uint64_t(t.address_v) << 16) | (uint64_t(t.address_w) << 20) |
@@ -3006,9 +3025,9 @@ struct Backend::State {
     std::lock_guard lk(archive_mtx);
     if (binary_archive) return;
     if (auto* rt = rex::Runtime::instance(); rt && !rt->cache_root().empty()) {
-      archive_path = rt->cache_root() / "native-metal-pipelines-v19.metallib";
+      archive_path = rt->cache_root() / "native-metal-pipelines-v20_2.metallib";
     } else if (const char* home = std::getenv("HOME"); home && home[0]) {
-      archive_path = std::filesystem::path(home) / "Documents/user/cache/native-metal-pipelines-v19.metallib";
+      archive_path = std::filesystem::path(home) / "Documents/user/cache/native-metal-pipelines-v20_2.metallib";
     }
     MTLBinaryArchiveDescriptor* desc = [MTLBinaryArchiveDescriptor new];
     if (!archive_path.empty() && std::filesystem::exists(archive_path)) {
@@ -3208,19 +3227,9 @@ struct Backend::State {
         rp.depthAttachment.storeAction = MTLStoreActionStore;
         rp.depthAttachment.clearDepth = surface.clear_depth_val;
         rp.stencilAttachment.texture = surface.texture;
-        if (surface.pending_clear_stencil) {
-          rp.stencilAttachment.loadAction = MTLLoadActionClear;
-          rp.stencilAttachment.storeAction = MTLStoreActionStore;
-          rp.stencilAttachment.clearStencil = surface.clear_stencil_val;
-          surface.stencil_is_zero_lazy = false;
-          surface.has_stencil_data = (surface.clear_stencil_val != 0);
-        } else if (surface.stencil_is_zero_lazy) {
-          rp.stencilAttachment.loadAction = MTLLoadActionDontCare;
-          rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
-        } else {
-          rp.stencilAttachment.loadAction = MTLLoadActionLoad;
-          rp.stencilAttachment.storeAction = MTLStoreActionStore;
-        }
+        rp.stencilAttachment.loadAction = surface.pending_clear_stencil ? MTLLoadActionClear : MTLLoadActionLoad;
+        rp.stencilAttachment.storeAction = MTLStoreActionStore;
+        rp.stencilAttachment.clearStencil = surface.clear_stencil_val;
       } else {
         rp.colorAttachments[0].texture = surface.texture;
         rp.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -3232,6 +3241,10 @@ struct Backend::State {
       id<MTLRenderCommandEncoder> enc = [batch.cmd_buf renderCommandEncoderWithDescriptor:rp];
       [enc endEncoding];
       ++prof_rp;
+      if (surface.desc.format == SurfaceFormat::DepthStencil && surface.pending_clear_stencil) {
+        surface.stencil_is_zero_lazy = false;
+        surface.has_stencil_data = (surface.clear_stencil_val != 0);
+      }
       surface.pending_clear_color = false;
       surface.pending_clear_depth = false;
       surface.pending_clear_stencil = false;
@@ -3356,34 +3369,146 @@ struct Backend::State {
   }
 
   bool ShouldRunMetalFx(uint64_t now_ns) {
-    const int mode = naruto_ios_get_metalfx_enabled();  // 0=OFF, 1=ON, 2=AUTO(Thermal)
+    const int mode = naruto_ios_get_metalfx_enabled();  // 0=OFF, 1=ON, 2=AUTO(Thermal+DRS)
     if (mode == 0) {
       thermal_fx_suspended = false;
       thermal_fx_cool_since_ns = 0;
       return false;
     }
     const int st = naruto_ios_get_thermal_state();  // 0=Nominal, 1=Fair, 2=Serious, 3=Critical
-    const int suspend_thresh = (mode == 2) ? 1 : 3; // AUTO suspends on Fair/Serious/Critical; ON only on Critical
-    if (st >= suspend_thresh) {
+    const bool drs_active = (active_drs_scale < 0.99f);
+    // When DRS is active (0.85x / 0.75x), MetalFX Spatial keeps the upscaled image crisp (~0.8ms);
+    // in AUTO mode suspend on Serious+ heat (st >= 2) or at 1.0x under Fair/sustained GPU load.
+    const bool should_suspend = (st >= 3) ||
+        (mode == 2 && (st >= 2 || (!drs_active && (st >= 1 || gpu_load_tier >= 1))));
+    if (should_suspend) {
       if (!thermal_fx_suspended) {
-        std::fprintf(stderr, "[ios_thermal] MetalFX suspended (thermalState=%d, mode=%d) -> 1-pass bilinear\n",
-                     st, mode);
+        std::fprintf(stderr, "[ios_thermal] MetalFX suspended (therm=%d, tier=%d, drs=%.2f, mode=%d) -> 1-pass bilinear\n",
+                     st, gpu_load_tier, active_drs_scale, mode);
       }
       thermal_fx_suspended = true;
       thermal_fx_cool_since_ns = 0;
       return false;
     }
     if (thermal_fx_suspended) {
-      if (thermal_fx_cool_since_ns == 0) thermal_fx_cool_since_ns = now_ns;
-      // 5-second hysteresis prevents flickering back and forth at the thermal boundary
-      if (now_ns - thermal_fx_cool_since_ns < 5000000000ULL) {
-        return false;
+      if (!drs_active) {
+        if (thermal_fx_cool_since_ns == 0) thermal_fx_cool_since_ns = now_ns;
+        if (now_ns - thermal_fx_cool_since_ns < 5000000000ULL) {
+          return false;
+        }
       }
       thermal_fx_suspended = false;
       thermal_fx_cool_since_ns = 0;
-      std::fprintf(stderr, "[ios_thermal] MetalFX resumed (thermalState=%d, mode=%d)\n", st, mode);
+      std::fprintf(stderr, "[ios_thermal] MetalFX resumed (therm=%d, tier=%d, drs=%.2f, mode=%d)\n",
+                   st, gpu_load_tier, active_drs_scale, mode);
     }
     return true;
+  }
+
+  // v20.0 Zero-Stall Dynamic Resolution Scaling: swaps main 720p+ scene surfaces cleanly between frames
+  // (after CloseBatch in Present) with ZERO WaitIdle stall!
+  void ApplyDrsScaleIfNeeded(float target_scale) {
+    target_scale = std::clamp(target_scale, 0.70f, 1.00f);
+    if (std::fabs(target_scale - active_drs_scale) < 0.02f) return;
+    if (batch_open || IsDrawPassActive()) return;
+    // Pre-pass: materialize any pending borrowed stage or >1 lazy CoW alias & close batch BEFORE swapping textures.
+    bool materialized_any = false;
+    for (const auto& st : stages) {
+      if (st.staged && !st.presented && st.is_borrowed) {
+        std::string tmp_ev;
+        if (!MaterializeBorrowedStage(0, false, true, tmp_ev)) return;
+        materialized_any = true;
+        break;
+      }
+    }
+    for (auto& [skey, surf] : surfaces) {
+      if (surf.alias_count > 1 && IsDrsTargetSize(surf.guest.width, surf.guest.height)) {
+        std::string tmp_ev;
+        if (!MaterializeAliasedResolves(skey, false, tmp_ev)) return;
+        materialized_any = true;
+      }
+    }
+    if (materialized_any && batch_open) {
+      const char* rsn = nullptr;
+      if (!CloseBatch(rsn)) return;
+    }
+    @autoreleasepool {
+      uint32_t resized = 0, sample_w = 0, sample_h = 0;
+      for (auto& [skey, surf] : surfaces) {
+        if (!IsDrsTargetSize(surf.guest.width, surf.guest.height)) continue;
+        const uint32_t new_w = std::max(64u, uint32_t(std::lround(surf.desc.width * target_scale)) & ~1u);
+        const uint32_t new_h = std::max(64u, uint32_t(std::lround(surf.desc.height * target_scale)) & ~1u);
+        if (new_w == surf.tex_w && new_h == surf.tex_h) {
+          surf.aux_scale = target_scale;
+          continue;
+        }
+        const bool is_depth = (surf.desc.format == SurfaceFormat::DepthStencil);
+        MTLTextureDescriptor* td = [MTLTextureDescriptor new];
+        td.textureType = (surf.desc.samples > 1) ? MTLTextureType2DMultisample : MTLTextureType2D;
+        td.pixelFormat = is_depth ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatRGBA8Unorm;
+        td.width = new_w;
+        td.height = new_h;
+        td.sampleCount = surf.desc.samples;
+        td.mipmapLevelCount = 1;
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = (!is_depth && surf.desc.samples == 1)
+            ? (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView)
+            : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        id<MTLTexture> fresh = [device newTextureWithDescriptor:td];
+        if (!fresh) continue;
+
+        // Transfer ownership of old texture cleanly to the single remaining aliased resolve texture (if any)
+        bool transferred_to_alias = false;
+        if (surf.alias_count > 0) {
+          for (auto& [tkey, t] : textures) {
+            if (t.alias_surface_key != skey) continue;
+            if (!transferred_to_alias) {
+              if (t.owned_texture && t.owned_texture != t.texture) {
+                Texture old_owned;
+                old_owned.owned_texture = t.owned_texture;
+                old_owned.texture = t.owned_texture;
+                old_owned.last_use = next_sequence - 1;
+                retired_textures.push_back(std::move(old_owned));
+              }
+              t.owned_texture = surf.texture;
+              t.owned_gpu_id = surf.gpu_id;
+              t.owned_has_pfv = true;
+              t.alias_surface_key = 0;
+              transferred_to_alias = true;
+            } else {
+              t.texture = nil;
+              t.alias_surface_key = 0;
+              t.content_defined = false;
+            }
+          }
+          surf.alias_count = 0;
+        }
+        if (!transferred_to_alias && surf.texture) {
+          Surface old_s;
+          old_s.texture = surf.texture;
+          old_s.last_use = next_sequence - 1;
+          retired_surfaces.push_back(std::move(old_s));
+        }
+        surf.texture = fresh;
+        surf.gpu_id = fresh.gpuResourceID;
+        surf.tex_w = new_w;
+        surf.tex_h = new_h;
+        surf.aux_scale = target_scale;
+        if (is_depth) {
+          surf.has_stencil_data = false;
+          surf.stencil_is_zero_lazy = false;
+        }
+        TrackResidency(fresh);
+        ++resized;
+        if (!is_depth && surf.guest.width == 1280u) { sample_w = new_w; sample_h = new_h; }
+      }
+      active_drs_scale = target_scale;
+      if (resized > 0) {
+        std::fprintf(stderr, "[ios_metal][DRS] scale -> %.2fx (%ux%u, resized=%u, emaGpu=%.1fms, tier=%d, t=%d)\n",
+                     active_drs_scale, sample_w, sample_h, resized, ema_gpu_ms, gpu_load_tier,
+                     naruto_ios_get_thermal_state());
+      }
+    }
   }
 
   // Draws RmlUi directly into the STILL-OPEN Present MTLRenderCommandEncoder (ZERO extra load/store!)
@@ -3395,7 +3520,9 @@ struct Backend::State {
     const size_t vbytes = f.vertices.size() * sizeof(UiVertex);
     const size_t ibytes = f.indices.size() * sizeof(uint16_t);
     const uint32_t ridx = ui_ring_idx++ % 3u;
-    const MTLResourceOptions kUiBufOpts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+    const MTLResourceOptions kUiBufOpts = use_upload_wc
+        ? (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined | MTLResourceHazardTrackingModeUntracked)
+        : (MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
     if (!ui_vbuf_ring[ridx] || ui_vbuf_ring[ridx].length < vbytes) {
       const size_t cap = std::max(vbytes, size_t(65536));
       ui_vbuf_ring[ridx] = [device newBufferWithLength:cap options:kUiBufOpts];
@@ -3499,46 +3626,114 @@ struct Backend::State {
   }
 
   void UpdateThermalAndProf(bool used_metalfx) {
+    const uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const int therm = naruto_ios_get_thermal_state();
+
+    // v20.0 Fast GPU-load EMA (15-frame window) -> detects A19 clock drop even when thermalState stays 0!
+    ++pace_frames;
+    if (pace_frames >= 15u) {
+      const double avg_gpu_ms = (double(frame_gpu_ns.exchange(0, std::memory_order_relaxed)) / 1e6) / double(pace_frames);
+      pace_frames = 0;
+      if (avg_gpu_ms > 0.1 && avg_gpu_ms < 200.0) {
+        ema_gpu_ms = (ema_gpu_ms <= 0.1) ? avg_gpu_ms : (ema_gpu_ms * 0.60 + avg_gpu_ms * 0.40);
+      }
+    }
+
+    // Update GPU load tier with hysteresis: 0 (cool) <-> 1 (sustained >14.5ms) <-> 2 (hot >17.0ms)
+    if (ema_gpu_ms > 0.1) {
+      if (gpu_load_tier == 0) {
+        if (ema_gpu_ms > 14.5) {
+          if (tier_up_since_ns == 0) tier_up_since_ns = now_ns;
+          if (now_ns - tier_up_since_ns >= 1000000000ULL) {
+            gpu_load_tier = (ema_gpu_ms > 19.5) ? 2 : 1;
+            tier_up_since_ns = tier_down_since_ns = 0;
+            std::fprintf(stderr, "[ios_metal][GOV] loadTier 0 -> %d (emaGpu=%.1fms, t=%d)\n", gpu_load_tier, ema_gpu_ms, therm);
+          }
+        } else {
+          tier_up_since_ns = 0;
+        }
+      } else if (gpu_load_tier == 1) {
+        if (ema_gpu_ms > 16.2) {
+          tier_down_since_ns = 0;
+          if (tier_up_since_ns == 0) tier_up_since_ns = now_ns;
+          if (now_ns - tier_up_since_ns >= 1200000000ULL) {
+            gpu_load_tier = 2;
+            tier_up_since_ns = 0;
+            std::fprintf(stderr, "[ios_metal][GOV] loadTier 1 -> 2 (emaGpu=%.1fms, t=%d)\n", ema_gpu_ms, therm);
+          }
+        } else if (ema_gpu_ms < 11.2) {
+          tier_up_since_ns = 0;
+          if (tier_down_since_ns == 0) tier_down_since_ns = now_ns;
+          if (now_ns - tier_down_since_ns >= 3500000000ULL) {
+            gpu_load_tier = 0;
+            tier_down_since_ns = 0;
+            std::fprintf(stderr, "[ios_metal][GOV] loadTier 1 -> 0 (emaGpu=%.1fms, t=%d)\n", ema_gpu_ms, therm);
+          }
+        } else {
+          tier_up_since_ns = tier_down_since_ns = 0;
+        }
+      } else {
+        if (ema_gpu_ms < 12.8) {
+          if (tier_down_since_ns == 0) tier_down_since_ns = now_ns;
+          if (now_ns - tier_down_since_ns >= 4000000000ULL) {
+            gpu_load_tier = 1;
+            tier_down_since_ns = 0;
+            std::fprintf(stderr, "[ios_metal][GOV] loadTier 2 -> 1 (emaGpu=%.1fms, t=%d)\n", ema_gpu_ms, therm);
+          }
+        } else {
+          tier_down_since_ns = 0;
+        }
+      }
+    }
+
+    const int eff_tier = std::max(therm, gpu_load_tier);
+
+    // Anisotropic filtering cap driven by eff_tier (thermal OR real GPU load!)
     static int af_enabled = -1;
     if (af_enabled < 0) {
       const char* v = std::getenv("NARUTO_IOS_THERMAL_AF");
       af_enabled = (v && v[0] == '0') ? 0 : 1;
     }
     if (!af_enabled) {
-      thermal_aniso_cap = 16.0f;
+      thermal_aniso_cap = max_af_base;
+    } else if (therm >= 3) {
+      thermal_aniso_cap = 1.0f;
     } else {
-      const int st = naruto_ios_get_thermal_state();
-      thermal_aniso_cap = (st <= 0) ? 16.0f : (st == 1) ? 4.0f : (st == 2) ? 2.0f : 1.0f;
+      thermal_aniso_cap = (eff_tier <= 0) ? max_af_base
+                        : (eff_tier == 1) ? std::min(max_af_base, 4.0f)
+                                          : std::min(max_af_base, 2.0f);
     }
 
-    const uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    ++pace_frames;
-    if (pace_frames >= 30u) {
-      const double avg_gpu_ms = (double(frame_gpu_ns.exchange(0, std::memory_order_relaxed)) / 1e6) / double(pace_frames);
-      pace_frames = 0;
-      if (avg_gpu_ms > 0.1 && avg_gpu_ms < 200.0) {
-        ema_gpu_ms = (ema_gpu_ms <= 0.1) ? avg_gpu_ms : (ema_gpu_ms * 0.65 + avg_gpu_ms * 0.35);
-      }
+    // Dynamic Resolution Scaling (DRS): 1.00x -> 0.85x -> 0.75x driven by eff_tier
+    if (drs_mode == 1) {
+      const float desired_drs = (eff_tier <= 0) ? 1.00f : (eff_tier == 1) ? 0.85f : 0.75f;
+      ApplyDrsScaleIfNeeded(desired_drs);
+    } else if (drs_mode >= 50 && drs_mode < 100) {
+      ApplyDrsScaleIfNeeded(float(drs_mode) * 0.01f);
     }
+
+    // Adaptive 60 <-> 48 Hz: driven by real ema_gpu_ms (no longer blocked by t==0!),
+    // engages only after DRS has already stepped down (or if DRS is off).
     if (use_adaptive_48hz && ema_gpu_ms > 0.1) {
-      const int therm = naruto_ios_get_thermal_state();
+      const bool drs_at_floor = (drs_mode != 1) || (active_drs_scale <= 0.76f);
       if (pacing_target_hz == 60) {
-        if (therm >= 1 && ema_gpu_ms > 15.8) {
+        if (drs_at_floor && ema_gpu_ms > 16.0) {
           if (over_budget_since_ns == 0) over_budget_since_ns = now_ns;
-          if (now_ns - over_budget_since_ns >= 1500000000ULL) {
+          if (now_ns - over_budget_since_ns >= 1800000000ULL) {
             pacing_target_hz = 48;
             over_budget_since_ns = 0;
             under_budget_since_ns = 0;
             if (@available(iOS 17.0, *)) {
               if (display_link_host) [(NarutoMetalDisplayLinkHost*)display_link_host setTargetHz:48];
             }
-            std::fprintf(stderr, "[ios_metal][PACING] 60Hz -> 48Hz (emaGpu=%.1fms, thermal=%d)\n", ema_gpu_ms, therm);
+            std::fprintf(stderr, "[ios_metal][PACING] 60Hz -> 48Hz (emaGpu=%.1fms, tier=%d, drs=%.2f, t=%d)\n",
+                         ema_gpu_ms, eff_tier, active_drs_scale, therm);
           }
         } else {
           over_budget_since_ns = 0;
         }
       } else {
-        if (therm == 0 || ema_gpu_ms < 13.2) {
+        if (ema_gpu_ms < 13.2) {
           if (under_budget_since_ns == 0) under_budget_since_ns = now_ns;
           if (now_ns - under_budget_since_ns >= 3500000000ULL) {
             pacing_target_hz = 60;
@@ -3547,7 +3742,8 @@ struct Backend::State {
             if (@available(iOS 17.0, *)) {
               if (display_link_host) [(NarutoMetalDisplayLinkHost*)display_link_host setTargetHz:60];
             }
-            std::fprintf(stderr, "[ios_metal][PACING] 48Hz -> 60Hz (emaGpu=%.1fms, thermal=%d)\n", ema_gpu_ms, therm);
+            std::fprintf(stderr, "[ios_metal][PACING] 48Hz -> 60Hz (emaGpu=%.1fms, tier=%d, drs=%.2f, t=%d)\n",
+                         ema_gpu_ms, eff_tier, active_drs_scale, therm);
           }
         } else {
           under_budget_since_ns = 0;
@@ -3578,18 +3774,18 @@ struct Backend::State {
       }
       const unsigned long long avail_mb = static_cast<unsigned long long>(os_proc_available_memory() >> 20);
       std::fprintf(stderr,
-                   "[ios_mtl_prof] fps=%.1f (%.1fms gpu=%.1fms hz=%d cpu=%.0f%% mem=%lluMB) | rp=%.1f draws=%.0f res=%.1f(in=%.1f,fp16=%.1f,lazy=%.1f,cow=%.1f) clr=%.1f | "
-                   "texUp=%.1f(dedup=%.1f,priv=%.1f) bufUp=%.1f | prn=%.1f/%.1f stSkip=%.1f reord=%.0f shHalf=%.1f/%.0f disc=%.1f | "
+                   "[ios_mtl_prof] fps=%.1f (%.1fms gpu=%.1fms hz=%d drs=%.2f tier=%d cpu=%.0f%% mem=%lluMB) | rp=%.1f draws=%.0f res=%.1f(in=%.1f,fp16=%.1f,lazy=%.1f,cow=%.1f) clr=%.1f | "
+                   "texUp=%.1f(dedup=%.1f,priv=%.1f) bufUp=%.1f | prn=%.1f/%.1f stSkip=%.1f reord=%.0f disc=%.1f | "
                    "cSkip=vs%.0f/ps%.0f/sh%.0f zc=%.0f%% | psoNew=%u fx=%d(t=%d,susp=%d) wide=%d dl=%d\n",
-                   fps, 1000.0 / fps, gpu_ms, pacing_target_hz, cpu_pct, avail_mb,
+                   fps, 1000.0 / fps, gpu_ms, pacing_target_hz, active_drs_scale, std::max(therm, gpu_load_tier), cpu_pct, avail_mb,
                    prof_rp * inv, prof_draws * inv, prof_resolves * inv, prof_inline_res * inv, prof_fp16_res * inv,
                    prof_lazy_res * inv, prof_cow_mat * inv, prof_clears * inv,
                    prof_tex_up * inv, prof_tex_dedup * inv, prof_priv_tex * inv, prof_buf_up * inv,
                    prof_pruned_d * inv, prof_pruned_c * inv, prof_sten_skip * inv, prof_reordered * inv,
-                   prof_sh_half * inv, prof_sh_half_draws * inv, prof_discard * inv,
+                   prof_discard * inv,
                    prof_vs_skip * inv, prof_ps_skip * inv, prof_sh_skip * inv,
                    prof_zc_stage * inv * 100.0, pso_n, used_metalfx ? 1 : 0,
-                   naruto_ios_get_thermal_state(), thermal_fx_suspended ? 1 : 0,
+                   therm, thermal_fx_suspended ? 1 : 0,
                    naruto_ios_get_wide_mode(), (use_displaylink && display_link_host) ? 1 : 0);
       if (archive_added.load(std::memory_order_relaxed) != archive_saved && pso_n == 0) {
         SaveBinaryArchive();
@@ -3687,9 +3883,16 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
       state_->use_adaptive_48hz = !(env_a48 && env_a48[0] == '0');
       const char* env_sh = std::getenv("NARUTO_IOS_SHADOW_HALFRATE");
       if (env_sh && env_sh[0]) state_->use_shadow_halfrate = int(std::strtol(env_sh, nullptr, 10));
-      else state_->use_shadow_halfrate = 1;
+      else state_->use_shadow_halfrate = 0;
       const char* env_aux = std::getenv("NARUTO_IOS_AUX_RT_SCALE");
       state_->use_aux_rt_scale = !(env_aux && env_aux[0] == '0');
+      const char* env_drs = std::getenv("NARUTO_IOS_DRS");
+      if (env_drs && env_drs[0]) state_->drs_mode = int(std::strtol(env_drs, nullptr, 10));
+      else state_->drs_mode = 1;
+      if (state_->drs_mode >= 50 && state_->drs_mode < 100) state_->active_drs_scale = float(state_->drs_mode) * 0.01f;
+      const char* env_af = std::getenv("NARUTO_IOS_MAX_AF");
+      if (env_af && env_af[0]) state_->max_af_base = std::clamp(float(std::strtod(env_af, nullptr)), 1.0f, 16.0f);
+      state_->thermal_aniso_cap = state_->max_af_base;
       const char* env_d1 = std::getenv("NARUTO_IOS_DIAG_1X1_TEX");
       state_->diag_1x1_tex = (env_d1 && env_d1[0] == '1');
       const char* env_dn = std::getenv("NARUTO_IOS_DIAG_NULL_PS");
@@ -3858,16 +4061,16 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
 #else
     constexpr int kPgoGenActive = 0;
 #endif
-    std::fprintf(stderr, "[ios_metal] Native Metal 3 v19.0 MAX-TBDR READY on %s (msaa=%u, bc=%d, rset=%d, defPass=%d, inMsaa=%d, opaqueFirst=%d, dispLink=%d, adapt48=%d, shHalf=%d, auxScale=%d, texDedup=%d, lazyRes=%d, lateDraw=%d, thermMip=%d, wc=%d, lazyAfbc=%d, pgoGen=%d)\n",
+    std::fprintf(stderr, "[ios_metal] Native Metal 3 v20.2 AUDITED-SPIRV-FP16+DRS+AUDIO+SWIPE READY on %s (msaa=%u, bc=%d, rset=%d, drs=%d(%.2f), maxAf=%.0f, defPass=%d, inMsaa=%d, opaqueFirst=%d, dispLink=%d, adapt48=%d, shHalf=%d, auxScale=%d, texDedup=%d, lazyRes=%d, lateDraw=%d, thermMip=%d, pgoGen=%d)\n",
                  dev_name.c_str(), state_->render_mode.msaa_samples,
-                 state_->supports_bc ? 1 : 0, has_rset, state_->use_deferred_pass ? 1 : 0,
+                 state_->supports_bc ? 1 : 0, has_rset, state_->drs_mode, state_->active_drs_scale,
+                 state_->max_af_base, state_->use_deferred_pass ? 1 : 0,
                  state_->use_inline_msaa_resolve ? 1 : 0,
                  state_->use_opaque_first ? 1 : 0, state_->use_displaylink ? 1 : 0,
                  state_->use_adaptive_48hz ? 1 : 0, state_->use_shadow_halfrate,
                  state_->use_aux_rt_scale ? 1 : 0, state_->use_tex_dedup ? 1 : 0,
                  state_->use_lazy_resolve ? 1 : 0, state_->use_late_drawable ? 1 : 0,
-                 state_->use_thermal_mip ? 1 : 0, state_->use_upload_wc ? 1 : 0,
-                 state_->use_lazy_afbc ? 1 : 0, kPgoGenActive);
+                 state_->use_thermal_mip ? 1 : 0, kPgoGenActive);
     evidence = fmt::format("{{\"backend\":\"Native/Metal3\",\"device_name\":\"{}\",\"msaa_samples\":{},"
                            "\"argument_buffers_tier\":{},\"readiness_criteria_met\":true}}",
                            JsonText(dev_name), state_->render_mode.msaa_samples,
@@ -4008,7 +4211,11 @@ bool Backend::CreateSurface(const SurfaceDesc& guest, std::string& evidence) {
     float aux_scale = 1.0f;
     uint32_t tex_w = desc.width;
     uint32_t tex_h = desc.height;
-    if (state_->use_aux_rt_scale && !depth && desc.samples == 1 && IsAuxBloomSize(guest.width, guest.height)) {
+    if (state_->drs_mode != 0 && state_->active_drs_scale < 0.99f && IsDrsTargetSize(guest.width, guest.height)) {
+      aux_scale = state_->active_drs_scale;
+      tex_w = std::max(64u, uint32_t(std::lround(desc.width * aux_scale)) & ~1u);
+      tex_h = std::max(64u, uint32_t(std::lround(desc.height * aux_scale)) & ~1u);
+    } else if (state_->use_aux_rt_scale && !depth && desc.samples == 1 && IsAuxBloomSize(guest.width, guest.height)) {
       aux_scale = 0.75f;
       tex_w = std::max(8u, uint32_t(std::lround(desc.width * 0.75)));
       tex_h = std::max(8u, uint32_t(std::lround(desc.height * 0.75)));
@@ -4116,6 +4323,14 @@ bool Backend::ClearSurfaces(const ClearRequest& request, uint64_t& fence, std::s
 
   const bool skip_shadow = state_->ShouldSkipShadowThisFrame();
   @autoreleasepool {
+    // CoW safety FIRST: materialize any borrowed stage or lazy resolve alias before discarding active draws!
+    for (auto* surface : colors) {
+      if (skip_shadow && IsSquareShadowSize(surface->desc.width, surface->desc.height)) continue;
+      HostRect rect;
+      if (!ClearRect(state_->render_mode.scale, request, surface->desc.width, surface->desc.height, rect)) continue;
+      if (!state_->MaterializeBorrowedStage(surface->desc.key, true, false, evidence)) return false;
+      if (surface->alias_count > 0 && !state_->MaterializeAliasedResolves(surface->desc.key, false, evidence)) return false;
+    }
     if (state_->IsDrawPassActive()) {
       bool disc_c = false, disc_d = false, disc_s = false;
       for (auto* surface : colors) {
@@ -4144,14 +4359,21 @@ bool Backend::ClearSurfaces(const ClearRequest& request, uint64_t& fence, std::s
       if (skip_shadow && IsSquareShadowSize(surface->desc.width, surface->desc.height)) continue;
       HostRect rect;
       if (!ClearRect(state_->render_mode.scale, request, surface->desc.width, surface->desc.height, rect)) continue;
-      if (!state_->MaterializeBorrowedStage(surface->desc.key, true, false, evidence)) return false;
-      if (surface->alias_count > 0 && !state_->MaterializeAliasedResolves(surface->desc.key, false, evidence)) return false;
       if (rect.left == 0 && rect.top == 0 && rect.right == int32_t(surface->desc.width) &&
           rect.bottom == int32_t(surface->desc.height)) {
         if (state_->IsDrawPassActive() && state_->batch.draw_color_surf == surface) state_->EndDrawPass(true, false, false);
         surface->pending_clear_color = true;
         surface->clear_color_val = request.color;
       } else {
+        const uint32_t tw = surface->tex_w ? surface->tex_w : surface->desc.width;
+        const uint32_t th = surface->tex_h ? surface->tex_h : surface->desc.height;
+        const double ax_x = double(tw) / double(surface->desc.width);
+        const double ax_y = double(th) / double(surface->desc.height);
+        const NSUInteger cl = NSUInteger(std::clamp(int32_t(std::lround(rect.left * ax_x)), 0, int32_t(tw)));
+        const NSUInteger ct = NSUInteger(std::clamp(int32_t(std::lround(rect.top * ax_y)), 0, int32_t(th)));
+        const NSUInteger cr = NSUInteger(std::clamp(int32_t(std::lround(rect.right * ax_x)), int32_t(cl), int32_t(tw)));
+        const NSUInteger cb = NSUInteger(std::clamp(int32_t(std::lround(rect.bottom * ax_y)), int32_t(ct), int32_t(th)));
+        if (cr <= cl || cb <= ct) continue;
         if (surface->HasPendingClear()) state_->FlushPendingClear(*surface);
         state_->EndDrawPass();
         state_->EndBlitEncoder();
@@ -4162,17 +4384,10 @@ bool Backend::ClearSurfaces(const ClearRequest& request, uint64_t& fence, std::s
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderPipelineState> clear_pso = state_->GetClearColorPso(surface->desc.samples);
         if (!clear_pso) return MetalError(evidence, "native-metal-clear-color-pso");
-        const uint32_t tw = surface->tex_w ? surface->tex_w : surface->desc.width;
-        const uint32_t th = surface->tex_h ? surface->tex_h : surface->desc.height;
-        const float ax = surface->aux_scale;
-        const NSUInteger cl = NSUInteger(std::clamp(int32_t(std::lround(rect.left * ax)), 0, int32_t(tw)));
-        const NSUInteger ct = NSUInteger(std::clamp(int32_t(std::lround(rect.top * ax)), 0, int32_t(th)));
-        const NSUInteger cr = NSUInteger(std::clamp(int32_t(std::lround(rect.right * ax)), int32_t(cl), int32_t(tw)));
-        const NSUInteger cb = NSUInteger(std::clamp(int32_t(std::lround(rect.bottom * ax)), int32_t(ct), int32_t(th)));
         id<MTLRenderCommandEncoder> enc = [state_->batch.cmd_buf renderCommandEncoderWithDescriptor:rp];
         [enc setRenderPipelineState:clear_pso];
         [enc setViewport:{0.0, 0.0, double(tw), double(th), 0.0, 1.0}];
-        [enc setScissorRect:{cl, ct, std::max<NSUInteger>(1u, cr - cl), std::max<NSUInteger>(1u, cb - ct)}];
+        [enc setScissorRect:{cl, ct, cr - cl, cb - ct}];
         [enc setFragmentBytes:request.color.data() length:16 atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
@@ -4196,46 +4411,52 @@ bool Backend::ClearSurfaces(const ClearRequest& request, uint64_t& fence, std::s
             depth->has_stencil_data = (request.stencil != 0);
           }
         } else {
-          if (depth->HasPendingClear()) state_->FlushPendingClear(*depth);
-          state_->EndDrawPass();
-          state_->EndBlitEncoder();
-          if (!state_->EnsureBuiltInPipelines(evidence)) return false;
-          MTLRenderPassDescriptor* rp = state_->FreshAuxRp();
-          rp.depthAttachment.texture = depth->texture;
-          rp.depthAttachment.loadAction = MTLLoadActionLoad;
-          rp.depthAttachment.storeAction = MTLStoreActionStore;
-          rp.stencilAttachment.texture = depth->texture;
-          if (!request.clear_stencil && depth->stencil_is_zero_lazy) {
-            rp.stencilAttachment.loadAction = MTLLoadActionDontCare;
-            rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
-          } else if (request.clear_stencil && depth->stencil_is_zero_lazy) {
-            rp.stencilAttachment.loadAction = MTLLoadActionClear;
-            rp.stencilAttachment.clearStencil = 0;
+          const uint32_t dtw = depth->tex_w ? depth->tex_w : depth->desc.width;
+          const uint32_t dth = depth->tex_h ? depth->tex_h : depth->desc.height;
+          const double dax_x = double(dtw) / double(depth->desc.width);
+          const double dax_y = double(dth) / double(depth->desc.height);
+          const NSUInteger dl = NSUInteger(std::clamp(int32_t(std::lround(rect.left * dax_x)), 0, int32_t(dtw)));
+          const NSUInteger dt = NSUInteger(std::clamp(int32_t(std::lround(rect.top * dax_y)), 0, int32_t(dth)));
+          const NSUInteger dr = NSUInteger(std::clamp(int32_t(std::lround(rect.right * dax_x)), int32_t(dl), int32_t(dtw)));
+          const NSUInteger db = NSUInteger(std::clamp(int32_t(std::lround(rect.bottom * dax_y)), int32_t(dt), int32_t(dth)));
+          if (dr > dl && db > dt) {
+            if (depth->HasPendingClear()) state_->FlushPendingClear(*depth);
+            state_->EndDrawPass();
+            state_->EndBlitEncoder();
+            if (!state_->EnsureBuiltInPipelines(evidence)) return false;
+            MTLRenderPassDescriptor* rp = state_->FreshAuxRp();
+            rp.depthAttachment.texture = depth->texture;
+            rp.depthAttachment.loadAction = MTLLoadActionLoad;
+            rp.depthAttachment.storeAction = MTLStoreActionStore;
+            rp.stencilAttachment.texture = depth->texture;
+            if (depth->stencil_is_zero_lazy) {
+              rp.stencilAttachment.loadAction = MTLLoadActionClear;
+              rp.stencilAttachment.clearStencil = 0;
+              depth->stencil_is_zero_lazy = false;
+            } else {
+              rp.stencilAttachment.loadAction = MTLLoadActionLoad;
+            }
             rp.stencilAttachment.storeAction = MTLStoreActionStore;
-          } else {
-            rp.stencilAttachment.loadAction = MTLLoadActionLoad;
-            rp.stencilAttachment.storeAction = MTLStoreActionStore;
-          }
-          id<MTLRenderPipelineState> clear_pso = state_->GetClearDepthPso(depth->desc.samples);
-          if (!clear_pso) return MetalError(evidence, "native-metal-clear-depth-pso");
-          id<MTLRenderCommandEncoder> enc = [state_->batch.cmd_buf renderCommandEncoderWithDescriptor:rp];
-          [enc setRenderPipelineState:clear_pso];
-          id<MTLDepthStencilState> dss = (request.clear_depth && request.clear_stencil) ? state_->dss_clear_ds
-                                       : request.clear_depth ? state_->dss_clear_depth
-                                                             : state_->dss_clear_stencil;
-          [enc setDepthStencilState:dss];
-          [enc setStencilReferenceValue:request.stencil];
-          [enc setViewport:{0.0, 0.0, double(depth->desc.width), double(depth->desc.height), 0.0, 1.0}];
-          [enc setScissorRect:{NSUInteger(rect.left), NSUInteger(rect.top),
-                               NSUInteger(rect.right - rect.left), NSUInteger(rect.bottom - rect.top)}];
-          const float z = request.depth;
-          [enc setVertexBytes:&z length:sizeof(z) atIndex:0];
-          [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-          [enc endEncoding];
-          ++state_->prof_rp;
-          if (request.clear_stencil) {
-            depth->stencil_is_zero_lazy = false;
-            depth->has_stencil_data = true;
+            id<MTLRenderPipelineState> clear_pso = state_->GetClearDepthPso(depth->desc.samples);
+            if (!clear_pso) return MetalError(evidence, "native-metal-clear-depth-pso");
+            id<MTLRenderCommandEncoder> enc = [state_->batch.cmd_buf renderCommandEncoderWithDescriptor:rp];
+            [enc setRenderPipelineState:clear_pso];
+            id<MTLDepthStencilState> dss = (request.clear_depth && request.clear_stencil) ? state_->dss_clear_ds
+                                         : request.clear_depth ? state_->dss_clear_depth
+                                                               : state_->dss_clear_stencil;
+            [enc setDepthStencilState:dss];
+            [enc setStencilReferenceValue:request.stencil];
+            [enc setViewport:{0.0, 0.0, double(dtw), double(dth), 0.0, 1.0}];
+            [enc setScissorRect:{dl, dt, dr - dl, db - dt}];
+            const float z = request.depth;
+            [enc setVertexBytes:&z length:sizeof(z) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+            ++state_->prof_rp;
+            if (request.clear_stencil) {
+              depth->stencil_is_zero_lazy = false;
+              depth->has_stencil_data = true;
+            }
           }
         }
       }
@@ -4445,8 +4666,8 @@ bool Backend::StageFront(uint32_t key, uint32_t& slot, std::string& evidence) {
     if (t.depth || !t.content_defined) return MetalError(evidence, "native-present-content-undefined");
     src_tex = t.texture;
     last = &t.last_use;
-    width = t.width;
-    height = t.height;
+    width = uint32_t(src_tex.width);
+    height = uint32_t(src_tex.height);
     if (t.alias_surface_key != 0) {
       stage_src_key = t.alias_surface_key;
       stage_src_is_surf = true;
@@ -4457,8 +4678,8 @@ bool Backend::StageFront(uint32_t key, uint32_t& slot, std::string& evidence) {
     surf_to_flush = &t;
     src_tex = t.texture;
     last = &t.last_use;
-    width = t.desc.width;
-    height = t.desc.height;
+    width = uint32_t(src_tex.width);
+    height = uint32_t(src_tex.height);
   } else {
     return MetalError(evidence, "native-stage-source-unknown");
   }
@@ -4478,6 +4699,9 @@ bool Backend::StageFront(uint32_t key, uint32_t& slot, std::string& evidence) {
                              copies[0].source.bottom == int32_t(height));
 
   if (zero_copy_ok) {
+    if (surf_to_flush && s.IsDrawPassActive() && s.batch.draw_color_surf == surf_to_flush) {
+      s.EndDrawPass();
+    }
     // Zero-Copy StageFront: skip full-frame blit; Present() samples src_tex directly in the same CB!
     stage.borrowed_tex = src_tex;
     stage.width = width;
@@ -4554,53 +4778,58 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
     return skipped("window-empty");
   }
 
-  // Acquire GPU lifecycle lock BEFORE nextDrawable so app backgrounding cannot race with Present!
-  IosGpuScopeGuard gpu_scope;
-
+  bool used_metalfx_out = false;
+  uint32_t dw = 0, dh = 0;
+  uint64_t seq = 0;
+  bool ui = false;
+  id<MTLBuffer> readback_buf = nil;
+  size_t readback_bytes = 0;
   const char* reason = nullptr;
-  // v16 Late nextDrawable: commit finished 3D scene CB BEFORE blocking in [metal_layer nextDrawable]
-  // so the Apple A19 GPU immediately starts executing the 3D frame with zero idle bubble!
-  if (s.use_late_drawable && s.batch_open) {
-    if (!s.CloseBatch(reason)) return MetalError(evidence, reason);
-  }
+  {
+    // Acquire GPU lifecycle lock ONLY around drawable acquire + encode + commit (released before disk I/O / wait!)
+    IosGpuScopeGuard gpu_scope;
 
-  @autoreleasepool {
-    if (!s.EnsureBuiltInPipelines(evidence)) return false;
-
-    const CGSize cur_sz = s.metal_layer.drawableSize;
-    uint32_t dw = uint32_t(std::lround(cur_sz.width));
-    uint32_t dh = uint32_t(std::lround(cur_sz.height));
-    if (dw == 0 || dh == 0) {
-      dw = width_now;
-      dh = height_now;
-      s.metal_layer.drawableSize = CGSizeMake(dw, dh);
-    }
-    s.swap_w = dw;
-    s.swap_h = dh;
-
-    if (naruto_ios_gpu_is_paused()) {
+    // v16 Late nextDrawable: commit finished 3D scene CB BEFORE blocking in [metal_layer nextDrawable]
+    // so the Apple A19 GPU immediately starts executing the 3D frame with zero idle bubble!
+    if (s.use_late_drawable && s.batch_open) {
       if (!s.CloseBatch(reason)) return MetalError(evidence, reason);
-      return skipped("paused");
     }
-    id<CAMetalDrawable> drawable = nil;
-    bool from_display_link = false;
-    if (@available(iOS 17.0, *)) {
-      if (s.use_displaylink && s.display_link_host) {
-        drawable = [(NarutoMetalDisplayLinkHost*)s.display_link_host acquireDrawableWithTimeoutMs:28];
-        if (drawable) from_display_link = true;
+
+    @autoreleasepool {
+      if (!s.EnsureBuiltInPipelines(evidence)) return false;
+
+      const CGSize cur_sz = s.metal_layer.drawableSize;
+      dw = uint32_t(std::lround(cur_sz.width));
+      dh = uint32_t(std::lround(cur_sz.height));
+      if (dw == 0 || dh == 0) {
+        dw = width_now;
+        dh = height_now;
+        s.metal_layer.drawableSize = CGSizeMake(dw, dh);
       }
-    }
-    if (!drawable) {
+      s.swap_w = dw;
+      s.swap_h = dh;
+
       if (naruto_ios_gpu_is_paused()) {
-        if (!s.CloseBatch(reason)) return MetalError(evidence, reason);
-        return skipped("paused");
+        return skipped("gpu-paused");
       }
-      drawable = [s.metal_layer nextDrawable];
-    }
-    if (!drawable || !drawable.texture) {
-      if (!s.CloseBatch(reason)) return MetalError(evidence, reason);
-      return skipped("no-drawable");
-    }
+      id<CAMetalDrawable> drawable = nil;
+      bool from_display_link = false;
+      if (@available(iOS 17.0, *)) {
+        if (s.use_displaylink && s.display_link_host) {
+          drawable = [(NarutoMetalDisplayLinkHost*)s.display_link_host acquireDrawableWithTimeoutMs:28];
+          if (drawable) from_display_link = true;
+        }
+      }
+      if (!drawable && !naruto_ios_gpu_is_paused()) {
+        drawable = [s.metal_layer nextDrawable];
+      }
+      if (naruto_ios_gpu_is_paused()) {
+        return skipped("gpu-paused");
+      }
+      if (!drawable || !drawable.texture) {
+        if (!s.CloseBatch(reason)) return MetalError(evidence, reason);
+        return skipped("no-drawable");
+      }
     if (!s.OpenBatch(reason)) return MetalError(evidence, reason);
     s.EndDrawPass();
     s.EndBlitEncoder();
@@ -4653,7 +4882,7 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
 
     // Reuse the SAME MTLCommandBuffer from the frame batch -> 1 commit/frame!
     id<MTLCommandBuffer> cb = s.batch.cmd_buf;
-    const uint64_t seq = s.batch.sequence;
+    seq = s.batch.sequence;
 
     const uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     const bool want_metalfx = s.ShouldRunMetalFx(now_ns);
@@ -4737,15 +4966,15 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
     }
 
     // Merge RmlUi directly into the SAME Render Pass (eliminates tile store + MTLLoadActionLoad!)
-    const bool ui = s.UiFrameVisible();
+    ui = s.UiFrameVisible();
     if (ui && !s.DrawUiIntoEncoder(present_enc, dw, dh, seq, evidence)) {
       [present_enc endEncoding];
       return false;
     }
     [present_enc endEncoding];
+    used_metalfx_out = use_fx;
 
-    id<MTLBuffer> readback_buf = nil;
-    const size_t readback_bytes = size_t(dw) * dh * 4;
+    readback_bytes = size_t(dw) * dh * 4;
     if (capture) {
       readback_buf = [s.device newBufferWithLength:readback_bytes options:MTLResourceStorageModeShared];
       if (!readback_buf) return MetalError(evidence, "native-present-readback");
@@ -4803,23 +5032,24 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
       std::fprintf(stderr, "[ios_metal] First frame presented (%ux%u, stage=%ux%u, ui=%d, fx=%d, wide=%d, gammaIdent=%d)\n",
                    dw, dh, stage.width, stage.height, ui ? 1 : 0, use_fx ? 1 : 0, wide_mode, s.gamma_is_identity ? 1 : 0);
     }
+    }  // @autoreleasepool
+  }  // end IosGpuScopeGuard before capture wait / archive disk I/O / DRS
 
-    if (capture) {
-      if (!s.completion->WaitFor(seq, kWaitBudget)) return MetalError(evidence, "native-present-capture-wait");
-      width = dw;
-      height = dh;
-      const auto* ptr = static_cast<const uint8_t*>([readback_buf contents]);
-      bgra.assign(ptr, ptr + readback_bytes);
-    }
-
-    naruto_ios_note_frame_present();
-    s.UpdateThermalAndProf(use_fx);
-
-    presented = true;
-    evidence = fmt::format("{{\"presented\":true,\"backend\":\"Native/Metal3\",\"size\":[{},{}],\"fence\":{},\"ui\":{}}}",
-                           dw, dh, seq, ui);
-    return true;
+  if (capture) {
+    if (!s.completion->WaitFor(seq, kWaitBudget)) return MetalError(evidence, "native-present-capture-wait");
+    width = dw;
+    height = dh;
+    const auto* ptr = static_cast<const uint8_t*>([readback_buf contents]);
+    bgra.assign(ptr, ptr + readback_bytes);
   }
+
+  naruto_ios_note_frame_present();
+  s.UpdateThermalAndProf(used_metalfx_out);
+
+  presented = true;
+  evidence = fmt::format("{{\"presented\":true,\"backend\":\"Native/Metal3\",\"size\":[{},{}],\"fence\":{},\"ui\":{}}}",
+                         dw, dh, seq, ui);
+  return true;
 }
 
 bool Backend::UploadUiTexture(uint32_t key, uint32_t width, uint32_t height,
@@ -4940,11 +5170,12 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
   if (!s.MaterializeBorrowedStage(request.dest_key, false, false, evidence)) return false;
 
   @autoreleasepool {
-    auto& dest = s.textures[request.dest_key];
     // v18 30Hz Shadow Map Amortization (256x256 / 128x128 square maps on Thermal Fair+)
     if (!depth && IsSquareShadowSize(host.dest_width, host.dest_height)) {
       if (s.ShouldSkipShadowThisFrame()) {
-        if (dest.texture && dest.content_defined && dest.width == host.dest_width && dest.height == host.dest_height) {
+        auto dit = s.textures.find(request.dest_key);
+        if (dit != s.textures.end() && dit->second.texture && dit->second.content_defined &&
+            dit->second.width == host.dest_width && dit->second.height == host.dest_height) {
           ++s.prof_sh_half;
           fence = s.batch_open ? s.batch.sequence : (s.next_sequence - 1);
           evidence = fmt::format("{{\"resolved\":true,\"halfrate\":true,\"fence\":{},\"source\":{},\"dest\":{}}}",
@@ -4968,6 +5199,7 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
 
     const char* reason = nullptr;
     if (!s.OpenBatch(reason)) return MetalError(evidence, reason);
+    auto& dest = s.textures[request.dest_key];
     if (source.HasPendingClear()) s.FlushPendingClear(source);
     ++s.prof_resolves;
 
@@ -4983,7 +5215,7 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
 
     // v16 Lazy CoW Resolve for 1x color full-surface copies (skips blit unless source is later mutated!)
     bool did_lazy_alias = false;
-    if (s.use_lazy_resolve && !depth && source.desc.samples == 1 && !request.has_rect &&
+    if (s.use_lazy_resolve && source.cow_misses < 2u && !depth && source.desc.samples == 1 && !request.has_rect &&
         host.dest_x == 0 && host.dest_y == 0 && same_size_req) {
       const auto copies = ResolveCopies(s.render_mode.scale, box, 0, 0);
       if (copies.size() == 1 && copies[0].dest_x == 0 && copies[0].dest_y == 0 &&
@@ -5010,9 +5242,9 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
 
     if (!did_lazy_alias) {
       s.DetachTextureAlias(dest);
-      const float ax = (!depth && source.desc.samples == 1) ? source.aux_scale : 1.0f;
-      const uint32_t dtw = (ax < 0.999f) ? std::max(8u, uint32_t(std::lround(host.dest_width * ax))) : host.dest_width;
-      const uint32_t dth = (ax < 0.999f) ? std::max(8u, uint32_t(std::lround(host.dest_height * ax))) : host.dest_height;
+      const float ax = source.aux_scale;
+      const uint32_t dtw = (ax < 0.999f) ? (same_size_req && source.tex_w ? source.tex_w : std::max(8u, uint32_t(std::lround(host.dest_width * ax)))) : host.dest_width;
+      const uint32_t dth = (ax < 0.999f) ? (same_size_req && source.tex_h ? source.tex_h : std::max(8u, uint32_t(std::lround(host.dest_height * ax)))) : host.dest_height;
       if (!dest.owned_texture || dest.width != host.dest_width || dest.height != host.dest_height ||
           dest.tex_w != dtw || dest.tex_h != dth || dest.depth != depth || (sampled && !dest.render_target)) {
         if (dest.owned_texture) {
@@ -5087,28 +5319,44 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
         const auto copies = ResolveCopies(s.render_mode.scale, {0, 0, dest.width, dest.height}, 0, 0);
         if (copies.size() > 1) {
           id<MTLBlitCommandEncoder> blit = s.BlitEncoder();
+          const double d_ax_x = double(dtw) / double(dest.width);
+          const double d_ax_y = double(dth) / double(dest.height);
           for (size_t i = 1; i < copies.size(); ++i) {
             const auto& g = copies[i];
+            if (g.source.right <= g.source.left || g.source.bottom <= g.source.top) continue;
+            const uint32_t sx = std::min(dtw - 1u, uint32_t(std::lround(g.source.left * d_ax_x)));
+            const uint32_t sy = std::min(dth - 1u, uint32_t(std::lround(g.source.top * d_ax_y)));
+            const uint32_t dx = std::min(dtw - 1u, uint32_t(std::lround(g.dest_x * d_ax_x)));
+            const uint32_t dy = std::min(dth - 1u, uint32_t(std::lround(g.dest_y * d_ax_y)));
+            const uint32_t cw = std::min({uint32_t(std::lround((g.source.right - g.source.left) * d_ax_x)), dtw - sx, dtw - dx});
+            const uint32_t ch = std::min({uint32_t(std::lround((g.source.bottom - g.source.top) * d_ax_y)), dth - sy, dth - dy});
+            if (cw == 0u || ch == 0u) continue;
             [blit copyFromTexture:dest.texture
                       sourceSlice:0 sourceLevel:0
-                     sourceOrigin:MTLOriginMake(g.source.left, g.source.top, 0)
-                       sourceSize:MTLSizeMake(g.source.right - g.source.left, g.source.bottom - g.source.top, 1)
+                     sourceOrigin:MTLOriginMake(sx, sy, 0)
+                       sourceSize:MTLSizeMake(cw, ch, 1)
                         toTexture:dest.texture
                  destinationSlice:0 destinationLevel:0
-                destinationOrigin:MTLOriginMake(g.dest_x, g.dest_y, 0)];
+                destinationOrigin:MTLOriginMake(dx, dy, 0)];
           }
         }
       } else {
         id<MTLBlitCommandEncoder> blit = s.BlitEncoder();
         const uint32_t stw = source.tex_w ? source.tex_w : source.desc.width;
         const uint32_t sth = source.tex_h ? source.tex_h : source.desc.height;
+        const double s_ax_x = double(stw) / double(source.desc.width);
+        const double s_ax_y = double(sth) / double(source.desc.height);
+        const double d_ax_x = double(dtw) / double(host.dest_width);
+        const double d_ax_y = double(dth) / double(host.dest_height);
         for (const GapCopy& g : ResolveCopies(s.render_mode.scale, box, host.dest_x, host.dest_y)) {
-          const uint32_t sx = std::min(stw - 1u, uint32_t(std::lround(g.source.left * ax)));
-          const uint32_t sy = std::min(sth - 1u, uint32_t(std::lround(g.source.top * ax)));
-          const uint32_t dx = std::min(dtw - 1u, uint32_t(std::lround(g.dest_x * ax)));
-          const uint32_t dy = std::min(dth - 1u, uint32_t(std::lround(g.dest_y * ax)));
-          const uint32_t cw = std::max(1u, std::min({uint32_t(std::lround((g.source.right - g.source.left) * ax)), stw - sx, dtw - dx}));
-          const uint32_t ch = std::max(1u, std::min({uint32_t(std::lround((g.source.bottom - g.source.top) * ax)), sth - sy, dth - dy}));
+          if (g.source.right <= g.source.left || g.source.bottom <= g.source.top) continue;
+          const uint32_t sx = std::min(stw - 1u, uint32_t(std::lround(g.source.left * s_ax_x)));
+          const uint32_t sy = std::min(sth - 1u, uint32_t(std::lround(g.source.top * s_ax_y)));
+          const uint32_t dx = std::min(dtw - 1u, uint32_t(std::lround(g.dest_x * d_ax_x)));
+          const uint32_t dy = std::min(dth - 1u, uint32_t(std::lround(g.dest_y * d_ax_y)));
+          const uint32_t cw = std::min({uint32_t(std::lround((g.source.right - g.source.left) * s_ax_x)), stw - sx, dtw - dx});
+          const uint32_t ch = std::min({uint32_t(std::lround((g.source.bottom - g.source.top) * s_ax_y)), sth - sy, dth - dy});
+          if (cw == 0u || ch == 0u) continue;
           [blit copyFromTexture:source.texture
                     sourceSlice:0 sourceLevel:0
                    sourceOrigin:MTLOriginMake(sx, sy, 0)
@@ -5500,7 +5748,10 @@ bool Backend::UploadBuffer(const BufferUpload& u, std::string& evidence) {
         }
         b = State::Buffer{};
       }
-      b.buffer = [s.device newBufferWithLength:u.bytes options:MTLResourceStorageModeShared];
+      const MTLResourceOptions vb_opts = s.use_upload_wc
+          ? (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined)
+          : MTLResourceStorageModeShared;
+      b.buffer = [s.device newBufferWithLength:u.bytes options:vb_opts];
       if (!b.buffer) {
         s.buffers.erase(u.key);
         return MetalError(evidence, "native-metal-buffer-create");
@@ -5533,13 +5784,19 @@ bool Backend::UploadBuffer(const BufferUpload& u, std::string& evidence) {
         b.buffer = b.ring[free_idx].buffer;
         b.ring[free_idx] = std::move(prev);
       } else if (b.ring.size() < 4) {
-        id<MTLBuffer> fresh = [s.device newBufferWithLength:u.bytes options:MTLResourceStorageModeShared];
+        const MTLResourceOptions vb_opts = s.use_upload_wc
+            ? (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined)
+            : MTLResourceStorageModeShared;
+        id<MTLBuffer> fresh = [s.device newBufferWithLength:u.bytes options:vb_opts];
         if (!fresh) return MetalError(evidence, "native-metal-buffer-ring-create");
         b.ring.push_back({b.buffer, b.last_use});
         b.buffer = fresh;
       } else {
         // All 4 ring slots busy: copy via fresh buffer & safely retire old one until GPU finishes
-        id<MTLBuffer> fresh = [s.device newBufferWithLength:u.bytes options:MTLResourceStorageModeShared];
+        const MTLResourceOptions vb_opts = s.use_upload_wc
+            ? (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined)
+            : MTLResourceStorageModeShared;
+        id<MTLBuffer> fresh = [s.device newBufferWithLength:u.bytes options:vb_opts];
         if (!fresh) return MetalError(evidence, "native-metal-buffer-spill-create");
         State::Buffer retired;
         retired.buffer = b.buffer;
@@ -5636,7 +5893,9 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       s.batch.draw_depth_surf && !s.batch.draw_depth_surf->HasPendingClear() &&
       s.batch.draw_depth_surf->desc.samples == color->desc.samples &&
       s.batch.draw_depth_surf->desc.width >= color->desc.width &&
-      s.batch.draw_depth_surf->desc.height >= color->desc.height) {
+      s.batch.draw_depth_surf->desc.height >= color->desc.height &&
+      s.batch.draw_depth_surf->tex_w >= color->tex_w &&
+      s.batch.draw_depth_surf->tex_h >= color->tex_h) {
     depth = s.batch.draw_depth_surf;
     ++s.prof_kept_d;
   }
@@ -5644,7 +5903,9 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       s.batch.draw_depth_surf == depth && s.batch.draw_color_surf &&
       s.batch.draw_color_surf->desc.samples == depth->desc.samples &&
       s.batch.draw_color_surf->desc.width == depth->desc.width &&
-      s.batch.draw_color_surf->desc.height == depth->desc.height) {
+      s.batch.draw_color_surf->desc.height == depth->desc.height &&
+      s.batch.draw_color_surf->tex_w == depth->tex_w &&
+      s.batch.draw_color_surf->tex_h == depth->tex_h) {
     color = s.batch.draw_color_surf;
     ++s.prof_kept_c;
   }
@@ -5764,8 +6025,11 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
     std::memset(shared.data(), 0, 256);
     std::memset(shared.data() + 288, 0, 32);
     const auto& scale = s.render_mode.scale;
-    const float ax = target.aux_scale;
-    const float inv_scale[2]{1.0f / (scale.x * ax), 1.0f / (scale.y * ax)};
+    const uint32_t tw = target.tex_w ? target.tex_w : target.desc.width;
+    const uint32_t th = target.tex_h ? target.tex_h : target.desc.height;
+    const double ax_x = double(tw) / double(target.desc.width);
+    const double ax_y = double(th) / double(target.desc.height);
+    const float inv_scale[2]{float(1.0 / (scale.x * ax_x)), float(1.0 / (scale.y * ax_y))};
     std::memcpy(shared.data() + 280, inv_scale, 8);
 
     bool use_rset = false;
@@ -5788,7 +6052,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       MTLResourceID slot_smp_id[21];
       uint32_t mask2d = 0, maskCube = 0, maskSmp = 0;
 
-      const int thermal_st_now = naruto_ios_get_thermal_state();
+      const int eff_tier_now = std::max(naruto_ios_get_thermal_state(), s.gpu_load_tier);
       for (const auto& t : r.textures) {
         if (t.reg >= 20) return MetalError(evidence, "native-draw-texture-register");
         __unsafe_unretained id<MTLTexture> view = nil;
@@ -5858,7 +6122,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
         }
         if (!use_rset && bound_tex_count < bound_textures.size()) bound_textures[bound_tex_count++] = view;
 
-        slot_smp_id[slot] = s.GetSamplerId(t, thermal_st_now);
+        slot_smp_id[slot] = s.GetSamplerId(t, eff_tier_now);
         maskSmp |= (1u << slot);
 
         const uint32_t img_off = (t.reg < 16) ? ((t.cube ? 128u : 0u) + t.reg * 4u) : (288u + (t.reg - 16u) * 4u);
@@ -5998,9 +6262,10 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       std::memcpy(cpu + idx_at, r.indices.data(), idx_bytes);
     }
 
-    // Flush depth pending clear if dimensions differ from color target
+    // Flush depth pending clear if physical or logical dimensions differ from color target
     if (depth && (depth->pending_clear_depth || depth->pending_clear_stencil) &&
-        (depth->desc.width != target.desc.width || depth->desc.height != target.desc.height)) {
+        (depth->desc.width != target.desc.width || depth->desc.height != target.desc.height ||
+         depth->tex_w != target.tex_w || depth->tex_h != target.tex_h)) {
       s.FlushPendingClear(*depth);
     }
     const bool clear_c = color && color->pending_clear_color;
@@ -6015,28 +6280,26 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
     }
 
     const HostViewport host = ViewportInHost(scale, r.viewport);
-    const MTLViewport vp{double(host.x) * ax, double(host.y) * ax,
-                         double(host.width) * ax, double(host.height) * ax,
+    const MTLViewport vp{double(host.x) * ax_x, double(host.y) * ax_y,
+                         double(host.width) * ax_x, double(host.height) * ax_y,
                          double(r.viewport[4]), double(r.viewport[5])};
     const int32_t log_l = std::clamp(scale.X(r.scissor[0]), 0, int32_t(target.desc.width));
     const int32_t log_t = std::clamp(scale.Y(r.scissor[1]), 0, int32_t(target.desc.height));
     const int32_t log_r = std::clamp(scale.X(r.scissor[2]), log_l, int32_t(target.desc.width));
     const int32_t log_b = std::clamp(scale.Y(r.scissor[3]), log_t, int32_t(target.desc.height));
-    const uint32_t tw = target.tex_w ? target.tex_w : target.desc.width;
-    const uint32_t th = target.tex_h ? target.tex_h : target.desc.height;
-    const int32_t left = (ax < 0.999f) ? std::clamp(int32_t(std::lround(log_l * ax)), 0, int32_t(tw)) : log_l;
-    const int32_t top = (ax < 0.999f) ? std::clamp(int32_t(std::lround(log_t * ax)), 0, int32_t(th)) : log_t;
-    const int32_t right = (ax < 0.999f) ? std::clamp(int32_t(std::lround(log_r * ax)), left, int32_t(tw)) : log_r;
-    const int32_t bottom = (ax < 0.999f) ? std::clamp(int32_t(std::lround(log_b * ax)), top, int32_t(th)) : log_b;
+    const bool scaled_rt = (tw != target.desc.width || th != target.desc.height);
+    const int32_t left = scaled_rt ? std::clamp(int32_t(std::lround(log_l * ax_x)), 0, int32_t(tw)) : log_l;
+    const int32_t top = scaled_rt ? std::clamp(int32_t(std::lround(log_t * ax_y)), 0, int32_t(th)) : log_t;
+    const int32_t right = scaled_rt ? std::clamp(int32_t(std::lround(log_r * ax_x)), left, int32_t(tw)) : log_r;
+    const int32_t bottom = scaled_rt ? std::clamp(int32_t(std::lround(log_b * ax_y)), top, int32_t(th)) : log_b;
     const uint32_t sw = uint32_t(std::max(0, right - left));
     const uint32_t sh = uint32_t(std::max(0, bottom - top));
 
     if (color) color->last_use = s.batch.sequence;
     if (depth) {
       depth->last_use = s.batch.sequence;
-      if (!s.use_deferred_pass && r.stencil_enable) {
+      if (r.stencil_enable && sw > 0 && sh > 0) {
         s.batch.pass_stencil_used = true;
-        depth->stencil_is_zero_lazy = false;
         depth->has_stencil_data = true;
       }
     }
@@ -6119,9 +6382,11 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
             rp.depthAttachment.storeAction = MTLStoreActionUnknown;
             if (clear_d) { rp.depthAttachment.clearDepth = depth->clear_depth_val; depth->pending_clear_depth = false; }
             rp.stencilAttachment.texture = depth->texture;
-            rp.stencilAttachment.loadAction = clear_s ? MTLLoadActionClear : MTLLoadActionLoad;
+            const bool eff_nd_clear_s = clear_s || depth->stencil_is_zero_lazy;
+            rp.stencilAttachment.loadAction = eff_nd_clear_s ? MTLLoadActionClear : MTLLoadActionLoad;
             rp.stencilAttachment.storeAction = MTLStoreActionUnknown;
-            if (clear_s) { rp.stencilAttachment.clearStencil = depth->clear_stencil_val; depth->pending_clear_stencil = false; }
+            if (clear_s) { rp.stencilAttachment.clearStencil = depth->clear_stencil_val; depth->pending_clear_stencil = false; depth->stencil_is_zero_lazy = false; }
+            else if (depth->stencil_is_zero_lazy) { rp.stencilAttachment.clearStencil = 0; depth->stencil_is_zero_lazy = false; }
           } else {
             rp.depthAttachment.texture = nil;
             rp.depthAttachment.loadAction = MTLLoadActionDontCare;
@@ -6130,6 +6395,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
             rp.stencilAttachment.loadAction = MTLLoadActionDontCare;
             rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
           }
+          s.EndBlitEncoder();
           s.batch.render_enc = [s.batch.cmd_buf renderCommandEncoderWithDescriptor:rp];
           if (!s.batch.render_enc) return MetalError(evidence, "native-metal-render-encoder");
           s.batch.draw_pass_active = true;

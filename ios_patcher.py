@@ -533,9 +533,14 @@ static void narutoIOSResumeAudioSequenced(void) {
                     session, setCatSel, catName, &err);
             }
             err = nil;
+            SEL setRateSel = NSSelectorFromString(@"setPreferredSampleRate:error:");
+            if ([session respondsToSelector:setRateSel]) {
+                ((BOOL (*)(id, SEL, double, NSError**))objc_msgSend)(session, setRateSel, 48000.0, &err);
+            }
+            err = nil;
             SEL setDurSel = NSSelectorFromString(@"setPreferredIOBufferDuration:error:");
             if ([session respondsToSelector:setDurSel]) {
-                ((BOOL (*)(id, SEL, double, NSError**))objc_msgSend)(session, setDurSel, 0.025, &err);
+                ((BOOL (*)(id, SEL, double, NSError**))objc_msgSend)(session, setDurSel, 1024.0 / 48000.0, &err);
             }
             err = nil;
             SEL setActiveSel = NSSelectorFromString(@"setActive:error:");
@@ -1570,7 +1575,7 @@ def patch_plume(pc: Path, plume: Path):
             '\n#endif\n'
         )
 
-    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V26')
+    patch_file(plume_mm, transform_mm, tag='PLUME_UIKIT_V28')
 
 
 def patch_volk_ios(plume: Path):
@@ -3384,8 +3389,14 @@ def patch_ios_sdl_audio_hook(pc: Path, sdk: Path):
         '#include <SDL3/SDL_audio.h>\n'
         '#include <dlfcn.h>\n'
         '#include <cstdint>\n'
+        'static inline void naruto_ios_pre_audio_open() {\n'
+        '  using PrepFn = void (*)(void);\n'
+        '  static PrepFn fn = reinterpret_cast<PrepFn>(dlsym(RTLD_DEFAULT, "naruto_ios_prepare_audio_session"));\n'
+        '  if (fn) fn();\n'
+        '}\n'
         'static inline SDL_AudioDeviceID naruto_ios_open_audio_dev(\n'
         '    SDL_AudioDeviceID devid, const SDL_AudioSpec* spec) {\n'
+        '  naruto_ios_pre_audio_open();\n'
         '  SDL_AudioDeviceID opened = SDL_OpenAudioDevice(devid, spec);\n'
         '  if (opened != 0) {\n'
         '    using RegFn = void (*)(uint32_t);\n'
@@ -3397,6 +3408,7 @@ def patch_ios_sdl_audio_hook(pc: Path, sdk: Path):
         'static inline SDL_AudioStream* naruto_ios_open_audio_stream(\n'
         '    SDL_AudioDeviceID devid, const SDL_AudioSpec* spec,\n'
         '    SDL_AudioStreamCallback callback, void* userdata) {\n'
+        '  naruto_ios_pre_audio_open();\n'
         '  SDL_AudioStream* stream = SDL_OpenAudioDeviceStream(devid, spec, callback, userdata);\n'
         '  if (stream) {\n'
         '    SDL_AudioDeviceID opened = SDL_GetAudioStreamDevice(stream);\n'
@@ -3457,7 +3469,7 @@ def patch_ios_sdl_audio_hook(pc: Path, sdk: Path):
                     + updated
                 )
 
-            patch_file(p, transform, tag='IOS_SDL_AUDIO_LIFECYCLE_V1', quiet_miss=True)
+            patch_file(p, transform, tag='IOS_SDL_AUDIO_LIFECYCLE_V2', quiet_miss=True)
 
 
 def patch_sdk_thread_qos(pc: Path, sdk: Path):
@@ -3514,7 +3526,18 @@ def patch_sdk_thread_qos(pc: Path, sdk: Path):
         '         std::strstr(name, "render") || std::strstr(name, "Render") ||\n'
         '         std::strstr(name, "present")|| std::strstr(name, "Present")||\n'
         '         std::strstr(name, "vulkan") || std::strstr(name, "Vulkan") ||\n'
-        '         std::strstr(name, "plume")  || std::strstr(name, "Plume");\n'
+        '         std::strstr(name, "plume")  || std::strstr(name, "Plume")  ||\n'
+        '         std::strstr(name, "Audio")  || std::strstr(name, "audio")  ||\n'
+        '         std::strstr(name, "APU")    || std::strstr(name, "apu")    ||\n'
+        '         std::strstr(name, "XMA")    || std::strstr(name, "xma")    ||\n'
+        '         std::strstr(name, "Sound")  || std::strstr(name, "sound")  ||\n'
+        '         std::strstr(name, "Mixer")  || std::strstr(name, "mixer")  ||\n'
+        '         std::strstr(name, "Voice")  || std::strstr(name, "voice")  ||\n'
+        '         std::strstr(name, "Stream") || std::strstr(name, "stream") ||\n'
+        '         std::strstr(name, "XAudio") || std::strstr(name, "xaudio") ||\n'
+        '         std::strstr(name, "Decode") || std::strstr(name, "decode") ||\n'
+        '         std::strstr(name, "Media")  || std::strstr(name, "media")  ||\n'
+        '         std::strstr(name, "SDL")    || std::strstr(name, "Music")  || std::strstr(name, "BGM");\n'
         '}\n'
         'static inline bool naruto_ios_is_pipeline_thread_name(const char* name) {\n'
         '  if (!name) return false;\n'
@@ -3524,13 +3547,12 @@ def patch_sdk_thread_qos(pc: Path, sdk: Path):
         'static inline bool naruto_ios_is_bg_thread_name(const char* name) {\n'
         '  if (!name) return false;\n'
         '  return std::strstr(name, "Logger") || std::strstr(name, "Log") ||\n'
-        '         std::strstr(name, "VFS")    || std::strstr(name, "vfs") ||\n'
         '         std::strstr(name, "Cache")  || std::strstr(name, "Saver") ||\n'
         '         std::strstr(name, "Sentry") || std::strstr(name, "sentry");\n'
         '}\n'
         'static inline int naruto_ios_pthread_setname_np(const char* name) {\n'
         '  if (naruto_ios_is_pipeline_thread_name(name)) {\n'
-        '    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);\n'
+        '    pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);\n'
         '  } else if (naruto_ios_is_render_thread_name(name)) {\n'
         '    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);\n'
         '  } else if (naruto_ios_is_bg_thread_name(name)) {\n'
@@ -3580,7 +3602,7 @@ def patch_sdk_thread_qos(pc: Path, sdk: Path):
                             any_ch = True
                     return (''.join(hdrs) + updated) if any_ch else t
 
-                patch_file(p, transform_pthreads, tag='IOS_PTHREAD_QOS_BOOST_V7', quiet_miss=True)
+                patch_file(p, transform_pthreads, tag='IOS_PTHREAD_QOS_BOOST_V9', quiet_miss=True)
 
 
 def patch_sdk_perf_counters_stub(pc: Path, sdk: Path) -> bool:
@@ -5318,49 +5340,262 @@ def patch_ios_menu_polish(pc: Path):
 
 def patch_ios_skip_sentry_and_clean_advanced(pc: Path):
     """1) Completely disables the first-launch Sentry crash-reporting consent modal on iOS.
-    2) Removes desktop/redundant rows from Settings (Advanced tab):
-       Show menu on startup, Check for updates, Create desktop shortcut,
-       FPS counter, Shader compilation indicator, Triple buffering, Sentry/Crash reporting.
-    3) Forces Shader compilation indicator OFF by default in GameConfig."""
-    app_src = pc / 'app/src'
+    2) Auto-discovers & removes the 'COMPILING N SHADERS' bottom-left toast/indicator:
+       - Finds exact row ID & GameConfig::member in settings.cpp / localization files
+       - Forces its GameConfig bool to false by default AND overrides any saved true on TOML load
+       - Cuts the row out of Settings (case-insensitive + auto-discovered IDs)
+       - Hides any matching RmlUi toast/bar/compiling element in RML & RCSS (standalone + embedded)
+    3) Removes desktop/redundant rows from Settings (Advanced tab)."""
+    app_dir = pc / 'app'
+    app_src = app_dir / 'src'
     menu_dir = app_src / 'menu'
     if not menu_dir.is_dir():
         return
 
-    # A. Hide Sentry modal selectors in standalone .rcss files
-    for rcss in sorted((pc / 'app').rglob('*.rcss')):
+    # 0. Auto-discover exact TextId, Settings row ID, GameConfig member, and RML/RCSS selectors
+    #    for the "COMPILING N SHADERS" overlay across the upstream source tree.
+    discovered_text_ids: set[str] = set()
+    discovered_row_ids: set[str] = set()
+    discovered_cfg_members: set[str] = set()
+    discovered_ui_ids: set[str] = {
+        'shader-toast', 'shader_toast', 'shader-indicator', 'shader_indicator',
+        'shader-status', 'shader_status', 'shader-progress', 'shader_progress',
+        'shader-compilation', 'shader_compilation', 'shader-compile', 'shader_compile',
+        'compiling-shaders', 'compiling_shaders', 'compiling-toast', 'compiling_toast',
+        'compiling-banner', 'compiling_banner', 'compiling-indicator', 'compiling_indicator',
+        'pipeline-toast', 'pipeline_toast', 'pipeline-status', 'pipeline_status',
+        'pipeline-indicator', 'pipeline_indicator', 'pipeline-progress', 'pipeline_progress',
+    }
+    discovered_ui_classes: set[str] = {
+        'shader-toast', 'shader_toast', 'shader-indicator', 'shader_indicator',
+        'shader-status', 'shader_status', 'shader-progress', 'shader_progress',
+        'shader-compilation', 'shader_compilation', 'compiling-shaders', 'compiling_shaders',
+        'compiling-toast', 'compiling_toast', 'pipeline-toast', 'pipeline_toast',
+    }
+
+    def _is_shader_toast_token(s: str) -> bool:
+        low = s.lower()
+        if any(ex in low for ex in ('ios_', 'precompil', 'cache', 'clear', 'warm', 'async', 'skip_draw')):
+            return False
+        if 'compiling' in low:
+            return True
+        if 'shader' in low or 'pipeline' in low:
+            return any(k in low for k in (
+                'ind', 'compil', 'toast', 'overlay', 'hud', 'banner', 'notice',
+                'status', 'progress', 'popup', 'bar', 'show', 'badge', 'counter',
+                'notify', 'osd', 'activity', 'pill', 'box', 'panel', 'message', 'widget',
+            ))
+        return False
+
+    # 0a. Scan menu/text files for TextId entries mentioning shader/compiling/шейдер/компил
+    textid_line_re = re.compile(r'\bTextId::([A-Za-z_]\w*)\b')
+    for src in iter_source_files(menu_dir):
+        raw = src.read_text(encoding='utf-8', errors='replace')
+        for ln in raw.splitlines():
+            low = ln.lower()
+            if any(k in low for k in ('compiling', 'shader', 'шейдер', 'компил')):
+                if not any(ex in low for ex in ('precompil', 'cache', 'clear', 'ios_')):
+                    for m in textid_line_re.finditer(ln):
+                        discovered_text_ids.add(m.group(1))
+
+    # 0b. Scan settings.cpp statements AND 4-line windows (catches toggle() AND braced PanelRow{...})
+    settings_cpp = menu_dir / 'settings.cpp'
+    if settings_cpp.is_file():
+        sraw = settings_cpp.read_text(encoding='utf-8', errors='replace')
+        slines = sraw.splitlines()
+        chunks = [m.group(0) for m in re.finditer(r'[^;{}]+;', sraw)]
+        for idx in range(len(slines)):
+            chunks.append('\n'.join(slines[idx:idx + 4]))
+        for stmt in chunks:
+            low_stmt = stmt.lower()
+            if 'ios_' in low_stmt:
+                continue
+            hit = _is_shader_toast_token(stmt)
+            if not hit and discovered_text_ids:
+                for tid in discovered_text_ids:
+                    if f'TextId::{tid}' in stmt:
+                        hit = True
+                        break
+            if not hit:
+                continue
+            m_id = re.search(r'"([A-Za-z0-9_.-]+)"', stmt)
+            if m_id and not m_id.group(1).startswith('ios_'):
+                discovered_row_ids.add(m_id.group(1))
+            for m_mem in re.finditer(r'&GameConfig::([A-Za-z_]\w*)', stmt):
+                discovered_cfg_members.add(m_mem.group(1))
+
+    # 0c. Scan RML/RCSS/C++ for "COMPILING" + "SHADER" UI element IDs and classes
+    id_attr_re = re.compile(r'\bid\s*=\s*"([A-Za-z0-9_-]+)"')
+    cls_attr_re = re.compile(r'\bclass\s*=\s*"([^"]+)"')
+    css_sel_re = re.compile(r'([#.])([A-Za-z][A-Za-z0-9_-]{2,})')
+    for fpath in sorted(app_dir.rglob('*')):
+        if not fpath.is_file() or fpath.suffix.lower() not in ('.rml', '.rcss', '.cpp', '.h', '.hpp', '.inc'):
+            continue
+        if any(part in ('generated', 'third_party', 'thirdparty', '.git') for part in fpath.parts):
+            continue
+        raw = fpath.read_text(encoding='utf-8', errors='replace')
+        low_raw = raw.lower()
+        has_compiling_shader = ('compiling' in low_raw and 'shader' in low_raw)
+        if has_compiling_shader:
+            print(f'[PATCH][SHADER_TOAST][AUDIT] Found compiling+shader reference in {fpath.relative_to(pc)}', flush=True)
+            for m_ge in re.finditer(r'GetElementById\s*\(\s*"([A-Za-z0-9_-]+)"\s*\)', raw):
+                eid = m_ge.group(1)
+                if not any(g in eid.lower() for g in ('root', 'body', 'menu', 'title', 'fps', 'settings', 'dialog', 'modal', 'list', 'tab')):
+                    discovered_ui_ids.add(eid)
+        if not (has_compiling_shader or 'shader' in fpath.name.lower() or 'toast' in fpath.name.lower() or fpath.suffix.lower() in ('.rml', '.rcss')):
+            continue
+        for m in id_attr_re.finditer(raw):
+            if _is_shader_toast_token(m.group(1)):
+                discovered_ui_ids.add(m.group(1))
+        for m in cls_attr_re.finditer(raw):
+            for c in m.group(1).split():
+                if _is_shader_toast_token(c):
+                    discovered_ui_classes.add(c)
+        for m in css_sel_re.finditer(raw):
+            kind, name = m.group(1), m.group(2)
+            if _is_shader_toast_token(name):
+                if kind == '#':
+                    discovered_ui_ids.add(name)
+                else:
+                    discovered_ui_classes.add(name)
+
+    print(
+        f'[PATCH][SHADER_TOAST] Discovered row_ids={sorted(discovered_row_ids)}, '
+        f'cfg_members={sorted(discovered_cfg_members)}, text_ids={sorted(discovered_text_ids)}',
+        flush=True,
+    )
+
+    # A. Hide Sentry modal & shader-compiling toast selectors in standalone & embedded RCSS
+    ui_hide_selectors = (
+        ['#sentry-prompt', '#sentry-modal', '#crash-report-prompt', '#crash-consent',
+         '.sentry-prompt', '.crash-report-modal', '.consent-modal']
+        + [f'#{x}' for x in sorted(discovered_ui_ids)]
+        + [f'.{x}' for x in sorted(discovered_ui_classes)]
+    )
+    hide_rcss_block = (
+        '\n/* NARUTO_IOS_A19_NO_SENTRY_AND_SHADER_TOAST_V2 */\n'
+        + ', '.join(ui_hide_selectors) + ' {\n'
+        '  display: none;\n'
+        '  visibility: hidden;\n'
+        '  opacity: 0;\n'
+        '}\n'
+    )
+
+    for rcss in sorted(app_dir.rglob('*.rcss')):
         if any(part in ('generated', 'third_party', 'thirdparty', '.git') for part in rcss.parts):
             continue
         raw = rcss.read_text(encoding='utf-8', errors='replace')
-        if 'NARUTO_IOS_A19_NO_SENTRY_MODAL' in raw:
+        if 'NARUTO_IOS_A19_NO_SENTRY_AND_SHADER_TOAST_V2' in raw:
             continue
-        rcss.write_text(
-            raw + '\n/* NARUTO_IOS_A19_NO_SENTRY_MODAL */\n'
-                  '#sentry-prompt, #sentry-modal, #crash-report-prompt, #crash-consent, '
-                  '.sentry-prompt, .crash-report-modal, .consent-modal {\n'
-                  '  display: none;\n'
-                  '}\n',
-            encoding='utf-8',
-        )
+        rcss.write_text(raw + hide_rcss_block, encoding='utf-8')
 
-    # B. Short-circuit Sentry prompt functions & force shader indicator default OFF in C++
+    # Also inject into embedded RCSS raw strings inside app/src/menu/ and app/src/ui/
+    raw_str_start_re = re.compile(r'R"([A-Za-z0-9_]{0,16})\(')
+    for src in iter_source_files(app_src):
+        if src.suffix.lower() not in ('.cpp', '.h', '.hpp', '.inc'):
+            continue
+        raw = src.read_text(encoding='utf-8', errors='replace')
+        if 'NARUTO_IOS_A19_NO_SENTRY_AND_SHADER_TOAST_V2' in raw or 'R"' not in raw:
+            continue
+        out_chunks: list[str] = []
+        pos = 0
+        changed_rcss = False
+        n = len(raw)
+        while pos < n:
+            m = raw_str_start_re.search(raw, pos)
+            if not m:
+                out_chunks.append(raw[pos:])
+                break
+            delim = m.group(1)
+            body_start = m.end()
+            close_tok = f'){delim}"'
+            close_idx = raw.find(close_tok, body_start)
+            if close_idx == -1:
+                out_chunks.append(raw[pos:])
+                break
+            body = raw[body_start:close_idx]
+            looks_rcss = (
+                '{' in body and '}' in body
+                and any(k in body for k in ('font-family:', 'background-color:', 'border-radius:', 'position:'))
+                and '<rml' not in body.lower() and '<body' not in body.lower()
+            )
+            out_chunks.append(raw[pos:body_start])
+            if looks_rcss:
+                out_chunks.append(body + hide_rcss_block)
+                changed_rcss = True
+            else:
+                out_chunks.append(body)
+            out_chunks.append(close_tok)
+            pos = close_idx + len(close_tok)
+        if changed_rcss:
+            src.write_text(''.join(out_chunks), encoding='utf-8')
+            print(f'[PATCH][SHADER_TOAST][RCSS] Hidden in embedded RCSS: {src.relative_to(pc)}', flush=True)
+
+    # Also inject inline style="display: none; visibility: hidden;" on matching tags in .rml files
+    rml_tag_re = re.compile(r'<([a-zA-Z][a-zA-Z0-9_-]*)([^<>]{0,400})>')
+    for rml in sorted(app_dir.rglob('*.rml')):
+        if any(part in ('generated', 'third_party', 'thirdparty', '.git') for part in rml.parts):
+            continue
+        raw = rml.read_text(encoding='utf-8', errors='replace')
+        if 'NARUTO_IOS_A19_NO_SHADER_TOAST_RML' in raw:
+            continue
+        changed_rml = False
+        def _hide_rml_tag(m: re.Match) -> str:
+            nonlocal changed_rml
+            tag, attrs = m.group(1), m.group(2)
+            if tag.lower() not in ('div', 'span', 'p', 'section', 'aside', 'panel', 'progress'):
+                return m.group(0)
+            id_m = id_attr_re.search(attrs)
+            cls_m = cls_attr_re.search(attrs)
+            hit_tag = (id_m and (id_m.group(1) in discovered_ui_ids or _is_shader_toast_token(id_m.group(1)))) or \
+                      (cls_m and any(c in discovered_ui_classes or _is_shader_toast_token(c) for c in cls_m.group(1).split()))
+            if not hit_tag or 'display: none' in attrs or 'display:none' in attrs:
+                return m.group(0)
+            changed_rml = True
+            if re.search(r'\bstyle\s*=\s*"', attrs, re.IGNORECASE):
+                new_attrs = re.sub(r'(\bstyle\s*=\s*")', r'\1display: none; visibility: hidden; ', attrs, count=1, flags=re.IGNORECASE)
+            else:
+                new_attrs = attrs + ' style="display: none; visibility: hidden;"'
+            return f'<{tag}{new_attrs}>'
+        updated_rml = rml_tag_re.sub(_hide_rml_tag, raw)
+        if changed_rml:
+            rml.write_text('<!-- NARUTO_IOS_A19_NO_SHADER_TOAST_RML -->\n' + updated_rml, encoding='utf-8')
+            print(f'[PATCH][SHADER_TOAST][RML] Hidden in {rml.relative_to(pc)}', flush=True)
+
+    # B. Short-circuit Sentry prompt functions, force shader toast GameConfig default OFF,
+    #    AND override any TOML/config load assignment to false on iOS!
     sentry_fn_re = re.compile(
         r'(^[ \t]*(?:void|bool)\s+(?:[A-Za-z_]\w*::)?(?:Show|Open|MaybeShow|Needs|ShouldShow|Prompt)[A-Za-z0-9_]*(?:Sentry|CrashReport|Consent)[A-Za-z0-9_]*\s*\([^;{}]*\)\s*(?:const\s*)?\{)',
         re.MULTILINE,
     )
     shader_ind_def_re = re.compile(
-        r'(bool\s+[A-Za-z0-9_]*shader[A-Za-z0-9_]*(?:indicator|overlay|hud|banner|toast|notice|compile|progress)[A-Za-z0-9_]*\s*(?:=\s*|\{\s*))true(\s*\}?\s*;)',
+        r'(bool\s+[A-Za-z0-9_]*(?:shader|pipeline|compil)[A-Za-z0-9_]*(?:indicator|overlay|hud|banner|toast|notice|compile|progress|status|popup|bar|show|badge|osd|activity)[A-Za-z0-9_]*\s*(?:=\s*|\{\s*))true(\s*\}?\s*;)',
         re.IGNORECASE,
     )
     sentry_asked_def_re = re.compile(
         r'(bool\s+[A-Za-z0-9_]*(?:sentry|crash)[A-Za-z0-9_]*(?:prompted|asked|decided|seen|acknowledged)[A-Za-z0-9_]*\s*(?:=\s*|\{\s*))false(\s*\}?\s*;)',
         re.IGNORECASE,
     )
+    exact_member_def_res = [
+        re.compile(rf'(bool\s+{re.escape(mem)}\s*(?:=\s*|\{{\s*))true(\s*\}}?\s*;)')
+        for mem in sorted(discovered_cfg_members)
+    ]
+    exact_member_assign_res = [
+        re.compile(rf'(\b[A-Za-z_]\w*(?:\.|->){re.escape(mem)}\s*=\s*)([^;\n]+)(;)')
+        for mem in sorted(discovered_cfg_members)
+    ]
+    exact_member_refcall_res = [
+        re.compile(rf'(\b(?:Read|Load|Get|Parse|Assign)[A-Za-z0-9_]*\s*\([^;\n]*?(\b[A-Za-z_]\w*(?:\.|->){re.escape(mem)})\s*\)\s*;)')
+        for mem in sorted(discovered_cfg_members)
+    ]
+
     for src in iter_source_files(app_src):
-        raw = src.read_text(encoding='utf-8', errors='replace')
-        if 'NARUTO_IOS_A19_CLEAN_CFG_V1' in raw:
+        if src.name in ('ios_vpad.mm', 'ios_perf_hud.mm', 'backend_metal.mm'):
             continue
-        updated = raw
+        raw = src.read_text(encoding='utf-8', errors='replace')
+        if 'NARUTO_IOS_A19_CLEAN_CFG_V2' in raw:
+            continue
+        updated = re.sub(r'^/\* NARUTO_IOS_A19_CLEAN_CFG_V\d+ \*/\n', '', raw)
         ch = False
         if sentry_fn_re.search(updated):
             def _ret_sentry(m: re.Match) -> str:
@@ -5375,31 +5610,64 @@ def patch_ios_skip_sentry_and_clean_advanced(pc: Path):
         if sentry_asked_def_re.search(updated):
             updated = sentry_asked_def_re.sub(r'\1true\2', updated)
             ch = True
+        for mre in exact_member_def_res:
+            if mre.search(updated):
+                updated = mre.sub(r'\1false\2', updated)
+                ch = True
+        for are in exact_member_assign_res:
+            if are.search(updated) and src.name != 'settings.cpp':
+                def _force_false_assign(m: re.Match) -> str:
+                    rhs = m.group(2).strip()
+                    if rhs == 'false':
+                        return m.group(0)
+                    if rhs.startswith('{'):
+                        return f'{m.group(1)}false{m.group(3)}'
+                    return f'{m.group(1)}((void)({rhs}), false){m.group(3)}'
+                updated2, n_asg = _replace_code_lines(updated, are, _force_false_assign)
+                if n_asg:
+                    updated = updated2
+                    ch = True
+        for rre in exact_member_refcall_res:
+            if rre.search(updated) and src.name != 'settings.cpp':
+                updated2, n_ref = _replace_code_lines(
+                    updated, rre, lambda m: f'{{ {m.group(1)} {m.group(2)} = false; }}'
+                )
+                if n_ref:
+                    updated = updated2
+                    ch = True
+        # Also if a file renders "COMPILING ... SHADERS" text, force any bool should_show/show_... default or return false?
+        # Handled cleanly above via GameConfig::<member> = false AND RCSS/RML display:none; visibility:hidden; opacity:0!
         if ch and updated != raw:
             hdr = '' if 'TargetConditionals.h' in updated else '#include <TargetConditionals.h>\n'
-            src.write_text('/* NARUTO_IOS_A19_CLEAN_CFG_V1 */\n' + hdr + updated, encoding='utf-8')
+            src.write_text('/* NARUTO_IOS_A19_CLEAN_CFG_V2 */\n' + hdr + updated, encoding='utf-8')
             print(f'[PATCH][CLEAN][OK] {src.relative_to(pc)}', flush=True)
 
-    # C. Filter removed rows out of settings.cpp on iOS (type-safe C++23 for any PanelRow::section type)
-    settings_cpp = menu_dir / 'settings.cpp'
+    # C. Filter removed rows out of settings.cpp on iOS (case-insensitive + auto-discovered row IDs!)
     if settings_cpp.is_file():
+        extra_id_checks = ''.join(
+            f'      if (low == "{rid.lower()}") return true;\n'
+            for rid in sorted(discovered_row_ids)
+        )
         def _filter_rows(text: str) -> str:
+            text = re.sub(r'^/\* NARUTO_IOS_A19_IOS_FILTER_SETTINGS_ROWS_V\d+ \*/\n', '', text)
             ret_re = re.compile(r'^([ \t]*)return\s+rows\s*;', re.MULTILINE)
             if not ret_re.search(text):
                 return text
             hdr = ''
+            if '<string>' not in text:
+                hdr += '#include <string>\n'
             if '<string_view>' not in text:
                 hdr += '#include <string_view>\n'
             if '<type_traits>' not in text:
                 hdr += '#include <type_traits>\n'
             if 'TargetConditionals.h' not in text:
                 hdr += '#include <TargetConditionals.h>\n'
-            filter_snippet = (
-                r'\1{\n'
+            filter_body = (
+                '{\n'
                 '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
                 '    auto is_empty_sec = [](const auto& sec) -> bool {\n'
                 '      using T = std::decay_t<decltype(sec)>;\n'
-                '      if constexpr (std::is_pointer_v<T>) return sec == nullptr || sec[0] == \'\\0\';\n'
+                '      if constexpr (std::is_pointer_v<T>) return sec == nullptr || sec[0] == 0;\n'
                 '      else if constexpr (requires { sec.empty(); }) return sec.empty();\n'
                 '      else if constexpr (requires { sec.has_value(); }) return !sec.has_value();\n'
                 '      else return true;\n'
@@ -5419,14 +5687,21 @@ def patch_ios_skip_sentry_and_clean_advanced(pc: Path):
                 '      } else {\n'
                 '        id = std::string_view(raw_id);\n'
                 '      }\n'
-                '      if (id.rfind("ios_", 0) == 0) return false;\n'
-                '      auto has = [&](std::string_view sub) { return id.find(sub) != std::string_view::npos; };\n'
+                '      std::string low;\n'
+                '      low.reserve(id.size());\n'
+                '      for (char ch : id) low.push_back((ch >= \'A\' && ch <= \'Z\') ? char(ch - \'A\' + \'a\') : ch);\n'
+                '      if (low.rfind("ios_", 0) == 0) return false;\n'
+                + extra_id_checks +
+                '      auto has = [&](std::string_view sub) { return low.find(sub) != std::string::npos; };\n'
                 '      if (has("limit") || has("cap") || has("rate") || has("max_fps") || has("target_fps")) return false;\n'
-                '      const bool is_fps_counter = (id == "fps" || has("show_fps") || has("fps_counter") ||\n'
+                '      const bool is_fps_counter = (low == "fps" || has("show_fps") || has("fps_counter") ||\n'
                 '                                   has("fps_overlay") || has("fps_hud") || has("fps_display") || has("fps_meter"));\n'
-                '      const bool is_shader_ind = (has("shader_compil") || has("shader_ind") || has("shader_overlay") ||\n'
-                '                                  has("shader_hud") || has("shader_notice") || has("shader_progress") ||\n'
-                '                                  has("compilation") || has("compile_ind"));\n'
+                '      const bool is_shader_toast_word = has("ind") || has("compil") || has("toast") || has("overlay") ||\n'
+                '                                        has("hud") || has("notice") || has("status") || has("progress") ||\n'
+                '                                        has("popup") || has("banner") || has("bar") || has("show") ||\n'
+                '                                        has("badge") || has("counter") || has("notify") || has("osd") || has("activity");\n'
+                '      const bool is_shader_ind = (!has("precompil") && !has("cache") && !has("clear")) &&\n'
+                '                                 (has("compiling") || ((has("shader") || has("pipeline")) && is_shader_toast_word));\n'
                 '      return has("update") || has("shortcut") || has("desktop") ||\n'
                 '             has("startup") || has("launch_menu") || has("show_menu") || has("menu_on") ||\n'
                 '             is_fps_counter || is_shader_ind || has("triple") ||\n'
@@ -5448,12 +5723,13 @@ def patch_ios_skip_sentry_and_clean_advanced(pc: Path):
                 '    }\n'
                 '    rows = std::move(kept);\n'
                 '#endif\n'
-                r'\1  return rows;\n'
-                r'\1}'
             )
-            return hdr + ret_re.sub(filter_snippet, text)
+            return hdr + ret_re.sub(
+                lambda m: f'{m.group(1)}{filter_body}{m.group(1)}  return rows;\n{m.group(1)}}}',
+                text,
+            )
 
-        patch_file(settings_cpp, _filter_rows, tag='IOS_FILTER_SETTINGS_ROWS_V2')
+        patch_file(settings_cpp, _filter_rows, tag='IOS_FILTER_SETTINGS_ROWS_V3')
 
 
 def patch_ios_native_settings(pc: Path):
@@ -5545,7 +5821,7 @@ def patch_ios_native_settings(pc: Path):
 
 
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v19.0 MAX-TBDR METAL 3 + INLINE-MSAA + LAZY-STENCIL + ZERO-OBJC-BIND + E1/F1 + DISPLAYLINK-48HZ + SHADOW-30HZ + AUX-0.75X + PGO + VPAD13)...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v20.2 AUDITED-SPIRV-FP16+DRS+AUDIO+SWIPE METAL 3 + GPU-LOAD-GOV + WRITE-COMBINED-VB + NO-SHADER-TOAST + AUDIO-48K-1024F + FLICK-SWIPE)...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)
