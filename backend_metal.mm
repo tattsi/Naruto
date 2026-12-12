@@ -3208,9 +3208,19 @@ struct Backend::State {
         rp.depthAttachment.storeAction = MTLStoreActionStore;
         rp.depthAttachment.clearDepth = surface.clear_depth_val;
         rp.stencilAttachment.texture = surface.texture;
-        rp.stencilAttachment.loadAction = surface.pending_clear_stencil ? MTLLoadActionClear : MTLLoadActionLoad;
-        rp.stencilAttachment.storeAction = MTLStoreActionStore;
-        rp.stencilAttachment.clearStencil = surface.clear_stencil_val;
+        if (surface.pending_clear_stencil) {
+          rp.stencilAttachment.loadAction = MTLLoadActionClear;
+          rp.stencilAttachment.storeAction = MTLStoreActionStore;
+          rp.stencilAttachment.clearStencil = surface.clear_stencil_val;
+          surface.stencil_is_zero_lazy = false;
+          surface.has_stencil_data = (surface.clear_stencil_val != 0);
+        } else if (surface.stencil_is_zero_lazy) {
+          rp.stencilAttachment.loadAction = MTLLoadActionDontCare;
+          rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+        } else {
+          rp.stencilAttachment.loadAction = MTLLoadActionLoad;
+          rp.stencilAttachment.storeAction = MTLStoreActionStore;
+        }
       } else {
         rp.colorAttachments[0].texture = surface.texture;
         rp.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -4195,8 +4205,17 @@ bool Backend::ClearSurfaces(const ClearRequest& request, uint64_t& fence, std::s
           rp.depthAttachment.loadAction = MTLLoadActionLoad;
           rp.depthAttachment.storeAction = MTLStoreActionStore;
           rp.stencilAttachment.texture = depth->texture;
-          rp.stencilAttachment.loadAction = MTLLoadActionLoad;
-          rp.stencilAttachment.storeAction = MTLStoreActionStore;
+          if (!request.clear_stencil && depth->stencil_is_zero_lazy) {
+            rp.stencilAttachment.loadAction = MTLLoadActionDontCare;
+            rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+          } else if (request.clear_stencil && depth->stencil_is_zero_lazy) {
+            rp.stencilAttachment.loadAction = MTLLoadActionClear;
+            rp.stencilAttachment.clearStencil = 0;
+            rp.stencilAttachment.storeAction = MTLStoreActionStore;
+          } else {
+            rp.stencilAttachment.loadAction = MTLLoadActionLoad;
+            rp.stencilAttachment.storeAction = MTLStoreActionStore;
+          }
           id<MTLRenderPipelineState> clear_pso = state_->GetClearDepthPso(depth->desc.samples);
           if (!clear_pso) return MetalError(evidence, "native-metal-clear-depth-pso");
           id<MTLRenderCommandEncoder> enc = [state_->batch.cmd_buf renderCommandEncoderWithDescriptor:rp];
@@ -4291,7 +4310,7 @@ bool Backend::AttachWindow(const platform::NativeWindow& window, std::string& ev
   layer.framebufferOnly = YES;  // Enables Apple A19 hardware AFBC lossless compression!
   layer.maximumDrawableCount = 3;
   layer.presentsWithTransaction = NO;
-  layer.allowsNextDrawableTimeout = NO;
+  layer.allowsNextDrawableTimeout = YES;
 
   s.window = window;
   s.metal_layer = layer;
@@ -4559,6 +4578,10 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
     s.swap_w = dw;
     s.swap_h = dh;
 
+    if (naruto_ios_gpu_is_paused()) {
+      if (!s.CloseBatch(reason)) return MetalError(evidence, reason);
+      return skipped("paused");
+    }
     id<CAMetalDrawable> drawable = nil;
     bool from_display_link = false;
     if (@available(iOS 17.0, *)) {
@@ -4568,6 +4591,10 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
       }
     }
     if (!drawable) {
+      if (naruto_ios_gpu_is_paused()) {
+        if (!s.CloseBatch(reason)) return MetalError(evidence, reason);
+        return skipped("paused");
+      }
       drawable = [s.metal_layer nextDrawable];
     }
     if (!drawable || !drawable.texture) {
@@ -5746,7 +5773,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
     std::array<__unsafe_unretained id<MTLTexture>, 24> bound_textures{};
     uint32_t bound_tex_count = 0;
     ArgGroupSlice arg_slice;
-    std::array<uint32_t, 8> draw_resolved_keys{};
+    std::array<uint32_t, 20> draw_resolved_keys{};
     uint32_t draw_resolved_count = 0;
 
     if (r.textures.empty()) {
@@ -6007,8 +6034,9 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
     if (color) color->last_use = s.batch.sequence;
     if (depth) {
       depth->last_use = s.batch.sequence;
-      if (r.stencil_enable) {
+      if (!s.use_deferred_pass && r.stencil_enable) {
         s.batch.pass_stencil_used = true;
+        depth->stencil_is_zero_lazy = false;
         depth->has_stencil_data = true;
       }
     }
