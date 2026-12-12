@@ -1038,7 +1038,7 @@ struct SwizzleViews {
     MTLResourceID rid{};
   };
   std::vector<Entry> views;
-  __unsafe_unretained id<MTLTexture> GetWithId(__unsafe_unretained id<MTLTexture> base,
+  id<MTLTexture> GetWithId(__unsafe_unretained id<MTLTexture> base,
                                                MTLResourceID base_rid,
                                                const ComponentMapping& mapping,
                                                MTLResourceID& out_rid,
@@ -2776,9 +2776,9 @@ struct Backend::State {
     if (t.border_color[3] >= 0.5f) {
       border_kind = (t.border_color[0] == 1.0f && t.border_color[1] == 1.0f && t.border_color[2] == 1.0f) ? 2u : 1u;
     }
-    const Filter eff_mip = (use_thermal_mip && thermal_st >= 1) ? Filter::kNearest : t.mip_filter;
+    const bool mip_linear = !(use_thermal_mip && thermal_st >= 1) && (t.mip_filter == Filter::kLinear);
     const SamplerKey key{
-        uint64_t(t.min_filter) | (uint64_t(t.mag_filter) << 4) | (uint64_t(eff_mip) << 8) |
+        uint64_t(t.min_filter) | (uint64_t(t.mag_filter) << 4) | (uint64_t(mip_linear ? 1u : 0u) << 8) |
             (uint64_t(t.address_u) << 12) | (uint64_t(t.address_v) << 16) | (uint64_t(t.address_w) << 20) |
             (uint64_t(af) << 24) | (uint64_t(border_kind) << 32),
         uint64_t(std::bit_cast<uint32_t>(min_lod)) |
@@ -2790,7 +2790,7 @@ struct Backend::State {
     d.supportArgumentBuffers = YES;
     d.minFilter = (t.min_filter == Filter::kLinear) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     d.magFilter = (t.mag_filter == Filter::kLinear) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
-    d.mipFilter = (eff_mip == Filter::kLinear) ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
+    d.mipFilter = mip_linear ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
     d.sAddressMode = MetalAddressMode(t.address_u);
     d.tAddressMode = MetalAddressMode(t.address_v);
     d.rAddressMode = MetalAddressMode(t.address_w);
