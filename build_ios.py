@@ -771,15 +771,17 @@ def package_ipa(moltenvk_fw, metal_lib: Path | None = None, keep_pgo_symbols: bo
     # Собираем ВСЕ .dylib из app-ios, sdk-ios-install и sdk/out/ios-arm64 (librexruntime, librexgpu-xenos, модули игры)
     bundled_dylibs: set[str] = set()
     search_roots = [binaries, sdk_ios_install, SDK / 'out/ios-arm64']
+    skip_dylibs = {'libdxcompiler.dylib', 'librexgpu-xenos.dylib'}
     for root_dir in search_roots:
         if not root_dir.is_dir():
             continue
         for lib in root_dir.rglob('*.dylib'):
             if lib.is_symlink() or not lib.is_file():
                 continue
-            if 'moltenvk' in lib.name.lower() or 'CMakeFiles' in lib.parts:
+            if 'moltenvk' in lib.name.lower() or 'CMakeFiles' in lib.parts or 'xenosrecomp' in lib.parts:
                 continue
-            if lib.name in bundled_dylibs:
+            if lib.name in skip_dylibs or lib.name in bundled_dylibs:
+                print(f'[IPA][SKIP] Excluding unused/host dylib: {lib.name}', flush=True)
                 continue
             dst = frameworks / lib.name
             shutil.copy2(lib, dst)
@@ -797,9 +799,7 @@ def package_ipa(moltenvk_fw, metal_lib: Path | None = None, keep_pgo_symbols: bo
     print(subprocess.check_output(['otool', '-L', str(target_exe)], env=ENV, text=True), flush=True)
     for dylib_name in sorted(bundled_dylibs):
         if dylib_name.startswith('libnarutorise_'):
-            shutil.copy2(frameworks / dylib_name, app_dir / dylib_name)
-            print(f'[IPA] Mirrored game module dylib next to executable: {dylib_name}', flush=True)
-            print(f'[IPA] Final otool -L {dylib_name}:', flush=True)
+            print(f'[IPA] Final otool -L {dylib_name} (loaded from Frameworks/):', flush=True)
             print(subprocess.check_output(['otool', '-L', str(frameworks / dylib_name)], env=ENV, text=True), flush=True)
             nm_out = subprocess.run(['nm', '-gU', str(frameworks / dylib_name)], env=ENV, capture_output=True, text=True)
             rex_syms = [l for l in nm_out.stdout.splitlines() if 'ReXModule_' in l]
@@ -961,7 +961,21 @@ def main():
             f'-DCMAKE_INSTALL_PREFIX={BUILD / "sdk-host-install"}',
             f'-DCPM_SOURCE_CACHE={BUILD / "dependencies"}', '-DREXGLUE_ENABLE_TRACY=OFF',
             '-DREXGLUE_ENABLE_FIDELITYFX=OFF', '-DREXGLUE_ENABLE_PERF_COUNTERS=OFF')
-        run('cmake', '--build', BUILD / 'sdk-host', '--target', 'install', '--parallel', args.jobs)
+        run('cmake', '--build', BUILD / 'sdk-host', '--target', 'rexglue', '--parallel', args.jobs)
+        built_host_out = SDK / 'out/mac-arm64'
+        built_rex = built_host_out / 'rexglue'
+        if built_rex.is_file():
+            (BUILD / 'sdk-host-install/bin').mkdir(parents=True, exist_ok=True)
+            (BUILD / 'sdk-host-install/lib').mkdir(parents=True, exist_ok=True)
+            shutil.copy2(built_rex, rexglue_bin)
+            rexglue_bin.chmod(0o755)
+            for hlib in built_host_out.glob('librex*.dylib'):
+                if hlib.is_file() and not hlib.is_symlink():
+                    shutil.copy2(hlib, BUILD / 'sdk-host-install/lib' / hlib.name)
+            subprocess.run(['install_name_tool', '-add_rpath', '@executable_path/../lib', str(rexglue_bin)], env=ENV, check=False)
+            print(f'[HOST] Installed lean rexglue target only -> {rexglue_bin}', flush=True)
+        else:
+            run('cmake', '--build', BUILD / 'sdk-host', '--target', 'install', '--parallel', args.jobs)
     else:
         print(f'[CACHE] Reusing host rexglue: {rexglue_bin}', flush=True)
 
@@ -1090,7 +1104,7 @@ def main():
     h_sdk = hashlib.sha256()
     h_sdk.update((ROOT / 'ios_patcher.py').read_bytes())
     h_sdk.update(best_cpu.encode())
-    h_sdk.update(b'perf_v23_8_a19_final_cpu_max_pool_bmp_ro_flavor')
+    h_sdk.update(b'perf_v23_9_ultra_zero_fpcr_phys_pool_v2')
     h_sdk.update(b'fz_on' if use_perm_fz else b'fz_off')
     h_sdk.update(pgo_tag.encode())
     h_sdk.update(b'fast_dev' if args.fast_dev else (b'full_lto' if use_full_lto else b'thin_lto'))

@@ -1462,6 +1462,7 @@ struct EncoderImpTable {
   using SetCullFn  = void (*)(__unsafe_unretained id, SEL, MTLCullMode);
   using SetFrontFn = void (*)(__unsafe_unretained id, SEL, MTLWinding);
   using SetBiasFn  = void (*)(__unsafe_unretained id, SEL, float, float, float);
+  using SetClipFn  = void (*)(__unsafe_unretained id, SEL, MTLDepthClipMode);
   using SetVpFn    = void (*)(__unsafe_unretained id, SEL, MTLViewport);
   using SetScFn    = void (*)(__unsafe_unretained id, SEL, MTLScissorRect);
   using SetBlendFn = void (*)(__unsafe_unretained id, SEL, float, float, float, float);
@@ -1478,6 +1479,7 @@ struct EncoderImpTable {
   SetCullFn  setCull = nullptr;
   SetFrontFn setFront = nullptr;
   SetBiasFn  setBias = nullptr;
+  SetClipFn  setDepthClip = nullptr;
   SetVpFn    setVp = nullptr;
   SetScFn    setSc = nullptr;
   SetBlendFn setBlend = nullptr;
@@ -1512,6 +1514,7 @@ struct EncoderImpTable {
         grab(@selector(setCullMode:), setCull) &&
         grab(@selector(setFrontFacingWinding:), setFront) &&
         grab(@selector(setDepthBias:slopeScale:clamp:), setBias) &&
+        grab(@selector(setDepthClipMode:), setDepthClip) &&
         grab(@selector(setViewport:), setVp) &&
         grab(@selector(setScissorRect:), setSc) &&
         grab(@selector(setBlendColorRed:green:blue:alpha:), setBlend) &&
@@ -1744,7 +1747,11 @@ struct Backend::State {
   uint32_t frame_draws_count = 0;
   uint32_t zero_draw_streak = 0;
   int use_shadow_halfrate = 0;      // v20: OFF by default (avoids shadow target reuse artifacts; opt-in 1/2)
-  float shadow_rt_scale = 0.5f;     // v23.0: 0.5x char shadow RTs (256->128, 128->64) -> 16x less shadow load w/ 1x MSAA!
+  float shadow_rt_scale = 1.0f;     // v23.10: 1.0x native shadow RTs (eliminates 0.5x edge shimmer; opt-in 0.5 via ios_env.txt)
+  float depth_bias_scale = 1.0f;    // v23.10: multiplier after D3D9->D32F 2^24 auto-scale
+  float depth_slope_scale = 1.0f;   // v23.10: slope-scale bias multiplier
+  float depth_bias_clamp = 0.0f;    // v23.10: optional Metal setDepthBias clamp
+  int depth_clamp_mode = 0;         // v23.10: 0=Clip (Vulkan/D3D9 default), 1=Clamp depth_only, 2=Clamp biased, 3=Clamp all
   bool use_aux_rt_scale = true;     // v18: 0.75x bloom/blur pyramid RTs
   int drs_mode = 1;                 // v23.0: 0=off(1.0x), 1=auto(1.00->0.90->0.80->0.68), 85/75=fixed
   float active_drs_scale = 1.0f;
@@ -1865,6 +1872,7 @@ struct Backend::State {
     MTLCullMode bound_cull = MTLCullModeNone;
     MTLWinding bound_front = MTLWindingCounterClockwise;
     float bound_bias = 0.0f, bound_slope = 0.0f;
+    MTLDepthClipMode bound_depth_clip = MTLDepthClipModeClip;
     MTLViewport bound_vp{};
     MTLScissorRect bound_scissor{};
     std::array<float, 4> bound_blend{};
@@ -2184,10 +2192,19 @@ struct Backend::State {
       b.bound_front = p->front;
     }
     if (!valid || b.bound_bias != p->depth_bias || b.bound_slope != p->depth_slope) {
-      if (use_imp) imp.setBias(enc, @selector(setDepthBias:slopeScale:clamp:), p->depth_bias, p->depth_slope, 0.0f);
-      else [enc setDepthBias:p->depth_bias slopeScale:p->depth_slope clamp:0.0f];
+      if (use_imp) imp.setBias(enc, @selector(setDepthBias:slopeScale:clamp:), p->depth_bias, p->depth_slope, depth_bias_clamp);
+      else [enc setDepthBias:p->depth_bias slopeScale:p->depth_slope clamp:depth_bias_clamp];
       b.bound_bias = p->depth_bias;
       b.bound_slope = p->depth_slope;
+    }
+    const MTLDepthClipMode want_clip = (depth_clamp_mode >= 3 ||
+        (depth_clamp_mode == 2 && (p->depth_only || p->depth_bias != 0.0f || p->depth_slope != 0.0f)) ||
+        (depth_clamp_mode == 1 && p->depth_only))
+        ? MTLDepthClipModeClamp : MTLDepthClipModeClip;
+    if (!valid || b.bound_depth_clip != want_clip) {
+      if (use_imp) imp.setDepthClip(enc, @selector(setDepthClipMode:), want_clip);
+      else [enc setDepthClipMode:want_clip];
+      b.bound_depth_clip = want_clip;
     }
     if (!valid || std::memcmp(&d.vp, &b.bound_vp, sizeof(d.vp)) != 0) {
       if (use_imp) imp.setVp(enc, @selector(setViewport:), d.vp);
@@ -3307,17 +3324,33 @@ struct Backend::State {
       obj->dss = GetDepthStencilState(w);
       obj->cull = (w[5] && w[6]) ? MTLCullModeNone : w[5] ? MTLCullModeFront : w[6] ? MTLCullModeBack : MTLCullModeNone;
       obj->front = w[7] ? MTLWindingCounterClockwise : MTLWindingClockwise;
-      if (w[19] || w[20]) {
+      if (((w[19] & 0x7FFFFFFFu) != 0u) || ((w[20] & 0x7FFFFFFFu) != 0u)) {
+        const uint32_t mag19 = w[19] & 0x7FFFFFFFu;
         const int32_t raw_bias = static_cast<int32_t>(w[19]);
-        // Safe auto-decode: IEEE-754 float bit-cast has |raw| >= 0x20000000; small integer bias otherwise.
-        obj->depth_bias = (std::abs(raw_bias) >= 0x20000000)
-            ? std::bit_cast<float>(w[19])
-            : static_cast<float>(raw_bias);
-        obj->depth_slope = std::bit_cast<float>(w[20]);
+        // Zero-UB auto-decode: +0.0/-0.0 -> 0; small signed int [-1e6, 1e6] -> int; IEEE-754 float otherwise.
+        float decoded_bias = 0.0f;
+        if (mag19 != 0u) {
+          decoded_bias = (raw_bias >= -1000000 && raw_bias <= 1000000)
+              ? static_cast<float>(raw_bias)
+              : std::bit_cast<float>(w[19]);
+        }
+        bool scaled_norm = false;
+        // v23.10 FIX: Xbox 360 / D3D9 D3DRS_DEPTHBIAS is normalized in [0,1] (e.g. -0.0001f).
+        // Metal Depth32Float setDepthBias multiplies by r = 2^(exp(z)-23) = 2^-24 for z in [0.5,1).
+        // Passing -0.0001f unscaled produces -6e-12 (~0 ULPs) -> severe shadow/decal Z-fighting!
+        if (std::isfinite(decoded_bias) && decoded_bias != 0.0f && std::fabs(decoded_bias) < 0.05f) {
+          decoded_bias *= 16777216.0f;
+          scaled_norm = true;
+        }
+        float decoded_slope = ((w[20] & 0x7FFFFFFFu) == 0u) ? 0.0f : std::bit_cast<float>(w[20]);
+        if (!std::isfinite(decoded_bias)) decoded_bias = 0.0f;
+        if (!std::isfinite(decoded_slope)) decoded_slope = 0.0f;
+        obj->depth_bias = decoded_bias * depth_bias_scale;
+        obj->depth_slope = decoded_slope * depth_slope_scale;
         static std::atomic<uint32_t> s_bias_logs{0};
-        if (s_bias_logs.fetch_add(1, std::memory_order_relaxed) < 8u) {
-          std::fprintf(stderr, "[ios_metal][BIAS] w19=0x%08x -> %.6f | w20=0x%08x -> %.6f\n",
-                       w[19], obj->depth_bias, w[20], obj->depth_slope);
+        if (s_bias_logs.fetch_add(1, std::memory_order_relaxed) < 16u) {
+          std::fprintf(stderr, "[ios_metal][BIAS] w19=0x%08x (norm24=%d) -> %.3f | w20=0x%08x -> %.4f (depthOnly=%u df=%u)\n",
+                       w[19], scaled_norm ? 1 : 0, obj->depth_bias, w[20], obj->depth_slope, w[17], w[4] & 7u);
         }
       } else {
         obj->depth_bias = 0.0f;
@@ -3356,9 +3389,9 @@ struct Backend::State {
       archive_save_queue = dispatch_queue_create("local.narutorise.metal.archive", attr);
     }
     if (auto* rt = rex::Runtime::instance(); rt && !rt->cache_root().empty()) {
-      archive_path = rt->cache_root() / "native-metal-pipelines-v23_8.metallib";
+      archive_path = rt->cache_root() / "native-metal-pipelines-v23_10.metallib";
     } else if (const char* home = std::getenv("HOME"); home && home[0]) {
-      archive_path = std::filesystem::path(home) / "Documents/user/cache/native-metal-pipelines-v23_8.metallib";
+      archive_path = std::filesystem::path(home) / "Documents/user/cache/native-metal-pipelines-v23_10.metallib";
     }
     MTLBinaryArchiveDescriptor* desc = [MTLBinaryArchiveDescriptor new];
     if (!archive_path.empty() && std::filesystem::exists(archive_path)) {
@@ -4301,7 +4334,20 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
       if (env_shs && env_shs[0]) {
         state_->shadow_rt_scale = std::clamp(float(std::strtod(env_shs, nullptr)), 0.5f, 1.0f);
       } else {
-        state_->shadow_rt_scale = 0.5f;
+        state_->shadow_rt_scale = 1.0f;
+      }
+      if (const char* env_bs = std::getenv("NARUTO_IOS_DEPTH_BIAS_SCALE"); env_bs && env_bs[0]) {
+        state_->depth_bias_scale = std::clamp(float(std::strtod(env_bs, nullptr)), -100.0f, 100.0f);
+      }
+      if (const char* env_ss = std::getenv("NARUTO_IOS_DEPTH_SLOPE_SCALE"); env_ss && env_ss[0]) {
+        state_->depth_slope_scale = std::clamp(float(std::strtod(env_ss, nullptr)), -100.0f, 100.0f);
+      }
+      if (const char* env_bc = std::getenv("NARUTO_IOS_DEPTH_BIAS_CLAMP"); env_bc && env_bc[0]) {
+        const float bc_val = float(std::strtod(env_bc, nullptr));
+        if (std::isfinite(bc_val)) state_->depth_bias_clamp = bc_val;
+      }
+      if (const char* env_dc2 = std::getenv("NARUTO_IOS_DEPTH_CLAMP"); env_dc2 && env_dc2[0]) {
+        state_->depth_clamp_mode = int(std::clamp<long>(std::strtol(env_dc2, nullptr, 10), 0L, 3L));
       }
       state_->drs_mode = naruto_ios_get_drs_mode();
       if (state_->drs_mode >= 50 && state_->drs_mode < 100) state_->active_drs_scale = std::clamp(float(state_->drs_mode) * 0.01f, 0.68f, 1.00f);
@@ -4488,8 +4534,9 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
 #else
     constexpr int kPgoGenActive = 0;
 #endif
-    std::fprintf(stderr, "[ios_metal] Native Metal 3 v23.8 FINAL A19-MAX-CPU+GPU 1X-MSAA+0.5X-SH+64B-CONST+DUALKICK+CAS+DRS+FP16 READY on %s (msaa=%u(cap=%u), shScale=%.2f, bc=%d, rset=%d, drs=%d(%.2f), maxAf=%.0f, defPass=%d, inMsaa=%d, opaqueFirst=%d, dispLink=%d, adapt48=%d, shHalf=%d, auxScale=%d, texDedup=%d, lazyRes=%d, lateDraw=%d, thermMip=%d, pgoGen=%d)\n",
+    std::fprintf(stderr, "[ios_metal] Native Metal 3 v23.10 SHADOW-FIX A19-MAX-CPU+GPU (BIAS-24+SH1.0+SH-STRICT-PS+FP16-SAFE) READY on %s (msaa=%u(cap=%u), shScale=%.2f, bias=%.2f, slope=%.2f, dClamp=%d, bc=%d, rset=%d, drs=%d(%.2f), maxAf=%.0f, defPass=%d, inMsaa=%d, opaqueFirst=%d, dispLink=%d, adapt48=%d, shHalf=%d, auxScale=%d, texDedup=%d, lazyRes=%d, lateDraw=%d, thermMip=%d, pgoGen=%d)\n",
                  dev_name.c_str(), state_->render_mode.msaa_samples, state_->eff_msaa_cap, state_->shadow_rt_scale,
+                 state_->depth_bias_scale, state_->depth_slope_scale, state_->depth_clamp_mode,
                  state_->supports_bc ? 1 : 0, has_rset, state_->drs_mode, state_->active_drs_scale,
                  state_->max_af_base, state_->use_deferred_pass ? 1 : 0,
                  state_->use_inline_msaa_resolve ? 1 : 0,

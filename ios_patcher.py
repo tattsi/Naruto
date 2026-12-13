@@ -3506,6 +3506,14 @@ def patch_sdk_thread_qos(pc: Path, sdk: Path):
         '  void* arg = t->arg;\n'
         '  delete t;\n'
         '  pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);\n'
+        '#if defined(__aarch64__) && !defined(NARUTO_IOS_PERM_FZ_OFF)\n'
+        '  {\n'
+        '    unsigned long long _fpcr = 0;\n'
+        '    __asm__ __volatile__("mrs %0, fpcr" : "=r"(_fpcr));\n'
+        '    _fpcr |= (1ULL << 24) | (1ULL << 25) | (1ULL << 19);\n'
+        '    __asm__ __volatile__("msr fpcr, %0" : : "r"(_fpcr));\n'
+        '  }\n'
+        '#endif\n'
         '  return fn(arg);\n'
         '}\n'
         'static inline int naruto_ios_pthread_create(\n'
@@ -5102,6 +5110,12 @@ def hook_ios_metal_backend(root: Path, pc: Path):
     dst_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst_dir / 'backend_metal.mm')
     print('[PATCH][OK] Copied backend_metal.mm -> app/src/gpu/backend/metal/', flush=True)
+    for rel in ('app/src/gpu/backend/pipeline_keys.h', 'app/src/gpu/backend/vulkan/graphics.h'):
+        fp = pc / rel
+        if fp.is_file():
+            for idx, ln in enumerate(fp.read_text(encoding='utf-8', errors='replace').splitlines(), 1):
+                if re.search(r'depth[Bb]ias|slope|depthClamp|w\[10\]|w\[19\]|w\[20\]|depth_bias|polygonMode|frontFace|cullMode', ln):
+                    print(f'[PATCH][BIAS-AUDIT] {rel}:L{idx}: {ln.strip()[:160]}', flush=True)
 
     # 1. Declare CreateMetalBackend in app/src/gpu/backend/backend.h
     backend_h = pc / 'app/src/gpu/backend/backend.h'
@@ -6351,11 +6365,12 @@ def patch_sdk_perm_fz_dn(sdk: Path):
         '#endif',
         c_raw,
     )
-    en_unc_re = re.compile(r'(inline\s+void\s+enableFlushModeUnconditional\s*\(\s*\)\s*(?:noexcept\s*)?\{)')
-    c_new = en_unc_re.sub(
+    en_re = re.compile(r'(inline\s+void\s+enableFlushMode(?:Unconditional)?\s*\(\s*\)\s*(?:noexcept\s*)?\{)')
+    en_hits = list(en_re.finditer(c_new))
+    c_new = en_re.sub(
         r'\1\n'
         '#if defined(__APPLE__) && TARGET_OS_IPHONE && defined(__aarch64__) && !defined(NARUTO_IOS_PERM_FZ_OFF)\n'
-        '    if ((csr & FlushMask) == FlushMask) return;\n'
+        '    return;\n'
         '#endif',
         c_new,
     )
@@ -6364,7 +6379,7 @@ def patch_sdk_perm_fz_dn(sdk: Path):
 
     fpscr_h.write_text(f'{marker}\n{f_new}', encoding='utf-8')
     ctx_h.write_text(f'{marker}\n{c_new}', encoding='utf-8')
-    print(f'[PATCH][OK] Permanent ARM64 FZ/DN applied to fpscr.h + ppc/context.h ({len(hits)} disableFlushMode hooks)', flush=True)
+    print(f'[PATCH][OK] Permanent ARM64 FZ/DN applied to fpscr.h + ppc/context.h (disable={len(hits)}, enable={len(en_hits)}, zero msr fpcr)', flush=True)
 
 
 def patch_sdk_heap_bitmap(sdk: Path):
@@ -6514,75 +6529,139 @@ def patch_sdk_heap_bitmap(sdk: Path):
 
 def patch_sdk_physical_pool(sdk: Path):
     """Adds a 16 MB lock-protected reuse pool in xboxkrnl_memory.cpp for frequent 4KB physical allocs
-    (MmAllocatePhysicalMemoryEx / MmFreePhysicalMemory). Runtime opt-out: NARUTO_IOS_PHYS_POOL=0."""
+    (MmAllocatePhysicalMemoryEx / MmFreePhysicalMemory). Uses resilient function-scoped regex matching
+    so it survives upstream trace/release-order patches. Runtime opt-out: NARUTO_IOS_PHYS_POOL=0."""
     target = sdk / 'src/kernel/xboxkrnl/xboxkrnl_memory.cpp'
     if not target.is_file():
         print('[PATCH][PHYS_POOL][SKIP] xboxkrnl_memory.cpp missing', flush=True)
         return
-    marker = make_marker('SDK_PHYS_POOL_V1')
+    marker = make_marker('SDK_PHYS_POOL_V2')
     raw = target.read_text(encoding='utf-8', errors='replace')
     if marker in raw or 'NarutoPhysicalMemoryPool' in raw:
         return
 
     ns_anchor = 'namespace rex::kernel::xboxkrnl {'
-    alloc_adj_old = (
-        '  uint32_t adjusted_size = rex::round_up(region_size, page_size);\n'
-        '  uint32_t adjusted_alignment = rex::round_up(alignment, page_size);'
-    )
-    alloc_ret_old = (
-        '  if (!heap->AllocRange(heap_min_addr, heap_max_addr, adjusted_size, adjusted_alignment,\n'
-        '                        allocation_type, protect, top_down, &base_address)) {\n'
-        '    // Failed - assume no memory available.\n'
-        '    return 0;\n'
-        '  }'
-    )
-    free_old = (
-        '  assert_true((base_address & 0x1F) == 0);\n\n'
-        '  auto heap = REX_KERNEL_MEMORY()->LookupHeap(base_address);'
-    )
-    if (
-        raw.count(ns_anchor) != 1
-        or raw.count(alloc_adj_old) != 1
-        or raw.count(alloc_ret_old) != 1
-        or raw.count(free_old) != 1
-    ):
-        print('[PATCH][PHYS_POOL][SKIP] Anchor mismatch in xboxkrnl_memory.cpp (leaving upstream untouched)', flush=True)
+    if raw.count(ns_anchor) != 1:
+        print('[PATCH][PHYS_POOL][SKIP] namespace anchor not found in xboxkrnl_memory.cpp', flush=True)
         return
 
-    updated = raw
-    extra_hdrs = ''
-    for inc in ('<algorithm>', '<cstdlib>', '<cstring>', '<mutex>', '<unordered_map>', '<vector>'):
-        if inc not in updated:
-            extra_hdrs += f'#include {inc}\n'
+    def _find_balanced_fn_end(src: str, open_brace_idx: int) -> int:
+        depth = 0
+        i = open_brace_idx
+        n = len(src)
+        while i < n:
+            ch = src[i]
+            if ch == '/' and i + 1 < n and src[i + 1] == '/':
+                j = src.find('\n', i)
+                i = n if j < 0 else j + 1
+                continue
+            if ch == '/' and i + 1 < n and src[i + 1] == '*':
+                j = src.find('*/', i + 2)
+                i = n if j < 0 else j + 2
+                continue
+            if ch in ('"', "'"):
+                q = ch
+                i += 1
+                while i < n:
+                    if src[i] == '\\':
+                        i += 2
+                    elif src[i] == q:
+                        i += 1
+                        break
+                    else:
+                        i += 1
+                continue
+            if ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+            i += 1
+        return -1
 
-    updated = updated.replace(ns_anchor, ns_anchor + '\n' + IOS_PHYS_POOL_CPP, 1)
-    updated = updated.replace(
-        alloc_adj_old,
-        alloc_adj_old + '\n'
-        '  const bool naruto_can_pool = (flags == 0 && min_addr_range == 0 && max_addr_range == 0xFFFFFFFFu &&\n'
+    m_alloc_fn = re.search(r'\bMmAllocatePhysicalMemoryEx(?:_entry)?\s*\([^)]*\)\s*\{', raw)
+    m_free_fn = re.search(r'\bvoid\s+MmFreePhysicalMemory(?:_entry)?\s*\([^)]*\)\s*\{', raw)
+    if not m_alloc_fn or not m_free_fn:
+        print(f'[PATCH][PHYS_POOL][SKIP] Function anchors missing (alloc={bool(m_alloc_fn)}, free={bool(m_free_fn)})', flush=True)
+        return
+
+    # Extract EXACT balanced { ... } bodies so regexes can NEVER leak into adjacent functions!
+    alloc_start = m_alloc_fn.start()
+    alloc_end = _find_balanced_fn_end(raw, m_alloc_fn.end() - 1)
+    free_start = m_free_fn.start()
+    free_end = _find_balanced_fn_end(raw, m_free_fn.end() - 1)
+    if alloc_end <= alloc_start or free_end <= free_start:
+        print('[PATCH][PHYS_POOL][SKIP] Unbalanced function braces in xboxkrnl_memory.cpp', flush=True)
+        return
+    alloc_slice = raw[alloc_start:alloc_end]
+    free_slice = raw[free_start:free_end]
+
+    # Verify 1-arg BaseHeap::Release(base_address) exists inside MmFreePhysicalMemory before emitting dh->Release(da)
+    if not re.search(r'\bheap->Release\s*\(\s*base_address\s*\)', free_slice):
+        print('[PATCH][PHYS_POOL][SKIP] 1-arg heap->Release(base_address) not found in MmFreePhysicalMemory', flush=True)
+        return
+
+    # 1. Find adjusted_alignment line in MmAllocatePhysicalMemoryEx
+    adj_re = re.compile(r'([ \t]*uint32_t\s+adjusted_alignment\s*=\s*[^;\n]+;)')
+    m_adj = adj_re.search(alloc_slice)
+
+    # 2. Find heap->AllocRange(...) failure block in MmAllocatePhysicalMemoryEx
+    alloc_range_re = re.compile(
+        r'([ \t]*if\s*\(\s*!heap->AllocRange\s*\(([^;{}]+?)\)\s*\)\s*\{[\s\S]*?return\s+0\s*;\s*\})'
+    )
+    m_ar = alloc_range_re.search(alloc_slice)
+
+    # 3. Find LookupHeap(base_address) strictly inside MmFreePhysicalMemory
+    free_lookup_re = re.compile(r'([ \t]*auto\s*\*?\s*heap\s*=\s*REX_KERNEL_MEMORY\(\)->LookupHeap\s*\(\s*base_address\s*\)\s*;)')
+    m_fl = free_lookup_re.search(free_slice)
+
+    if not m_adj or not m_ar or not m_fl:
+        print(
+            f'[PATCH][PHYS_POOL][SKIP] Regex anchor miss in xboxkrnl_memory.cpp '
+            f'(adj={bool(m_adj)}, alloc_range={bool(m_ar)}, free_lookup={bool(m_fl)})',
+            flush=True,
+        )
+        return
+
+    ar_args = m_ar.group(2)
+    pre_adj = alloc_slice[:m_adj.start()]
+    if 'page_size' not in pre_adj or 'adjusted_size' not in pre_adj or 'base_address' not in ar_args:
+        print('[PATCH][PHYS_POOL][SKIP] Variable scope guard triggered in xboxkrnl_memory.cpp', flush=True)
+        return
+    # Pick protect variable strictly from scope BEFORE m_adj so compilation can never fail
+    prot_var = 'protect_bits' if 'protect_bits' in pre_adj else ('protect' if 'protect' in pre_adj else None)
+    if not prot_var:
+        print('[PATCH][PHYS_POOL][SKIP] Protect parameter not in scope before adjusted_alignment', flush=True)
+        return
+    has_min_max = ('min_addr_range' in pre_adj and 'max_addr_range' in pre_adj)
+    range_cond = 'min_addr_range == 0 && max_addr_range == 0xFFFFFFFFu && ' if has_min_max else ''
+    flags_cond = 'flags == 0 && ' if 'flags' in m_alloc_fn.group(0) else ''
+
+    adj_inject = (
+        f'{m_adj.group(1)}\n'
+        f'  const bool naruto_can_pool = ({flags_cond}{range_cond}\n'
         '                                page_size == 4096 && NarutoPhysicalMemoryPool::Enabled());\n'
         '  if (naruto_can_pool) {\n'
         '    uint32_t pooled_addr = 0;\n'
         '    const uint32_t eff_align = std::max<uint32_t>(page_size, adjusted_alignment);\n'
-        '    if (g_naruto_physical_pool.TryAlloc(adjusted_size, protect_bits, eff_align, &pooled_addr)) {\n'
+        f'    if (g_naruto_physical_pool.TryAlloc(adjusted_size, uint32_t({prot_var}), eff_align, &pooled_addr)) {{\n'
         '      if (void* host_ptr = REX_KERNEL_MEMORY()->TranslateVirtual(pooled_addr)) {\n'
         '        std::memset(host_ptr, 0, adjusted_size);\n'
         '      }\n'
         '      return pooled_addr;\n'
         '    }\n'
-        '  }',
-        1,
+        '  }'
     )
-    alloc_ret_new = (
-        '  if (!heap->AllocRange(heap_min_addr, heap_max_addr, adjusted_size, adjusted_alignment,\n'
-        '                        allocation_type, protect, top_down, &base_address)) {\n'
+
+    ar_inject = (
+        f'  if (!heap->AllocRange({ar_args})) {{\n'
         '    std::vector<uint32_t> drained;\n'
         '    if (g_naruto_physical_pool.DrainAll(drained)) {\n'
         '      for (uint32_t da : drained) {\n'
         '        if (auto dh = REX_KERNEL_MEMORY()->LookupHeap(da)) dh->Release(da);\n'
         '      }\n'
-        '      if (!heap->AllocRange(heap_min_addr, heap_max_addr, adjusted_size, adjusted_alignment,\n'
-        '                            allocation_type, protect, top_down, &base_address)) {\n'
+        f'      if (!heap->AllocRange({ar_args})) {{\n'
         '        return 0;\n'
         '      }\n'
         '    } else {\n'
@@ -6590,23 +6669,37 @@ def patch_sdk_physical_pool(sdk: Path):
         '    }\n'
         '  }\n'
         '  if (naruto_can_pool) {\n'
-        '    g_naruto_physical_pool.RecordAlloc(base_address, adjusted_size, protect_bits,\n'
+        f'    g_naruto_physical_pool.RecordAlloc(base_address, adjusted_size, uint32_t({prot_var}),\n'
         '                                       std::max<uint32_t>(page_size, adjusted_alignment));\n'
         '  }'
     )
-    updated = updated.replace(alloc_ret_old, alloc_ret_new, 1)
-    updated = updated.replace(
-        free_old,
-        '  assert_true((base_address & 0x1F) == 0);\n\n'
+
+    free_inject = (
         '  if (g_naruto_physical_pool.TryFree(base_address)) {\n'
         '    return;\n'
-        '  }\n\n'
-        '  auto heap = REX_KERNEL_MEMORY()->LookupHeap(base_address);',
-        1,
+        '  }\n'
+        f'{m_fl.group(1)}'
     )
-    target.write_text(f'{marker}\n{extra_hdrs}{updated}', encoding='utf-8')
-    print('[PATCH][OK] 16MB NarutoPhysicalMemoryPool applied to xboxkrnl_memory.cpp', flush=True)
 
+    # Apply edits from highest offset to lowest so indices stay exact
+    edits = [
+        (alloc_start + m_adj.start(), alloc_start + m_adj.end(), adj_inject),
+        (alloc_start + m_ar.start(), alloc_start + m_ar.end(), ar_inject),
+        (free_start + m_fl.start(), free_start + m_fl.end(), free_inject),
+    ]
+    edits.sort(key=lambda x: x[0], reverse=True)
+    updated = raw
+    for s_i, e_i, repl in edits:
+        updated = updated[:s_i] + repl + updated[e_i:]
+
+    updated = updated.replace(ns_anchor, ns_anchor + '\n' + IOS_PHYS_POOL_CPP, 1)
+    extra_hdrs = ''
+    for inc in ('<algorithm>', '<cstdlib>', '<cstring>', '<mutex>', '<unordered_map>', '<vector>'):
+        if inc not in updated:
+            extra_hdrs += f'#include {inc}\n'
+
+    target.write_text(f'{marker}\n{extra_hdrs}{updated}', encoding='utf-8')
+    print(f'[PATCH][OK] 16MB NarutoPhysicalMemoryPool applied to xboxkrnl_memory.cpp (prot={prot_var})', flush=True)
 
 def patch_sdk_indirect_cache(sdk: Path):
     """Adds a 16-entry thread-local direct-mapped cache in ResolveIndirectFunction (function_dispatcher.cpp)."""
@@ -8670,7 +8763,7 @@ def apply_post_codegen_cpu_opts(pc: Path, sdk: Path, image_dir: Path | None = No
 
 
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v23.8 FINAL A19-CPU-FULL+MAX60: PERM-FZ-DN + 64B-HEAP-BITMAP + 16MB-PHYS-POOL + NEON-MATH-HOOKS + INDIRECT-CACHE + CASE-SAVES + 1X-MSAA + SHADOW-SAFE + SWIPE-1TO1 + IOS27-SAFE + 1-PASS CAS + 4-STEP DRS + SPIRV-MAXREG-CONST + DEAD-DRAW-CULL + FP16-MED16)...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v23.10 SHADOW-FIX A19-CPU-FULL+MAX60: PERM-FZ-DN + 64B-HEAP-BITMAP + 16MB-PHYS-POOL + NEON-MATH-HOOKS + INDIRECT-CACHE + CASE-SAVES + 1X-MSAA + SHADOW-SAFE + SWIPE-1TO1 + IOS27-SAFE + 1-PASS CAS + 4-STEP DRS + SPIRV-MAXREG-CONST + DEAD-DRAW-CULL + FP16-MED16)...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)
