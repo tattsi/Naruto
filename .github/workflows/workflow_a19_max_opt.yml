@@ -43,6 +43,18 @@ on:
           - medium
           - heavy
           - off
+      cpu_post_opt:
+        description: 'v23.3 полный 13-шаговый ARM64 CPU пост-кодоген (+ ro_constants, no-strict-aliasing, no-volatile, direct calls, NEON, locals, single_floats, flush)'
+        type: boolean
+        default: true
+      perm_fz:
+        description: 'v23.3 постоянный ARM64 FZ/DN в FPSCR (убирает все msr fpcr на A19)'
+        type: boolean
+        default: true
+      codegen_flavor:
+        description: 'v23.3 автодетект codegen_flavor.toml (locals, skip_msr, dform_disp_split, div/fcti_inline + keep lists)'
+        type: boolean
+        default: true
 
 concurrency:
   group: naruto-ios-${{ github.ref }}
@@ -99,7 +111,7 @@ jobs:
             build-ios/spirv-tools/tools/spirv-val
             build-ios/spirv-tools/tools/spirv-opt
             build-ios/host-shader-tools
-          key: ${{ runner.os }}-naruto-host-v6
+          key: ${{ runner.os }}-naruto-host-v8
           restore-keys: |
             ${{ runner.os }}-naruto-host-
 
@@ -109,9 +121,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-ios/sdk-ios-install
-          key: ${{ runner.os }}-naruto-sdk-ios-v23_0-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-${{ inputs.pgo_mode }}-${{ hashFiles('ios_patcher.py', 'build_ios.py', 'pgo/**') }}
+          key: ${{ runner.os }}-naruto-sdk-ios-v23_8-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-${{ inputs.pgo_mode }}-${{ inputs.perm_fz }}-${{ hashFiles('ios_patcher.py', 'build_ios.py', 'pgo/**') }}
           restore-keys: |
-            ${{ runner.os }}-naruto-sdk-ios-v23_0-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-${{ inputs.pgo_mode }}-
+            ${{ runner.os }}-naruto-sdk-ios-v23_8-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-${{ inputs.pgo_mode }}-${{ inputs.perm_fz }}-
 
       - name: Restore Shader Store Cache
         id: shader_cache
@@ -119,9 +131,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-ios/shader-store
-          key: ${{ runner.os }}-naruto-shaders-v23_0-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-${{ hashFiles('metal_passes.metal') }}
+          key: ${{ runner.os }}-naruto-shaders-v23_8-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-${{ hashFiles('metal_passes.metal') }}
           restore-keys: |
-            ${{ runner.os }}-naruto-shaders-v23_0-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-
+            ${{ runner.os }}-naruto-shaders-v23_8-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-
 
       - name: Restore ccache
         if: ${{ !inputs.audit_only }}
@@ -144,6 +156,10 @@ jobs:
           PGO_MODE: ${{ inputs.pgo_mode }}
           NARUTO_FAST_MATH_PS: ${{ inputs.fast_math_ps }}
           NARUTO_FP16_PS: ${{ inputs.fp16_ps }}
+          NARUTO_CPU_POST_OPT: ${{ inputs.cpu_post_opt }}
+          NARUTO_PERM_FZ: ${{ inputs.perm_fz }}
+          NARUTO_CODEGEN_FLAVOR: ${{ inputs.codegen_flavor }}
+          CCACHE_DIR: ${{ github.workspace }}/build-ios/ccache
         run: |
           set -o pipefail
           python3 -m py_compile build_ios.py ios_patcher.py build_metal_shaders.py
@@ -162,6 +178,18 @@ jobs:
               extra="--full-lto"
             else
               extra="--thin-lto"
+            fi
+            cpuopt=$(printf '%s' "${NARUTO_CPU_POST_OPT:-true}" | tr '[:upper:]' '[:lower:]')
+            if [ "$cpuopt" = "false" ] || [ "$cpuopt" = "0" ]; then
+              extra="$extra --no-cpu-post-opt"
+            fi
+            permfz=$(printf '%s' "${NARUTO_PERM_FZ:-true}" | tr '[:upper:]' '[:lower:]')
+            if [ "$permfz" = "false" ] || [ "$permfz" = "0" ]; then
+              extra="$extra --no-perm-fz"
+            fi
+            cgflav=$(printf '%s' "${NARUTO_CODEGEN_FLAVOR:-true}" | tr '[:upper:]' '[:lower:]')
+            if [ "$cgflav" = "false" ] || [ "$cgflav" = "0" ]; then
+              extra="$extra --no-codegen-flavor"
             fi
             python3 -u build_ios.py $extra --pgo-mode "${PGO_MODE:-auto}" 2>&1 | tee build.log || {
               python3 - <<'PY' | tee short_error.txt
@@ -226,21 +254,21 @@ jobs:
             build-ios/spirv-tools/tools/spirv-val
             build-ios/spirv-tools/tools/spirv-opt
             build-ios/host-shader-tools
-          key: ${{ runner.os }}-naruto-host-v6
+          key: ${{ runner.os }}-naruto-host-v8
 
       - name: Save iOS SDK Cache
         if: always() && steps.sdk_ios_cache.outputs.cache-hit != 'true' && steps.check_host.outputs.has_sdk_ios == 'true'
         uses: actions/cache/save@v4
         with:
           path: build-ios/sdk-ios-install
-          key: ${{ runner.os }}-naruto-sdk-ios-v23_0-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-${{ inputs.pgo_mode }}-${{ hashFiles('ios_patcher.py', 'build_ios.py', 'pgo/**') }}
+          key: ${{ runner.os }}-naruto-sdk-ios-v23_8-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_dev }}-${{ inputs.full_lto }}-${{ inputs.pgo_mode }}-${{ inputs.perm_fz }}-${{ hashFiles('ios_patcher.py', 'build_ios.py', 'pgo/**') }}
 
       - name: Save Shader Store Cache
         if: always() && steps.shader_cache.outputs.cache-hit != 'true' && steps.check_host.outputs.has_shaders == 'true'
         uses: actions/cache/save@v4
         with:
           path: build-ios/shader-store
-          key: ${{ runner.os }}-naruto-shaders-v23_0-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-${{ hashFiles('metal_passes.metal') }}
+          key: ${{ runner.os }}-naruto-shaders-v23_8-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-${{ hashFiles('metal_passes.metal') }}
 
       - name: Save ccache
         if: always() && steps.check_host.outputs.has_ccache == 'true'
