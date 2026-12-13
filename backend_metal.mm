@@ -80,6 +80,8 @@ extern "C" int naruto_ios_get_metalfx_enabled(void);
 extern "C" void naruto_ios_set_metalfx_enabled(int enabled);
 extern "C" int naruto_ios_get_drs_mode(void);
 extern "C" void naruto_ios_set_drs_mode(int mode);
+extern "C" int naruto_ios_get_msaa_mode(void);
+extern "C" void naruto_ios_set_msaa_mode(int samples);
 extern "C" int naruto_ios_get_active_drs_pct(void);
 extern "C" int naruto_ios_get_wide_mode(void);
 extern "C" void naruto_ios_set_wide_mode(int mode);
@@ -101,6 +103,7 @@ namespace {
 std::mutex g_ios_toggle_mtx;
 std::atomic<int> g_ios_metalfx_mode{-1};  // 0=OFF, 1=MetalFX, 2=CAS (Fast 60 FPS)
 std::atomic<int> g_ios_drs_mode{-1};      // 0=100%, 1=Auto(60FPS), 85=85%, 75=75%
+std::atomic<int> g_ios_msaa_mode{-1};     // 1=1x (Fast 60 FPS), 2=2x, 4=4x Native
 std::atomic<int> g_ios_active_drs_pct{100};
 std::atomic<int> g_ios_wide_mode{-1};     // 0=16:9, 1=Stretch, 2=Zoom
 std::atomic<int> g_ios_metal_hud_on{-1};
@@ -139,6 +142,7 @@ void InitIosTogglesLocked() {
   // Priority: defaults < ios_toggles.cfg < ios_env.txt (already applied into getenv by ios_bootstrap.c)
   int fx = 2;    // Default: 2 = CAS (Fast 60 FPS)
   int drs = 1;   // Default: 1 = Auto (4-step 60 FPS)
+  int msaa = 1;  // Default: 1 = 1x MSAA (stops A19 4x MSAA clock drop, locked 60 FPS)
   int wide = 1;  // Default: 1 = Stretch (Direct Scanout)
   int mhud = 0;
   int fps = 1;
@@ -162,6 +166,10 @@ void InitIosTogglesLocked() {
 
       if (std::strcmp(s, "NARUTO_IOS_METALFX") == 0) fx = ParseToggleMode012(val, fx);
       else if (std::strcmp(s, "DRS") == 0 || std::strcmp(s, "NARUTO_IOS_DRS") == 0) drs = int(std::strtol(val, nullptr, 10));
+      else if (std::strcmp(s, "MSAA") == 0 || std::strcmp(s, "NARUTO_IOS_MSAA") == 0) {
+        const int mv = int(std::strtol(val, nullptr, 10));
+        if (mv == 1 || mv == 2 || mv == 4) msaa = mv;
+      }
       else if (std::strcmp(s, "WIDE") == 0) wide = ParseToggleMode012(val, wide);
       else if (std::strcmp(s, "MTL_HUD") == 0 || std::strcmp(s, "MTL_HUD_ENABLED") == 0) mhud = ParseToggleBool(val, mhud);
       else if (std::strcmp(s, "FPS") == 0 || std::strcmp(s, "NARUTO_IOS_FPS_HUD") == 0) fps = ParseToggleBool(val, fps);
@@ -175,6 +183,10 @@ void InitIosTogglesLocked() {
   if (const char* env_drs = std::getenv("NARUTO_IOS_DRS"); env_drs && env_drs[0]) {
     drs = int(std::strtol(env_drs, nullptr, 10));
   }
+  if (const char* env_msaa = std::getenv("NARUTO_IOS_MSAA"); env_msaa && env_msaa[0]) {
+    const int mv = int(std::strtol(env_msaa, nullptr, 10));
+    if (mv == 1 || mv == 2 || mv == 4) msaa = mv;
+  }
   if (const char* env_wide = std::getenv("NARUTO_IOS_WIDE"); env_wide && env_wide[0]) {
     wide = ParseToggleMode012(env_wide, wide);
   }
@@ -187,6 +199,7 @@ void InitIosTogglesLocked() {
 
   g_ios_metalfx_mode.store(fx, std::memory_order_release);
   g_ios_drs_mode.store(drs, std::memory_order_release);
+  g_ios_msaa_mode.store(msaa, std::memory_order_release);
   g_ios_wide_mode.store(wide, std::memory_order_release);
   g_ios_metal_hud_on.store(mhud, std::memory_order_release);
   g_ios_fps_meter_on.store(fps, std::memory_order_release);
@@ -206,6 +219,8 @@ void PersistIosTogglesLocked() {
           s.rfind("NARUTO_IOS_METALFX=", 0) == 0 ||
           s.rfind("DRS=", 0) == 0 ||
           s.rfind("NARUTO_IOS_DRS=", 0) == 0 ||
+          s.rfind("MSAA=", 0) == 0 ||
+          s.rfind("NARUTO_IOS_MSAA=", 0) == 0 ||
           s.rfind("MTL_HUD_ENABLED=", 0) == 0 ||
           s.rfind("MTL_HUD=", 0) == 0 ||
           s.rfind("NARUTO_IOS_FPS_HUD=", 0) == 0 ||
@@ -226,6 +241,7 @@ void PersistIosTogglesLocked() {
     std::fprintf(f, "MTL_HUD=%d\n", g_ios_metal_hud_on.load(std::memory_order_relaxed) ? 1 : 0);
     std::fprintf(f, "NARUTO_IOS_METALFX=%d\n", g_ios_metalfx_mode.load(std::memory_order_relaxed));
     std::fprintf(f, "DRS=%d\n", g_ios_drs_mode.load(std::memory_order_relaxed));
+    std::fprintf(f, "MSAA=%d\n", g_ios_msaa_mode.load(std::memory_order_relaxed));
     std::fclose(f);
     std::rename(tmp.c_str(), path.c_str());
   }
@@ -351,6 +367,31 @@ extern "C" __attribute__((visibility("default"), used)) void naruto_ios_set_drs_
 
 extern "C" __attribute__((visibility("default"), used)) int naruto_ios_get_active_drs_pct(void) {
   return g_ios_active_drs_pct.load(std::memory_order_relaxed);
+}
+
+extern "C" __attribute__((visibility("default"), used)) int naruto_ios_get_msaa_mode(void) {
+  int v = g_ios_msaa_mode.load(std::memory_order_acquire);
+  if (v < 0) {
+    std::lock_guard lk(g_ios_toggle_mtx);
+    InitIosTogglesLocked();
+    v = g_ios_msaa_mode.load(std::memory_order_acquire);
+  }
+  return (v == 1 || v == 2 || v == 4) ? v : 1;
+}
+
+extern "C" __attribute__((visibility("default"), used)) void naruto_ios_set_msaa_mode(int samples) {
+  const int v = (samples == 2 || samples == 4) ? samples : 1;
+  {
+    std::lock_guard lk(g_ios_toggle_mtx);
+    InitIosTogglesLocked();
+    g_ios_msaa_mode.store(v, std::memory_order_release);
+    char buf[8];
+    std::snprintf(buf, sizeof(buf), "%d", v);
+    setenv("NARUTO_IOS_MSAA", buf, 1);
+    PersistIosTogglesLocked();
+  }
+  NotifyIosTogglesChanged();
+  std::fprintf(stderr, "[ios_settings] MSAA -> %dx\n", v);
 }
 
 extern "C" __attribute__((visibility("default"), used)) int naruto_ios_get_wide_mode(void) {
@@ -691,7 +732,7 @@ namespace {
 
 constexpr std::chrono::milliseconds kWaitBudget{5000};
 constexpr size_t kUploadPageBytes = size_t(8) << 20;  // 8 MiB UMA shared upload page
-constexpr size_t kUploadAlign = 256;                  // Metal constant/arg-buffer alignment
+constexpr size_t kUploadAlign = 64;                   // Apple Silicon L1 cacheline alignment (iOS Metal min=4B)
 constexpr uint64_t kBatchOperationsMax = 8192;
 
 // C++23 concept-dispatched FrameEvent signaling (works regardless of Event wrapper shape)
@@ -1088,18 +1129,21 @@ inline bool ApplyDrawConstants(std::span<const uint8_t> whole, std::span<const u
   return at == delta.size();
 }
 
-// Conservative SPIR-V constant range analyzer: finds max statically indexed float4 register
-// on PhysicalStorageBuffer constant-block pointers (returns 4096 on ANY dynamic index or unknown pattern).
+// Conservative SPIR-V constant range analyzer (v22.4): traces PushConstant u64 -> OpConvertUToPtr
+// -> PhysicalStorageBuffer constant-block accesses and finds max statically indexed float4 register.
+// Bails out safely to 4096 on ANY dynamic index, pointer arithmetic, or unrecognized pattern.
 inline uint16_t ParseSpirvMaxConstBytes(const std::vector<uint8_t>& code) {
   if (code.size() < 20 || (code.size() & 3u) != 0) return 4096u;
   const auto* w = reinterpret_cast<const uint32_t*>(code.data());
   if (w[0] != 0x07230203u) return 4096u;
   const size_t nwords = code.size() / 4;
 
-  std::unordered_set<uint32_t> int_tys, f32_tys, vec4_tys, arr_vec4_tys, struct_arr_tys;
+  std::unordered_set<uint32_t> int32_tys, int64_tys, f32_tys, vec4_tys, arr_vec4_tys, struct_arr_tys;
+  std::unordered_set<uint32_t> push_ptr_tys, push_ptrs, push_u64_vals;
   std::unordered_map<uint32_t, uint32_t> const_u32;
   std::unordered_map<uint32_t, uint8_t> psb_ptr_kind;  // 1=vec4*, 2=arr_vec4*, 3=struct{arr_vec4}*
   std::unordered_map<uint32_t, uint8_t> id_ptr_kind;
+  std::unordered_set<uint32_t> id_is_base_ptr;
 
   bool saw_access = false;
   uint32_t max_reg = 0;
@@ -1109,42 +1153,73 @@ inline uint16_t ParseSpirvMaxConstBytes(const std::vector<uint8_t>& code) {
     const uint32_t op = w[at] & 0xFFFFu;
     if (!wc || at + wc > nwords) return 4096u;
 
-    if (op == 21u && wc >= 4 && w[at + 2] == 32u) {  // OpTypeInt (32-bit only)
-      int_tys.insert(w[at + 1]);
+    if (op == 21u && wc >= 4) {  // OpTypeInt
+      if (w[at + 2] == 32u) int32_tys.insert(w[at + 1]);
+      else if (w[at + 2] == 64u) int64_tys.insert(w[at + 1]);
     } else if (op == 22u && wc >= 3 && w[at + 2] == 32u) {  // OpTypeFloat 32
       f32_tys.insert(w[at + 1]);
     } else if (op == 23u && wc >= 4 && f32_tys.count(w[at + 2]) && w[at + 3] == 4u) {  // OpTypeVector vec4
       vec4_tys.insert(w[at + 1]);
-    } else if (op == 43u && wc >= 4 && int_tys.count(w[at + 1])) {  // OpConstant int
+    } else if (op == 43u && wc >= 4 && int32_tys.count(w[at + 1])) {  // OpConstant int32
       const_u32[w[at + 2]] = w[at + 3];
-    } else if (op == 28u && wc >= 4 && vec4_tys.count(w[at + 2])) {  // OpTypeArray vec4[256]
+    } else if (op == 28u && wc >= 4 && vec4_tys.count(w[at + 2])) {  // OpTypeArray vec4[1..256]
       auto cit = const_u32.find(w[at + 3]);
-      if (cit != const_u32.end() && cit->second == 256u) arr_vec4_tys.insert(w[at + 1]);
+      if (cit != const_u32.end() && cit->second >= 1u && cit->second <= 256u) arr_vec4_tys.insert(w[at + 1]);
     } else if (op == 29u && wc >= 3 && vec4_tys.count(w[at + 2])) {  // OpTypeRuntimeArray vec4[]
       arr_vec4_tys.insert(w[at + 1]);
     } else if (op == 30u && wc >= 3) {  // OpTypeStruct
       for (uint32_t k = 2; k < wc; ++k) {
         if (arr_vec4_tys.count(w[at + k])) { struct_arr_tys.insert(w[at + 1]); break; }
       }
-    } else if (op == 32u && wc >= 4 && w[at + 2] == 5349u) {  // OpTypePointer PhysicalStorageBuffer
+    } else if (op == 32u && wc >= 4) {  // OpTypePointer
+      const uint32_t sc = w[at + 2];
       const uint32_t pty = w[at + 3];
-      if (struct_arr_tys.count(pty)) psb_ptr_kind[w[at + 1]] = 3u;
-      else if (arr_vec4_tys.count(pty)) psb_ptr_kind[w[at + 1]] = 2u;
-      else if (vec4_tys.count(pty)) psb_ptr_kind[w[at + 1]] = 1u;
-    } else if ((op == 61u || op == 81u || op == 83u) && wc >= 4) {  // OpLoad / OpCompositeExtract / OpCopyObject
-      if (auto pit = psb_ptr_kind.find(w[at + 1]); pit != psb_ptr_kind.end()) {
-        id_ptr_kind[w[at + 2]] = pit->second;
+      if (sc == 9u) {  // PushConstant
+        push_ptr_tys.insert(w[at + 1]);
+      } else if (sc == 5349u) {  // PhysicalStorageBuffer
+        if (struct_arr_tys.count(pty)) psb_ptr_kind[w[at + 1]] = 3u;
+        else if (arr_vec4_tys.count(pty)) psb_ptr_kind[w[at + 1]] = 2u;
+        else if (vec4_tys.count(pty)) psb_ptr_kind[w[at + 1]] = 1u;
       }
-    } else if (op == 120u && wc >= 4 && psb_ptr_kind.count(w[at + 1])) {  // OpConvertUToPtr -> dynamic pointer arithmetic
-      return 4096u;
+    } else if (op == 59u && wc >= 4) {  // OpVariable
+      if (w[at + 3] == 9u || push_ptr_tys.count(w[at + 1])) {
+        push_ptrs.insert(w[at + 2]);
+      }
+    } else if ((op == 61u || op == 81u || op == 83u) && wc >= 4) {  // OpLoad / OpCompositeExtract / OpCopyObject
+      const uint32_t ty = w[at + 1], rid = w[at + 2], src = w[at + 3];
+      if (auto pit = psb_ptr_kind.find(ty); pit != psb_ptr_kind.end()) {
+        id_ptr_kind[rid] = pit->second;
+        if (push_ptrs.count(src) || id_is_base_ptr.count(src)) id_is_base_ptr.insert(rid);
+      } else if (int64_tys.count(ty) && (push_ptrs.count(src) || push_u64_vals.count(src))) {
+        push_u64_vals.insert(rid);
+      } else if (op == 61u && push_ptrs.count(src)) {
+        push_u64_vals.insert(rid);
+      }
+    } else if (op == 120u && wc >= 4) {  // OpConvertUToPtr
+      if (auto pit = psb_ptr_kind.find(w[at + 1]); pit != psb_ptr_kind.end()) {
+        if (!push_u64_vals.count(w[at + 3])) {
+          return 4096u;
+        }
+        id_ptr_kind[w[at + 2]] = pit->second;
+        id_is_base_ptr.insert(w[at + 2]);
+      }
     } else if (op == 57u || op == 117u || op == 124u || op == 245u) {  // FunctionCall / ConvertPtrToU / Bitcast / Phi
       for (uint32_t k = 3; k < wc; ++k) {
         if (id_ptr_kind.count(w[at + k])) return 4096u;
+      }
+      if (op == 124u && wc >= 4 && push_u64_vals.count(w[at + 3])) {
+        if (auto pit = psb_ptr_kind.find(w[at + 1]); pit != psb_ptr_kind.end()) {
+          id_ptr_kind[w[at + 2]] = pit->second;
+          id_is_base_ptr.insert(w[at + 2]);
+        }
       }
     } else if ((op == 65u || op == 66u || op == 67u || op == 70u) && wc >= 4) {  // AccessChain / PtrAccessChain
       const uint32_t res_ty = w[at + 1];
       const uint32_t res_id = w[at + 2];
       const uint32_t base_id = w[at + 3];
+      if (push_ptrs.count(base_id) || push_ptr_tys.count(res_ty)) {
+        push_ptrs.insert(res_id);
+      }
       if (auto pit = psb_ptr_kind.find(res_ty); pit != psb_ptr_kind.end()) {
         id_ptr_kind[res_id] = pit->second;
       }
@@ -1154,7 +1229,6 @@ inline uint16_t ParseSpirvMaxConstBytes(const std::vector<uint8_t>& code) {
         const bool is_ptr_ac = (op == 67u || op == 70u);
         uint32_t reg_op_idx = 0;
         if (kind == 3u) {
-          // struct { vec4 c[256] }*: PtrAccessChain has [elem, member, reg], AccessChain has [member, reg]
           const uint32_t mem_off = is_ptr_ac ? 5u : 4u;
           if (is_ptr_ac && wc >= 5) {
             auto eit = const_u32.find(w[at + 4]);
@@ -1162,15 +1236,14 @@ inline uint16_t ParseSpirvMaxConstBytes(const std::vector<uint8_t>& code) {
           }
           if (wc > mem_off + 1u) reg_op_idx = mem_off + 1u;
         } else if (kind == 2u) {
-          // vec4[256]*: PtrAccessChain has [elem, reg], AccessChain has [reg]
           if (is_ptr_ac && wc >= 5) {
             auto eit = const_u32.find(w[at + 4]);
             if (eit == const_u32.end() || eit->second != 0u) return 4096u;
           }
           reg_op_idx = is_ptr_ac ? 5u : 4u;
         } else if (kind == 1u && is_ptr_ac) {
-          // Chained OpPtrAccessChain on already-offset vec4* cannot be bounded safely without base tracking
-          return 4096u;
+          if (!id_is_base_ptr.count(base_id)) return 4096u;
+          reg_op_idx = 4u;
         }
         if (reg_op_idx != 0u && wc > reg_op_idx) {
           auto cit = const_u32.find(w[at + reg_op_idx]);
@@ -1184,8 +1257,8 @@ inline uint16_t ParseSpirvMaxConstBytes(const std::vector<uint8_t>& code) {
   }
   if (!saw_access) return 4096u;
   const uint32_t raw_bytes = (max_reg + 1u) * 16u;
-  const uint32_t aligned = (raw_bytes + 255u) & ~255u;
-  return uint16_t(std::clamp(aligned, 256u, 4096u));
+  const uint32_t aligned = (raw_bytes + 63u) & ~63u;
+  return uint16_t(std::clamp(aligned, 64u, 4096u));
 }
 
 inline std::set<uint32_t> ParseConsumedSpirvInputs(const std::vector<uint8_t>& code) {
@@ -1659,7 +1732,7 @@ struct Backend::State {
   bool use_deferred_pass = true;       // E1: Deferred render pass recording + attachment pruning
   bool use_inline_msaa_resolve = true; // v19: Inline TBDR hardware MSAA resolve inside E1 draw pass
   bool use_opaque_first = true;        // F1: Solid-before-foliage Early-Z sorting inside pass
-  bool use_displaylink = true;      // v18: CAMetalDisplayLink native ProMotion pacing
+  bool use_displaylink = false;     // v22.2: OFF by default (iOS 27 safe; opt-in via NARUTO_IOS_DISPLAYLINK=1)
   bool use_adaptive_48hz = false;   // v21 FINAL: Hard 60Hz by default (opt-in 1 for 48Hz)
   bool use_trim_const = true;       // v21 FINAL: Per-shader SPIR-V max_reg constant trimming
   bool use_cull_dead_draws = true;  // v21 FINAL: CPU cull colorMask=0 + no depth/stencil write
@@ -1667,17 +1740,18 @@ struct Backend::State {
   uint32_t frame_draws_count = 0;
   uint32_t zero_draw_streak = 0;
   int use_shadow_halfrate = 0;      // v20: OFF by default (avoids shadow target reuse artifacts; opt-in 1/2)
+  float shadow_rt_scale = 0.5f;     // v23.0: 0.5x char shadow RTs (256->128, 128->64) -> 16x less shadow load w/ 1x MSAA!
   bool use_aux_rt_scale = true;     // v18: 0.75x bloom/blur pyramid RTs
-  int drs_mode = 1;                 // v20: 0=off(1.0x), 1=auto(1.00->0.85->0.75), 85=fixed 0.85x, 75=fixed 0.75x
+  int drs_mode = 1;                 // v23.0: 0=off(1.0x), 1=auto(1.00->0.90->0.80->0.68), 85/75=fixed
   float active_drs_scale = 1.0f;
-  float max_af_base = 8.0f;         // v20: 8x AF on cool tier (visually identical on 6.3" OLED, cooler SLC)
+  float max_af_base = 4.0f;         // v23.0: 4x AF base (crisp on 6.3" OLED, lower TMU power to prevent A19 CLPC throttle)
   int gpu_load_tier = 0;            // v20: 0=cool, 1=sustained(ema>14.5ms), 2=hot(ema>17.0ms)
   uint64_t tier_up_since_ns = 0;
   uint64_t tier_down_since_ns = 0;
   bool diag_1x1_tex = false;
   bool diag_null_ps = false;
   bool diag_skip_draw = false;
-  uint32_t midframe_kick_draws = 750;
+  uint32_t midframe_kick_draws = 850;
   uint32_t frame_kicks = 0;
   bool supports_bc = false;
   EncoderImpTable enc_imp;
@@ -1721,10 +1795,11 @@ struct Backend::State {
 
   RenderMode render_mode;
   PresentMode present_mode;
-  std::atomic<uint32_t> pipeline_msaa{0};
+  uint32_t eff_msaa_cap = 1;        // v23.0: Ironclad MSAA sample cap (default 1x -> guarantees samples=1 on all RTs!)
+  std::atomic<uint32_t> pipeline_msaa{1};
   uint32_t PipelineSamples(uint32_t guest) const {
-    const uint32_t count = pipeline_msaa.load(std::memory_order_relaxed);
-    return guest > 1 && count ? count : guest;
+    const uint32_t cap = pipeline_msaa.load(std::memory_order_relaxed);
+    return (guest > 1 && cap > 0) ? std::min(guest, cap) : guest;
   }
 
   // Upload page pool (MTLStorageModeShared, unified CPU+GPU memory)
@@ -3255,7 +3330,13 @@ struct Backend::State {
       obj->writes_color = (w[18] != 0) && (w[17] == 0) && ((w[1] & 15u) != 0);
       obj->has_discard = (!w[17] && d.ps.Present()) ? HasSpirvDiscard(*d.ps.bytes) : false;
       obj->vs_const_bytes = d.vs.Present() ? ParseSpirvMaxConstBytes(*d.vs.bytes) : 4096u;
-      obj->ps_const_bytes = (!w[17] && d.ps.Present()) ? ParseSpirvMaxConstBytes(*d.ps.bytes) : 256u;
+      obj->ps_const_bytes = (!w[17] && d.ps.Present()) ? ParseSpirvMaxConstBytes(*d.ps.bytes) : 64u;
+      static std::atomic<uint32_t> s_trim_logs{0};
+      if ((obj->vs_const_bytes < 4096u || obj->ps_const_bytes < 4096u) &&
+          s_trim_logs.fetch_add(1, std::memory_order_relaxed) < 6u) {
+        std::fprintf(stderr, "[ios_metal][TRIM] vs=%uB ps=%uB (%s / %s)\n",
+                     obj->vs_const_bytes, obj->ps_const_bytes, d.vs.key.c_str(), d.ps.key.c_str());
+      }
       obj->samples = std::max(1u, w[8]);
       out = std::move(obj);
       prof_pso_new.fetch_add(1, std::memory_order_relaxed);
@@ -3271,9 +3352,9 @@ struct Backend::State {
       archive_save_queue = dispatch_queue_create("local.narutorise.metal.archive", attr);
     }
     if (auto* rt = rex::Runtime::instance(); rt && !rt->cache_root().empty()) {
-      archive_path = rt->cache_root() / "native-metal-pipelines-v22_1.metallib";
+      archive_path = rt->cache_root() / "native-metal-pipelines-v23_0.metallib";
     } else if (const char* home = std::getenv("HOME"); home && home[0]) {
-      archive_path = std::filesystem::path(home) / "Documents/user/cache/native-metal-pipelines-v22_1.metallib";
+      archive_path = std::filesystem::path(home) / "Documents/user/cache/native-metal-pipelines-v23_0.metallib";
     }
     MTLBinaryArchiveDescriptor* desc = [MTLBinaryArchiveDescriptor new];
     if (!archive_path.empty() && std::filesystem::exists(archive_path)) {
@@ -3584,7 +3665,7 @@ struct Backend::State {
                    mipmapLevel:0
                      withBytes:rgba
                    bytesPerRow:width * 4u];
-      t.last_use = batch_open ? batch.sequence : (next_sequence - 1);
+      t.last_use = 0;
       ++ui_texture_uploads;
     }
     return true;
@@ -3674,7 +3755,7 @@ struct Backend::State {
   // v20.0 Zero-Stall Dynamic Resolution Scaling: swaps main 720p+ scene surfaces cleanly between frames
   // (after CloseBatch in Present) with ZERO WaitIdle stall!
   void ApplyDrsScaleIfNeeded(float target_scale) {
-    target_scale = std::clamp(target_scale, 0.72f, 1.00f);
+    target_scale = std::clamp(target_scale, 0.68f, 1.00f);
     if (std::fabs(target_scale - active_drs_scale) < 0.02f) return;
     if (batch_open || IsDrawPassActive()) return;
     // Pre-pass: materialize any pending borrowed stage or >1 lazy CoW alias & close batch BEFORE swapping textures.
@@ -3938,8 +4019,8 @@ struct Backend::State {
 
     // 4-tier GPU load governor (0=1.00x, 1=0.90x, 2=0.82x, 3=0.72x) targeting rock-solid 60 FPS (<16.6ms)
     if (ema_gpu_ms > 0.1) {
-      static constexpr double kUpThresh[3]   = {13.8, 15.2, 16.0};
-      static constexpr double kDownThresh[3] = {10.8, 12.0, 13.0};
+      static constexpr double kUpThresh[3]   = {14.5, 15.6, 16.3};
+      static constexpr double kDownThresh[3] = {11.2, 12.4, 13.2};
       static constexpr uint64_t kUpHoldNs[3] = {900000000ULL, 1000000000ULL, 1200000000ULL};
       if (gpu_load_tier < 3 && ema_gpu_ms > kUpThresh[gpu_load_tier]) {
         tier_down_since_ns = 0;
@@ -3996,7 +4077,7 @@ struct Backend::State {
     // Live DRS mode from SETTINGS -> DISPLAY or ios_env.txt (0=100%, 1=Auto 4-step, 50..99=Fixed)
     drs_mode = naruto_ios_get_drs_mode();
     if (drs_mode == 1) {
-      static constexpr float kDrsSteps[4] = {1.00f, 0.90f, 0.82f, 0.72f};
+      static constexpr float kDrsSteps[4] = {1.00f, 0.90f, 0.80f, 0.68f};
       ApplyDrsScaleIfNeeded(kDrsSteps[std::clamp(eff_tier, 0, 3)]);
     } else if (drs_mode == 0) {
       ApplyDrsScaleIfNeeded(1.00f);
@@ -4006,7 +4087,7 @@ struct Backend::State {
 
     // Optional opt-in 48Hz fallback (OFF by default in v21.0 FINAL -> Hard 60Hz!)
     if (use_adaptive_48hz && zero_draw_streak == 0u && ema_gpu_ms > 0.1) {
-      const bool drs_at_floor = (drs_mode != 1) || (active_drs_scale <= 0.74f);
+      const bool drs_at_floor = (drs_mode != 1) || (active_drs_scale <= 0.70f);
       if (pacing_target_hz == 60) {
         if (drs_at_floor && ema_gpu_ms > 16.2) {
           if (over_budget_since_ns == 0) over_budget_since_ns = now_ns;
@@ -4200,7 +4281,7 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
       const char* env_of = std::getenv("NARUTO_IOS_OPAQUE_FIRST");
       state_->use_opaque_first = !(env_of && env_of[0] == '0');
       const char* env_dl = std::getenv("NARUTO_IOS_DISPLAYLINK");
-      state_->use_displaylink = !(env_dl && env_dl[0] == '0');
+      state_->use_displaylink = (env_dl && env_dl[0] == '1');
       const char* env_a48 = std::getenv("NARUTO_IOS_ADAPTIVE_48HZ");
       state_->use_adaptive_48hz = (env_a48 && env_a48[0] == '1');  // v21 FINAL: Hard 60Hz default!
       const char* env_tc = std::getenv("NARUTO_IOS_TRIM_CONST");
@@ -4212,8 +4293,14 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
       else state_->use_shadow_halfrate = 0;
       const char* env_aux = std::getenv("NARUTO_IOS_AUX_RT_SCALE");
       state_->use_aux_rt_scale = !(env_aux && env_aux[0] == '0');
+      const char* env_shs = std::getenv("NARUTO_IOS_SHADOW_SCALE");
+      if (env_shs && env_shs[0]) {
+        state_->shadow_rt_scale = std::clamp(float(std::strtod(env_shs, nullptr)), 0.5f, 1.0f);
+      } else {
+        state_->shadow_rt_scale = 0.5f;
+      }
       state_->drs_mode = naruto_ios_get_drs_mode();
-      if (state_->drs_mode >= 50 && state_->drs_mode < 100) state_->active_drs_scale = std::clamp(float(state_->drs_mode) * 0.01f, 0.72f, 1.00f);
+      if (state_->drs_mode >= 50 && state_->drs_mode < 100) state_->active_drs_scale = std::clamp(float(state_->drs_mode) * 0.01f, 0.68f, 1.00f);
       g_ios_active_drs_pct.store(int(std::lround(state_->active_drs_scale * 100.0f)), std::memory_order_relaxed);
       const char* env_af = std::getenv("NARUTO_IOS_MAX_AF");
       if (env_af && env_af[0]) state_->max_af_base = std::clamp(float(std::strtod(env_af, nullptr)), 1.0f, 16.0f);
@@ -4355,10 +4442,17 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
       state_->gamma[i] = state_->gamma[256 + i] = state_->gamma[512 + i] = uint16_t((i * 1023 + 127) / 255);
     }
     state_->gamma_ramp_dirty = true;
-    state_->render_mode.msaa_samples = SupportedSamples(mode.msaa_samples, [&](uint32_t samples) {
-      return [state_->device supportsTextureSampleCount:samples] == YES;
-    });
-    state_->pipeline_msaa.store(state_->render_mode.msaa_samples, std::memory_order_relaxed);
+    const int ios_msaa = naruto_ios_get_msaa_mode();
+    const uint32_t eff_msaa_req = (mode.msaa_samples == 0 && ios_msaa > 0) ? uint32_t(ios_msaa) : mode.msaa_samples;
+    if (eff_msaa_req == 1u) {
+      state_->eff_msaa_cap = 1u;
+    } else {
+      state_->eff_msaa_cap = SupportedSamples(eff_msaa_req, [&](uint32_t samples) {
+        return [state_->device supportsTextureSampleCount:samples] == YES;
+      });
+    }
+    state_->render_mode.msaa_samples = state_->eff_msaa_cap;
+    state_->pipeline_msaa.store(state_->eff_msaa_cap, std::memory_order_relaxed);
 
     state_->completion = std::make_unique<MetalCompletion>(state_->failures);
     naruto_ios_gpu_register_idle_fn(&State::LifecycleDrainCb, state_.get());
@@ -4387,8 +4481,8 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
 #else
     constexpr int kPgoGenActive = 0;
 #endif
-    std::fprintf(stderr, "[ios_metal] Native Metal 3 v22.1 GOLD HARD-60HZ+CAS+4STEP-DRS+ASYNC-ARC+TRIMCONST+DEADCULL+FP16 READY on %s (msaa=%u, bc=%d, rset=%d, drs=%d(%.2f), maxAf=%.0f, defPass=%d, inMsaa=%d, opaqueFirst=%d, dispLink=%d, adapt48=%d, shHalf=%d, auxScale=%d, texDedup=%d, lazyRes=%d, lateDraw=%d, thermMip=%d, pgoGen=%d)\n",
-                 dev_name.c_str(), state_->render_mode.msaa_samples,
+    std::fprintf(stderr, "[ios_metal] Native Metal 3 v23.0 MAX-60FPS 1X-MSAA+0.5X-SH+64B-CONST+DUALKICK+CAS+DRS+FP16 READY on %s (msaa=%u(cap=%u), shScale=%.2f, bc=%d, rset=%d, drs=%d(%.2f), maxAf=%.0f, defPass=%d, inMsaa=%d, opaqueFirst=%d, dispLink=%d, adapt48=%d, shHalf=%d, auxScale=%d, texDedup=%d, lazyRes=%d, lateDraw=%d, thermMip=%d, pgoGen=%d)\n",
+                 dev_name.c_str(), state_->render_mode.msaa_samples, state_->eff_msaa_cap, state_->shadow_rt_scale,
                  state_->supports_bc ? 1 : 0, has_rset, state_->drs_mode, state_->active_drs_scale,
                  state_->max_af_base, state_->use_deferred_pass ? 1 : 0,
                  state_->use_inline_msaa_resolve ? 1 : 0,
@@ -4525,7 +4619,8 @@ bool Backend::ReleaseFrontend(uint64_t generation, std::string& evidence) {
 }
 
 bool Backend::CreateSurface(const SurfaceDesc& guest, std::string& evidence) {
-  const SurfaceDesc desc = state_->render_mode.Host(guest);
+  SurfaceDesc desc = state_->render_mode.Host(guest);
+  if (state_->eff_msaa_cap > 0u && desc.samples > state_->eff_msaa_cap) desc.samples = state_->eff_msaa_cap;
   if (!state_->ready || state_->owner_thread != rex::thread::current_thread_system_id() || state_->operation_poisoned)
     return MetalError(evidence, "native-surface-owner-or-state");
   if (!desc.key || !desc.width || !desc.height || desc.width > 8192 || desc.height > 8192)
@@ -4543,9 +4638,13 @@ bool Backend::CreateSurface(const SurfaceDesc& guest, std::string& evidence) {
     uint32_t tex_w = desc.width;
     uint32_t tex_h = desc.height;
     if (state_->drs_mode != 0 && state_->active_drs_scale < 0.99f && IsDrsTargetSize(guest.width, guest.height)) {
-      aux_scale = std::clamp(state_->active_drs_scale, 0.72f, 1.00f);
+      aux_scale = std::clamp(state_->active_drs_scale, 0.68f, 1.00f);
       tex_w = std::max(64u, uint32_t(std::lround(desc.width * aux_scale)) & ~1u);
       tex_h = std::max(64u, uint32_t(std::lround(desc.height * aux_scale)) & ~1u);
+    } else if (!depth && state_->shadow_rt_scale < 0.99f && IsSquareShadowSize(guest.width, guest.height)) {
+      aux_scale = state_->shadow_rt_scale;
+      tex_w = std::max(32u, uint32_t(std::lround(desc.width * aux_scale)) & ~1u);
+      tex_h = std::max(32u, uint32_t(std::lround(desc.height * aux_scale)) & ~1u);
     } else if (state_->use_aux_rt_scale && !depth && desc.samples == 1 && IsAuxBloomSize(guest.width, guest.height)) {
       aux_scale = 0.75f;
       tex_w = std::max(8u, uint32_t(std::lround(desc.width * 0.75)));
@@ -4584,7 +4683,8 @@ bool Backend::EnsureSurface(const SurfaceDesc& desc, std::string& evidence) {
     return MetalError(evidence, "native-surface-owner");
   if (auto it = state_->surfaces.find(desc.key); it != state_->surfaces.end()) {
     const auto& d = it->second.desc;
-    const SurfaceDesc host = state_->render_mode.Host(desc);
+    SurfaceDesc host = state_->render_mode.Host(desc);
+    if (state_->eff_msaa_cap > 0u && host.samples > state_->eff_msaa_cap) host.samples = state_->eff_msaa_cap;
     if (d.width == host.width && d.height == host.height && d.format == host.format && d.samples == host.samples) {
       evidence = fmt::format("{{\"ensured\":true,\"created\":false,\"key\":{}}}", desc.key);
       return true;
@@ -4611,7 +4711,7 @@ bool Backend::DestroySurface(uint32_t key, std::string& evidence) {
     state_->EndDrawPass(dc, dd, dd);
   }
   const uint64_t completed = state_->completion->Completed();
-  const bool in_flight = state_->InFlight(it->second.last_use);
+  const bool in_flight = state_->InFlight(it->second.last_use) || (state_->batch_open && it->second.last_use == state_->batch.sequence);
   if (in_flight) {
     state_->retired_surfaces.push_back(std::move(it->second));
   } else {
@@ -4944,9 +5044,15 @@ bool Backend::Reconfigure(const RenderMode& requested, const PresentMode& presen
     return MetalError(evidence, "native-reconfigure-owner-or-state");
   if (!ValidLiveModes(s.render_mode, render, present)) return MetalError(evidence, "native-reconfigure-mode");
 
-  render.msaa_samples = SupportedSamples(requested.msaa_samples, [&](uint32_t samples) {
-    return [s.device supportsTextureSampleCount:samples] == YES;
-  });
+  const int ios_msaa = naruto_ios_get_msaa_mode();
+  const uint32_t eff_msaa_req = (requested.msaa_samples == 0 && ios_msaa > 0) ? uint32_t(ios_msaa) : requested.msaa_samples;
+  if (eff_msaa_req == 1u) {
+    render.msaa_samples = 1u;
+  } else {
+    render.msaa_samples = SupportedSamples(eff_msaa_req, [&](uint32_t samples) {
+      return [s.device supportsTextureSampleCount:samples] == YES;
+    });
+  }
   const bool targets = (render.scale.x != s.render_mode.scale.x ||
                         render.scale.y != s.render_mode.scale.y ||
                         render.msaa_samples != s.render_mode.msaa_samples);
@@ -4964,12 +5070,14 @@ bool Backend::Reconfigure(const RenderMode& requested, const PresentMode& presen
   if (targets) {
     old_surfaces.swap(s.surfaces);
     s.render_mode = render;
+    s.eff_msaa_cap = render.msaa_samples;
     for (const auto& [key, surface] : old_surfaces) {
       if (!CreateSurface(surface.guest, evidence)) {
         for (const auto& [_, made] : s.surfaces) s.UntrackResidency(made.texture);
         s.surfaces.clear();
         s.surfaces.swap(old_surfaces);
         s.render_mode = old_render;
+        s.eff_msaa_cap = old_render.msaa_samples;
         return false;
       }
     }
@@ -4977,6 +5085,7 @@ bool Backend::Reconfigure(const RenderMode& requested, const PresentMode& presen
   }
   s.present_mode = present;
   s.render_mode = render;
+  s.eff_msaa_cap = render.msaa_samples;
   s.pipeline_msaa.store(render.msaa_samples, std::memory_order_relaxed);
   evidence = fmt::format("{{\"applied\":true,\"backend\":\"Native/Metal3\",\"targets_rebuilt\":{},\"msaa_samples\":{}}}",
                          targets, render.msaa_samples);
@@ -5150,14 +5259,16 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
       }
       id<CAMetalDrawable> drawable = nil;
       bool from_display_link = false;
+      const bool using_dl = (s.use_displaylink && s.display_link_host != nil);
       if (@available(iOS 17.0, *)) {
-        if (s.use_displaylink && s.display_link_host) {
-          const int dl_timeout_ms = (s.pacing_target_hz == 30) ? 45 : 28;
+        if (using_dl) {
+          const int dl_timeout_ms = (s.pacing_target_hz == 30) ? 75 : 55;
           drawable = [(NarutoMetalDisplayLinkHost*)s.display_link_host acquireDrawableWithTimeoutMs:dl_timeout_ms];
           if (drawable) from_display_link = true;
         }
       }
-      if (!drawable && !naruto_ios_gpu_is_paused()) {
+      // iOS 27+ throws CAMetalLayerInvalidOperation if -nextDrawable is called while CAMetalDisplayLink is attached.
+      if (!using_dl && !drawable && !naruto_ios_gpu_is_paused()) {
         drawable = [s.metal_layer nextDrawable];
       }
       if (naruto_ios_gpu_is_paused()) {
@@ -5232,8 +5343,8 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
     const int up_mode = naruto_ios_get_metalfx_enabled();
     const bool use_cas = (!use_fx) && (up_mode == 2 || (up_mode == 1 && s.thermal_fx_suspended));
     const float cas_sharp = !use_cas ? 0.0f
-                          : (s.active_drs_scale < 0.85f) ? 0.72f
-                          : (s.active_drs_scale < 0.96f) ? 0.58f : 0.36f;
+                          : (s.active_drs_scale < 0.83f) ? 0.74f
+                          : (s.active_drs_scale < 0.95f) ? 0.58f : 0.36f;
     struct PresentParams {
       float origin[2];
       float extent[2];
@@ -5353,7 +5464,7 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
     if (from_display_link) {
       [cb presentDrawable:drawable];
     } else if (s.use_60hz_pacing) {
-      const CFTimeInterval min_dur = (s.pacing_target_hz == 48) ? 0.0168 : 0.0125;
+      const CFTimeInterval min_dur = (s.pacing_target_hz == 30) ? 0.0290 : (s.pacing_target_hz == 48) ? 0.0168 : 0.0125;
       [cb presentDrawable:drawable afterMinimumDuration:min_dur];
     } else {
       [cb presentDrawable:drawable];
@@ -5392,6 +5503,7 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
 
   naruto_ios_note_frame_present();
   s.UpdateThermalAndProf(used_metalfx_out, used_cas_out);
+
 
   presented = true;
   evidence = fmt::format("{{\"presented\":true,\"backend\":\"Native/Metal3\",\"size\":[{},{}],\"fence\":{},\"ui\":{}}}",
@@ -5563,6 +5675,7 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
     // v16 Lazy CoW Resolve for 1x color full-surface copies (skips blit unless source is later mutated!)
     bool did_lazy_alias = false;
     if (s.use_lazy_resolve && source.cow_misses < 2u && !depth && source.desc.samples == 1 && !request.has_rect &&
+        !IsSquareShadowSize(host.dest_width, host.dest_height) &&
         host.dest_x == 0 && host.dest_y == 0 && same_size_req) {
       const auto copies = ResolveCopies(s.render_mode.scale, box, 0, 0);
       if (copies.size() == 1 && copies[0].dest_x == 0 && copies[0].dest_y == 0 &&
@@ -5646,7 +5759,8 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
                       s.batch.rec_sampled_resolve_keys.end(),
                       request.dest_key) == s.batch.rec_sampled_resolve_keys.end();
         if (can_inline_msaa) {
-          s.FlushRecordedPass(false, false, false, dest.texture);
+          const bool disc_sh = IsSquareShadowSize(host.dest_width, host.dest_height);
+          s.FlushRecordedPass(disc_sh, false, false, dest.texture);
           ++s.prof_inline_res;
         } else if (s.use_fp16_msaa_resolve) {
           if (!s.ResolvePass(source, dest, -1, evidence)) return false;
@@ -5721,7 +5835,7 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
     fence = s.batch.sequence;
     ++s.batch.operations;
     ++s.operations;
-    if (s.midframe_kick_draws > 0 && s.frame_kicks == 0 &&
+    if (s.midframe_kick_draws > 0 && s.frame_kicks < 2u &&
         s.batch.draws_in_batch >= s.midframe_kick_draws && s.batches_in_flight.size() < 2) {
       if (!s.CloseBatch(reason)) return MetalError(evidence, reason);
       ++s.frame_kicks;
@@ -6366,7 +6480,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
   if (color && !s.MaterializeBorrowedStage(color->desc.key, true, false, evidence)) return false;
   if (color && color->alias_count > 0 && !s.MaterializeAliasedResolves(color->desc.key, false, evidence)) return false;
   const char* reason = nullptr;
-  if (s.batch_open && s.midframe_kick_draws > 0 && s.frame_kicks == 0 &&
+  if (s.batch_open && s.midframe_kick_draws > 0 && s.frame_kicks < 2u &&
       s.batch.draws_in_batch >= s.midframe_kick_draws && s.batches_in_flight.size() < 2) {
     const void* next_cptr = color ? (__bridge const void*)color->texture : nullptr;
     const void* next_dptr = depth ? (__bridge const void*)depth->texture : nullptr;
@@ -6532,8 +6646,8 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
     }
 
     // Allocate constants + inline vertex/index data in one contiguous UMA slice
-    // v21.0: Per-shader SPIR-V max_reg trimmed copies + 4-quadrant dirty tracking!
-    auto align256 = [](size_t n) { return (n + 255) & ~size_t(255); };
+    // v23.0: Per-shader SPIR-V max_reg 64B-aligned trimmed copies + 4-quadrant dirty tracking!
+    auto align64 = [](size_t n) { return (n + 63) & ~size_t(63); };
     const uint16_t vs_req = s.use_trim_const ? p->vs_const_bytes : uint16_t(4096u);
     const uint16_t ps_req = s.use_trim_const ? p->ps_const_bytes : uint16_t(4096u);
     const uint32_t vs_quads = (uint32_t(vs_req) + 1023u) >> 10;
@@ -6566,7 +6680,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       inline_off[i] = bytes;
       if (!r.streams[i].key) {
         need_page = true;
-        bytes = align256(bytes + r.streams[i].data.size());
+        bytes = align64(bytes + r.streams[i].data.size());
       }
     }
     const size_t idx_at = bytes;

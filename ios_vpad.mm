@@ -32,7 +32,7 @@ static void vpadSetLiveToggle(const char* sym, int val) {
     if (auto fn = reinterpret_cast<SetFn>(dlsym(RTLD_DEFAULT, sym))) fn(val);
 }
 
-constexpr int kVPadConfigVersion = 13;
+constexpr int kVPadConfigVersion = 14;
 
 enum VPadControlId {
     VPAD_CTL_LSTICK = 0,
@@ -112,7 +112,7 @@ struct VPadProfile {
     bool autoCenterStick = true;
     bool hapticsEnabled = true;
     bool cameraSwipeEnabled = false;
-    CGFloat cameraSensitivity = 2.60;
+    CGFloat cameraSensitivity = 1.00;
     CGFloat masterOpacity = 0.72;
     CGFloat stickDeadzone = 0.07;
     VPadItemConfig items[VPAD_CTL_COUNT];
@@ -245,7 +245,7 @@ static void resetProfileLocked() {
     p.autoCenterStick = true;
     p.hapticsEnabled = true;
     p.cameraSwipeEnabled = false;
-    p.cameraSensitivity = 2.60;
+    p.cameraSensitivity = 1.00;
     p.masterOpacity = 0.72;
     p.stickDeadzone = 0.07;
     for (int i = 0; i < VPAD_CTL_COUNT; ++i) {
@@ -391,7 +391,7 @@ static void parseProfileDictLocked(NSDictionary* dict) {
     if ([dict[@"cameraSwipeEnabled"] respondsToSelector:@selector(boolValue)])
         p.cameraSwipeEnabled = [dict[@"cameraSwipeEnabled"] boolValue];
     if ([dict[@"cameraSensitivity"] respondsToSelector:@selector(doubleValue)])
-        p.cameraSensitivity = std::clamp((CGFloat)[dict[@"cameraSensitivity"] doubleValue], (CGFloat)0.6, (CGFloat)6.0);
+        p.cameraSensitivity = std::clamp((CGFloat)[dict[@"cameraSensitivity"] doubleValue], (CGFloat)0.30, (CGFloat)3.00);
     if ([dict[@"masterOpacity"] respondsToSelector:@selector(doubleValue)])
         p.masterOpacity = std::clamp((CGFloat)[dict[@"masterOpacity"] doubleValue], (CGFloat)0.15, (CGFloat)1.0);
     if ([dict[@"stickDeadzone"] respondsToSelector:@selector(doubleValue)])
@@ -492,7 +492,7 @@ static void loadAllLocked() {
     }
     NSDictionary* root = (NSDictionary*)obj;
     int ver = [root[@"version"] respondsToSelector:@selector(intValue)] ? [root[@"version"] intValue] : 0;
-    if (ver < kVPadConfigVersion) {
+    if (ver < 13) {
         saveAllLocked();
         return;
     }
@@ -502,6 +502,11 @@ static void loadAllLocked() {
             ? [(NSArray*)root[@"slots"] firstObject] : nil);
     if (profDict) {
         parseProfileDictLocked(profDict);
+    }
+    if (ver < kVPadConfigVersion) {
+        // v13 -> v14: keep user's button layout, recalibrate cameraSensitivity for new 1:1 swipe curve
+        vpadState().profile.cameraSensitivity = 1.00;
+        saveAllLocked();
     }
 }
 
@@ -1034,8 +1039,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     CFTimeInterval _lastMoveTime;
     float _accDx;
     float _accDy;
-    float _carryX;
-    float _carryY;
     float _outX;
     float _outY;
 }
@@ -1063,8 +1066,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     _camTouch = nil;
     _accDx = 0.0f;
     _accDy = 0.0f;
-    _carryX = 0.0f;
-    _carryY = 0.0f;
     _outX = 0.0f;
     _outY = 0.0f;
     _lastMoveTime = 0.0;
@@ -1084,8 +1085,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     _lastPt = [t locationInView:self];
     _accDx = 0.0f;
     _accDy = 0.0f;
-    _carryX = 0.0f;
-    _carryY = 0.0f;
     _outX = 0.0f;
     _outY = 0.0f;
     vpadSetAxis(2, 0.0f);
@@ -1107,89 +1106,58 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     CGPoint cur = [_camTouch locationInView:self];
     float ddx = static_cast<float>(cur.x - _lastPt.x);
     float ddy = static_cast<float>(cur.y - _lastPt.y);
+    if (std::hypot(ddx, ddy) > 120.0f) {
+        _lastPt = cur;
+        return;
+    }
     _accDx += ddx;
     _accDy += ddy;
     _lastPt = cur;
-    if (std::hypot(ddx, ddy) > 0.12f) {
+    if (std::hypot(ddx, ddy) > 0.30f) {
         _lastMoveTime = CACurrentMediaTime();
-        if (_outX == 0.0f && _outY == 0.0f && std::hypot(_accDx, _accDy) > 0.40f) {
-            [self onCameraTick:nil];
-        }
     }
 }
 - (void)onCameraTick:(NSTimer*)timer {
     (void)timer;
-    CFTimeInterval now = CACurrentMediaTime();
-    float dt = static_cast<float>(now - _lastTickTime);
-    _lastTickTime = now;
-    float normDt = std::clamp(dt, 0.004f, 0.050f) * 60.0f;  // 1.0 at 60Hz
-
     if (!_camTouch) {
-        float cMag = std::hypot(_carryX, _carryY);
-        if (cMag > 0.25f) {
-            float consume = std::min(cMag, normDt);
-            float outMag = std::clamp(0.40f + 0.60f * std::min(cMag, 1.0f), 0.0f, 1.0f);
-            _outX = (_carryX / cMag) * outMag;
-            _outY = (_carryY / cMag) * outMag;
-            float rem = std::max(0.0f, cMag - consume);
-            _carryX = (_carryX / cMag) * rem;
-            _carryY = (_carryY / cMag) * rem;
-            vpadSetAxis(2, std::clamp(_outX, -1.0f, 1.0f));
-            vpadSetAxis(3, std::clamp(_outY, -1.0f, 1.0f));
-            return;
-        }
         [self resetCameraPad];
         return;
     }
+    CFTimeInterval now = CACurrentMediaTime();
+    float dt = static_cast<float>(now - _lastTickTime);
+    _lastTickTime = now;
+    float normDt = std::clamp(dt, 0.012f, 0.033f) * 60.0f;
 
     float dx = _accDx / normDt;
-    float dy = (_accDy * 0.88f) / normDt;
+    float dy = _accDy / normDt;
     _accDx = 0.0f;
     _accDy = 0.0f;
 
+    // Gentle vertical damping + horizontal swipe stabilization (prevents accidental floor/sky dives)
+    dy *= 0.58f;
+    if (std::fabs(dx) > 2.2f * std::fabs(dy)) {
+        dy *= 0.35f;
+    }
+
     float mag = std::hypot(dx, dy);
-    if (mag > 0.16f) {
-        float userSens = 2.60f;
+    if (mag > 0.35f) {
+        float userSens = 1.00f;
         {
             VPadLockGuard lock(g_vpadMtx);
             userSens = static_cast<float>(activeProfileLocked().cameraSensitivity);
         }
-        // v20.2 Proportional Curve + Bounded Flick Carryover (<= 108ms):
-        // Smooth slow drags + wide fast flicks that stop immediately on touch-down or rest
-        constexpr float kGameDeadzoneFloor = 0.34f;
-        constexpr float kBaseGain = 0.16f;
-        float raw = mag * kBaseGain * userSens;
-        float linear = std::clamp(raw, 0.0f, 1.0f);
-        float curved = std::pow(linear, 0.75f);
-        float outMag = kGameDeadzoneFloor + (1.0f - kGameDeadzoneFloor) * curved;
-        float dirX = dx / mag;
-        float dirY = dy / mag;
-        if (raw > 1.0f) {
-            float excess = (raw - 1.0f) * normDt * 0.65f;
-            _carryX += dirX * excess;
-            _carryY += dirY * excess;
-            float cm = std::hypot(_carryX, _carryY);
-            if (cm > 6.5f) {
-                _carryX = (_carryX / cm) * 6.5f;
-                _carryY = (_carryY / cm) * 6.5f;
-            }
-        } else {
-            _carryX *= 0.5f;
-            _carryY *= 0.5f;
-        }
-        float targetX = dirX * outMag;
-        float targetY = dirY * outMag;
-        _outX = _outX * 0.12f + targetX * 0.88f;
-        _outY = _outY * 0.12f + targetY * 0.88f;
-    } else if ((now - _lastMoveTime) > 0.032) {
-        _carryX = 0.0f;
-        _carryY = 0.0f;
-        _outX *= 0.42f;
-        _outY *= 0.42f;
-        if (std::hypot(_outX, _outY) < 0.24f) {
-            _outX = 0.0f;
-            _outY = 0.0f;
-        }
+        // v22.4 Pure 1:1 Direct Camera Swipe (ZERO post-lift spin, smooth fine-aim ramp):
+        constexpr float kPtsForFullSpeed = 26.0f;
+        float norm = std::clamp((mag / kPtsForFullSpeed) * userSens, 0.0f, 1.0f);
+        float ramp = std::min(mag / 2.2f, 1.0f);
+        float outMag = ramp * (0.16f + 0.84f * std::pow(norm, 0.90f));
+        float targetX = (dx / mag) * outMag;
+        float targetY = (dy / mag) * outMag;
+        _outX = _outX * 0.28f + targetX * 0.72f;
+        _outY = _outY * 0.28f + targetY * 0.72f;
+    } else if ((now - _lastMoveTime) > 0.025) {
+        _outX = 0.0f;
+        _outY = 0.0f;
     }
     vpadSetAxis(2, std::clamp(_outX, -1.0f, 1.0f));
     vpadSetAxis(3, std::clamp(_outY, -1.0f, 1.0f));
@@ -1197,11 +1165,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     (void)event;
     if (_camTouch && [touches containsObject:_camTouch]) {
-        _camTouch = nil;
-        CFTimeInterval now = CACurrentMediaTime();
-        if ((now - _lastMoveTime) > 0.045 || std::hypot(_carryX, _carryY) < 0.35f) {
-            [self resetCameraPad];
-        }
+        [self resetCameraPad];
     }
 }
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
@@ -1607,6 +1571,9 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         vpadSetAxis(_axisY, 0.0f);
     } else {
         float scaled = std::clamp((mag - dz) / std::max(0.05f, 1.0f - dz), 0.0f, 1.0f);
+        if (_ctlId == VPAD_CTL_RSTICK) {
+            scaled = std::pow(scaled, 1.45f);
+        }
         float outX = static_cast<float>(nx / std::max((CGFloat)0.001, (CGFloat)mag)) * scaled;
         float outY = static_cast<float>(ny / std::max((CGFloat)0.001, (CGFloat)mag)) * scaled;
         vpadSetAxis(_axisX, outX);
@@ -2244,7 +2211,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     self.auxSliderLbl.text = @"Sens"; self.auxSliderLbl.textColor = [UIColor cyanColor];
     self.auxSliderLbl.font = [UIFont boldSystemFontOfSize:10];
     self.deadzoneSlider = [[UISlider alloc] initWithFrame:CGRectMake(406, 72, 82, 30)];
-    self.deadzoneSlider.minimumValue = 0.6f; self.deadzoneSlider.maximumValue = 6.0f;
+    self.deadzoneSlider.minimumValue = 0.3f; self.deadzoneSlider.maximumValue = 3.0f;
     [self.deadzoneSlider addTarget:self action:@selector(onDeadzoneChanged:) forControlEvents:UIControlEventValueChanged];
 
     UIButton* saveBtn = [self makePill:@"Save & Exit" frame:CGRectMake(496, 74, 116, 28)
@@ -2392,8 +2359,8 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     if (p.cameraSwipeEnabled) {
         self.auxSliderLbl.text = @"Sens";
         self.auxSliderLbl.textColor = [UIColor cyanColor];
-        self.deadzoneSlider.minimumValue = 0.6f;
-        self.deadzoneSlider.maximumValue = 6.0f;
+        self.deadzoneSlider.minimumValue = 0.3f;
+        self.deadzoneSlider.maximumValue = 3.0f;
         self.deadzoneSlider.value = (float)p.cameraSensitivity;
     } else {
         self.auxSliderLbl.text = @"DZ";
@@ -2649,7 +2616,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         VPadLockGuard lock(g_vpadMtx);
         VPadProfile& p = activeProfileLocked();
         if (p.cameraSwipeEnabled) {
-            p.cameraSensitivity = std::clamp((CGFloat)sender.value, (CGFloat)0.6, (CGFloat)6.0);
+            p.cameraSensitivity = std::clamp((CGFloat)sender.value, (CGFloat)0.3, (CGFloat)3.0);
         } else {
             p.stickDeadzone = std::clamp((CGFloat)sender.value, (CGFloat)0.0, (CGFloat)0.35);
         }

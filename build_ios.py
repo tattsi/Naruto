@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import tarfile
@@ -392,8 +393,16 @@ def fix_macho_deps(binary: Path, bundled_dylibs: set[str], is_dylib: bool = Fals
     """Переписывает абсолютные пути раннера в Mach-O бинарниках и dylib на @rpath/... для запуска на iPhone."""
     if is_dylib:
         subprocess.run(['install_name_tool', '-id', f'@rpath/{binary.name}', str(binary)], env=ENV, check=False)
+    existing_rpaths: set[str] = set()
+    try:
+        lc_out = subprocess.check_output(['otool', '-l', str(binary)], env=ENV, text=True)
+        for m_rp in re.finditer(r'cmd LC_RPATH\s+cmdsize \d+\s+path (\S+)', lc_out):
+            existing_rpaths.add(m_rp.group(1))
+    except Exception:
+        pass
     for rpath in ('@executable_path/Frameworks', '@executable_path/Frameworks/MoltenVK.framework', '@loader_path'):
-        subprocess.run(['install_name_tool', '-add_rpath', rpath, str(binary)], env=ENV, check=False)
+        if rpath not in existing_rpaths:
+            subprocess.run(['install_name_tool', '-add_rpath', rpath, str(binary)], env=ENV, check=False)
     out = subprocess.check_output(['otool', '-L', str(binary)], env=ENV, text=True)
     for line in out.splitlines()[1:]:
         dep = line.strip().split(' (', 1)[0]
@@ -482,8 +491,10 @@ def build_metal_shader_library(jobs: int, spirv_opt: Path | None = None) -> Path
     store_dir = BUILD / 'shader-store'
     store_dir.mkdir(parents=True, exist_ok=True)
     extra_args = []
-    if ENV.get('NARUTO_ENABLE_SPIRV_OPT', '').strip() == '1' and spirv_opt and spirv_opt.is_file():
-        extra_args.extend(['--enable-spirv-opt', '--spirv-opt', spirv_opt])
+    if spirv_opt and spirv_opt.is_file():
+        extra_args.extend(['--spirv-opt', spirv_opt])
+        if ENV.get('NARUTO_ENABLE_SPIRV_OPT', '').strip() == '1':
+            extra_args.append('--enable-spirv-opt')
     overrides_dir = ROOT / 'shader_overrides'
     if overrides_dir.is_dir():
         extra_args.extend(['--overrides-dir', overrides_dir])
@@ -759,7 +770,7 @@ def main():
         print(f'[BUILD MODE] --full-lto enabled: -O3 -flto=full -mcpu={best_cpu} -fno-stack-protector', flush=True)
         opt_c = (
             f'-O3 -flto=full -mcpu={best_cpu} -fomit-frame-pointer '
-            '-fno-stack-protector -fno-semantic-interposition '
+            '-fno-stack-protector '
             '-fno-math-errno -fno-trapping-math -ffp-contract=fast '
             '-ffunction-sections -fdata-sections -DNDEBUG'
         )
@@ -767,7 +778,7 @@ def main():
     else:
         opt_c = (
             f'-O3 -flto=thin -mcpu={best_cpu} -fomit-frame-pointer '
-            '-fno-stack-protector -fno-semantic-interposition '
+            '-fno-stack-protector '
             '-fno-math-errno -fno-trapping-math -ffp-contract=fast '
             '-ffunction-sections -fdata-sections -DNDEBUG'
         )
@@ -805,7 +816,7 @@ def main():
     h_sdk = hashlib.sha256()
     h_sdk.update((ROOT / 'ios_patcher.py').read_bytes())
     h_sdk.update(best_cpu.encode())
-    h_sdk.update(b'perf_v22_1_gold_hard60_cas_drs_asyncarc_trimconst_fp16med16')
+    h_sdk.update(b'perf_v23_0_max60_msaa1x_sh05_const64_dualkick_fp16split')
     h_sdk.update(pgo_tag.encode())
     h_sdk.update(b'fast_dev' if args.fast_dev else (b'full_lto' if use_full_lto else b'thin_lto'))
     h_sdk.update(b'perf_off' if perf_off else b'perf_on')

@@ -106,7 +106,16 @@ def inject_invariant_position(msl: str) -> tuple[str, bool]:
 # v20.0: Only genuinely depth/NaN-sensitive PS stay -fno-fast-math.
 # Previously in v19, rejecting discard_fragment, floor, fract, as_type<, and any '<' / '>'
 # forced 1809/1809 PS (100%) to strict math. All VS still stay strictly -fno-fast-math + invariant!
+# v23.0: Split shadow-safe fast-math vs FP16 gate:
+# - _STRICT_DEPTH_PS_PAT (-fno-fast-math): protects depth/shadow packing & comparison shaders (as_type/step/derivs)
+#   so shadows never flicker, while still allowing floor/fract toon/UV shaders to use -ffast-math.
+# - _FP16_FORBID_PAT: only skips FP16 on true depth/NaN shaders, because inject_spirv_relaxed_precision ALREADY
+#   isolates OpBitcast(as_type), derivatives, UV, Pow/Exp/Log/Sqrt/Normalize/Cross, and FDiv in exact FP32!
 _STRICT_DEPTH_PS_PAT = re.compile(
+    r'\[\[depth\(|depth2d|depthcube|sample_compare|as_type<|'
+    r'\b(?:isnan|isinf|dfdx|dfdy|fwidth|step|smoothstep)\s*\('
+)
+_FP16_FORBID_PAT = re.compile(
     r'\[\[depth\(|depth2d|depthcube|sample_compare|\b(?:isnan|isinf)\s*\('
 )
 _ULTRA_STRICT_PS_PAT = re.compile(
@@ -203,7 +212,7 @@ _PRE_TYPE_OPS = {
     71, 72, 73, 74, 75,
 }
 _ARITH_PROMOTABLE_OPS = {
-    _OP_FNEGATE, _OP_FADD, _OP_FSUB, _OP_FMUL, _OP_FDIV, _OP_FREM, _OP_FMOD,
+    _OP_FNEGATE, _OP_FADD, _OP_FSUB, _OP_FMUL,
     _OP_VECTOR_TIMES_SCALAR, _OP_DOT, _OP_SELECT, _OP_PHI,
     _OP_VECTOR_SHUFFLE, _OP_COMPOSITE_CONSTRUCT, _OP_COMPOSITE_EXTRACT, _OP_COMPOSITE_INSERT,
 }
@@ -224,7 +233,7 @@ _DERIV_OPS = {
 }
 
 
-def inject_spirv_relaxed_precision(spv_bytes: bytes, tier: str = 'full') -> tuple[bytes, int]:
+def inject_spirv_relaxed_precision(spv_bytes: bytes, tier: str = 'full', decorate_vars: bool = False) -> tuple[bytes, int]:
     """Injects SPIR-V OpDecorate %id RelaxedPrecision into the SSA graph before spirv-cross --msl.
     - Keeps ALL UV coordinates, LOD/bias/grad, shadow Dref, screen derivatives, bitcasts,
       address math, FragDepth, and [[stage_in]] inputs in exact FP32.
@@ -354,9 +363,9 @@ def inject_spirv_relaxed_precision(spv_bytes: bytes, tier: str = 'full') -> tupl
             res_type_of[rid] = ty
             op_of[rid] = op
             deps_of.setdefault(rid, []).extend(words[at + 5:at + wc])
-            # Keep Sqrt/InverseSqrt/Length/Distance/Normalize + Modf/Frexp/InterpolateAt* in FP32
-            # to prevent FP16 (>65504) overflow on world-space distance/fog/normal calculations!
-            if ext_op in (31, 32, 33, 34, 35, 51, 66, 67, 68, 69, 73, 74, 75):
+            # Keep Pow/Exp/Log/Exp2/Log2/Sqrt/InverseSqrt/Length/Distance/Cross/Normalize + Modf/Frexp/InterpolateAt*
+            # in FP32 to prevent FP16 (>65504) overflow on specular, fog, and world-space normal calculations!
+            if ext_op in (26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 51, 66, 67, 68, 69, 73, 74, 75):
                 keep_fp32.add(rid)
         elif op in _ARITH_PROMOTABLE_OPS and wc >= 4:
             ty, rid = words[at + 1], words[at + 2]
@@ -389,7 +398,7 @@ def inject_spirv_relaxed_precision(spv_bytes: bytes, tier: str = 'full') -> tupl
 
     to_decorate: list[int] = []
     color_samples_dec = 0
-    if tier == 'full':
+    if tier == 'full' and decorate_vars:
         for vid in sorted(func_float_vars):
             if vid not in keep_fp32 and vid not in already_relaxed:
                 to_decorate.append(vid)
@@ -408,9 +417,10 @@ def inject_spirv_relaxed_precision(spv_bytes: bytes, tier: str = 'full') -> tupl
                     color_samples_dec += 1
     if tier == 'tex_out' and color_samples_dec == 0:
         return spv_bytes, 0
-    for vid in sorted(output_color_vars):
-        if vid not in keep_fp32 and vid not in already_relaxed:
-            to_decorate.append(vid)
+    if decorate_vars:
+        for vid in sorted(output_color_vars):
+            if vid not in keep_fp32 and vid not in already_relaxed:
+                to_decorate.append(vid)
 
     if not to_decorate:
         return spv_bytes, 0
@@ -550,8 +560,8 @@ def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: P
 
 def compile_one_shader(task):
     (
-        spv_path, work_dir, spirv_cross, spirv_opt,
-        metal_cmd_strict, metal_cmd_fast, msl_ver, extra_sc_flags,
+        spv_path, work_dir, spirv_cross, spirv_opt_bin, run_spirv_opt_o,
+        fp16_opt_flags, metal_cmd_strict, metal_cmd_fast, msl_ver, extra_sc_flags,
         supports_invariant, fast_math_ps_mode, fast_mask, fp16_ps_mode, overrides_dir,
     ) = task
     spv_path = Path(spv_path)
@@ -627,55 +637,73 @@ def compile_one_shader(task):
         # v20.2: Compiler-grade SPIR-V RelaxedPrecision -> native spirv-cross FP16 (half/half4)
         # Cascade: Tier-2+ (SPIR-V full ALU FP16 + texture<half>) -> Tier-2 (SPIR-V full ALU FP16)
         #       -> Tier-1 (SPIR-V tex+out FP16 + texture<half>) -> FP32 (100% zero-failure guarantee)
-        if stage == 'frag' and not override_used and fp16_ps_mode != 'off' and not _STRICT_DEPTH_PS_PAT.search(msl_s):
+        if stage == 'frag' and not override_used and fp16_ps_mode != 'off' and not _FP16_FORBID_PAT.search(msl_s):
             f4_c = msl_s.count('float4 ')
             smp_c = msl_s.count('.sample(') + msl_s.count('.read(')
             want_full = (fp16_ps_mode == 'all') or (fp16_ps_mode == 'heavy' and f4_c >= 40 and smp_c >= 3) or (fp16_ps_mode == 'medium' and f4_c >= 16 and smp_c >= 1)
-            want_tex = (fp16_ps_mode in ('all', 'medium')) or (fp16_ps_mode == 'heavy' and f4_c >= 18 and smp_c >= 1)
 
-            def _try_spirv_fp16_tier(tier_kind: str, tier_code: int):
-                raw_spv_b = src_spv.read_bytes()
-                dec_spv_b, dec_n = inject_spirv_relaxed_precision(raw_spv_b, tier=tier_kind)
-                if dec_n < (6 if tier_kind == 'full' else 1):
-                    return None
-                tmp_spv = work_dir / f'{fn_name}_{tier_kind}.spv'
-                tmp_spv.write_bytes(dec_spv_b)
-                sc_cmd = [
-                    spirv_cross, str(tmp_spv), '--msl', '--msl-version', msl_ver, '--msl-ios',
-                    '--msl-argument-buffers', '--msl-argument-buffer-tier', '2',
-                    '--msl-device-argument-buffer', '0', '--msl-device-argument-buffer', '1',
-                    '--msl-device-argument-buffer', '2', '--msl-device-argument-buffer', '3',
-                    '--msl-force-active-argument-buffer-resources', '--msl-decoration-binding',
-                    *extra_sc_flags, '--rename-entry-point', 'main', fn_name, stage,
-                ]
-                sc_r = subprocess.run(sc_cmd, capture_output=True, text=True)
-                if sc_r.returncode != 0 and extra_sc_flags:
-                    sc_r = subprocess.run([c for c in sc_cmd if c not in extra_sc_flags], capture_output=True, text=True)
-                tmp_spv.unlink(missing_ok=True)
-                if sc_r.returncode != 0:
-                    return None
-                try:
-                    msl_rp, inf_rp = normalize_entry_point_buffers(sc_r.stdout, fn_name)
-                except Exception:
-                    return None
-                if 'half' not in msl_rp:
-                    return None
-                # Keep bindless spvDescriptorSet0 as texture2d<float> (Metal Spec requires float for R32Float/RGBA32Float)
-                # while SPIR-V RelaxedPrecision runs all color/lighting ALU & registers in native Apple10 FP16 (half4)!
-                msl_path.write_text(msl_rp, encoding='utf-8')
-                mr = subprocess.run([*chosen_cmd, '-c', str(msl_path), '-o', str(air_path)], capture_output=True, text=True)
-                if mr.returncode == 0:
-                    return (msl_rp, inf_rp, None, inv_applied, use_fast, tier_code)
-                return None
+            has_ssa, has_r2h, has_simp, has_dce = fp16_opt_flags
+            if want_full and spirv_opt_bin and has_r2h:
+                # Pre-promote local r0..r31 registers to SSA so UV reuse never taints downstream color/lighting ALU!
+                base_spv_for_fp16 = src_spv.read_bytes()
+                if has_ssa:
+                    ssa_spv = work_dir / f'{fn_name}_ssa.spv'
+                    r_ssa = subprocess.run(
+                        [spirv_opt_bin, '--ssa-rewrite', str(src_spv), '-o', str(ssa_spv)],
+                        capture_output=True, text=True,
+                    )
+                    if r_ssa.returncode == 0 and ssa_spv.is_file():
+                        base_spv_for_fp16 = ssa_spv.read_bytes()
+                    ssa_spv.unlink(missing_ok=True)
 
-            if want_full:
-                hit2 = _try_spirv_fp16_tier('full', 2)
-                if hit2 is not None:
-                    return hit2
-            if want_tex:
-                hit1 = _try_spirv_fp16_tier('tex_out', 1)
-                if hit1 is not None:
-                    return hit1
+                dec_spv_b, dec_n = inject_spirv_relaxed_precision(base_spv_for_fp16, tier='full', decorate_vars=False)
+                if dec_n >= 4:
+                    tmp_spv = work_dir / f'{fn_name}_full.spv'
+                    f16_spv = work_dir / f'{fn_name}_full_f16.spv'
+                    tmp_spv.write_bytes(dec_spv_b)
+                    opt_cmd = [spirv_opt_bin, '--convert-relaxed-to-half']
+                    if has_simp:
+                        opt_cmd.append('--simplify-instructions')
+                    if has_dce:
+                        opt_cmd.append('--eliminate-dead-code-aggressive')
+                    opt_cmd.extend([str(tmp_spv), '-o', str(f16_spv)])
+                    r_f16 = subprocess.run(opt_cmd, capture_output=True, text=True)
+                    if (r_f16.returncode != 0 or not f16_spv.is_file()) and (has_simp or has_dce):
+                        r_f16 = subprocess.run(
+                            [spirv_opt_bin, '--convert-relaxed-to-half', str(tmp_spv), '-o', str(f16_spv)],
+                            capture_output=True, text=True,
+                        )
+                    tmp_spv.unlink(missing_ok=True)
+                    if r_f16.returncode == 0 and f16_spv.is_file():
+                        sc_cmd = [
+                            spirv_cross, str(f16_spv), '--msl', '--msl-version', msl_ver, '--msl-ios',
+                            '--msl-argument-buffers', '--msl-argument-buffer-tier', '2',
+                            '--msl-device-argument-buffer', '0', '--msl-device-argument-buffer', '1',
+                            '--msl-device-argument-buffer', '2', '--msl-device-argument-buffer', '3',
+                            '--msl-force-active-argument-buffer-resources', '--msl-decoration-binding',
+                            *extra_sc_flags, '--rename-entry-point', 'main', fn_name, stage,
+                        ]
+                        sc_r = subprocess.run(sc_cmd, capture_output=True, text=True)
+                        if sc_r.returncode != 0 and extra_sc_flags:
+                            sc_r = subprocess.run([c for c in sc_cmd if c not in extra_sc_flags], capture_output=True, text=True)
+                        f16_spv.unlink(missing_ok=True)
+                        if sc_r.returncode == 0:
+                            try:
+                                msl_rp, inf_rp = normalize_entry_point_buffers(sc_r.stdout, fn_name)
+                            except Exception:
+                                msl_rp, inf_rp = '', None
+                            # Accept FP16 only when real half ALU/registers were emitted (skip zero-gain round-trips)
+                            half_hits = (
+                                msl_rp.count('half4 ') + msl_rp.count('half3 ')
+                                + msl_rp.count('half2 ') + msl_rp.count('half ')
+                            )
+                            if half_hits >= 4 and inf_rp is not None:
+                                msl_path.write_text(msl_rp, encoding='utf-8')
+                                mr = subprocess.run([*chosen_cmd, '-c', str(msl_path), '-o', str(air_path)], capture_output=True, text=True)
+                                if mr.returncode == 0:
+                                    return (msl_rp, inf_rp, None, inv_applied, use_fast, 2)
+                    else:
+                        f16_spv.unlink(missing_ok=True)
 
         msl_path.write_text(msl_s, encoding='utf-8')
         mres = subprocess.run(
@@ -700,10 +728,10 @@ def compile_one_shader(task):
     msl_src = info = err_msg = None
     inv_applied = used_fast = False
     fp16_tier = 0
-    if spirv_opt and stage == 'frag' and not override_used:
+    if run_spirv_opt_o and spirv_opt_bin and stage == 'frag' and not override_used:
         opt_spv = work_dir / f'{fn_name}.opt.spv'
         r_opt = subprocess.run(
-            [spirv_opt, '-O', str(spv_path), '-o', str(opt_spv)],
+            [spirv_opt_bin, '-O', str(spv_path), '-o', str(opt_spv)],
             capture_output=True, text=True,
         )
         if r_opt.returncode == 0 and opt_spv.is_file():
@@ -725,7 +753,7 @@ def compile_one_shader(task):
     samples_cnt = msl_src.count('.sample(') + msl_src.count('.read(') if stage == 'frag' else 0
     has_disc = ('discard_fragment(' in msl_src) if stage == 'frag' else False
     f4_cnt = msl_src.count('float4 ') if stage == 'frag' else 0
-    h4_cnt = msl_src.count('half4 ') if stage == 'frag' else 0
+    h4_cnt = (msl_src.count('half4 ') + msl_src.count('half3 ') + msl_src.count('half2 ')) if stage == 'frag' else 0
     return (
         stem, stage, str(air_path), None,
         {
@@ -817,19 +845,30 @@ def main():
 
     spirv_cross = ensure_spirv_cross()
     sc_ver = subprocess.run([spirv_cross, '--version'], capture_output=True, text=True).stdout.strip()
-    spirv_opt_str = None
-    spv_opt_ver = 'disabled-v20'
-    if args.enable_spirv_opt:
-        if args.spirv_opt and args.spirv_opt.is_file():
-            spirv_opt_str = str(args.spirv_opt)
-        elif shutil.which('spirv-opt'):
-            spirv_opt_str = shutil.which('spirv-opt')
-        if spirv_opt_str:
-            spv_opt_ver = subprocess.run([spirv_opt_str, '--version'], capture_output=True, text=True).stdout.strip()
+    spirv_opt_bin = None
+    if args.spirv_opt and args.spirv_opt.is_file():
+        spirv_opt_bin = str(args.spirv_opt)
+    elif shutil.which('spirv-opt'):
+        spirv_opt_bin = shutil.which('spirv-opt')
+    run_spirv_opt_o = bool(args.enable_spirv_opt and spirv_opt_bin)
+    spv_opt_ver = 'none'
+    has_ssa = False
+    has_r2h = False
+    has_simp = False
+    has_dce = False
+    if spirv_opt_bin:
+        spv_opt_ver = subprocess.run([spirv_opt_bin, '--version'], capture_output=True, text=True).stdout.strip()
+        opt_help = subprocess.run([spirv_opt_bin, '--help'], capture_output=True, text=True).stdout
+        has_ssa = '--ssa-rewrite' in opt_help
+        has_r2h = '--convert-relaxed-to-half' in opt_help
+        has_simp = '--simplify-instructions' in opt_help
+        has_dce = '--eliminate-dead-code-aggressive' in opt_help
+    fp16_opt_flags = (has_ssa, has_r2h, has_simp, has_dce)
     fast_mask = os.environ.get('NARUTO_FAST_MASK', '').strip()
     overrides_dir = args.overrides_dir if (args.overrides_dir and args.overrides_dir.is_dir()) else None
     print(
-        f'[METAL] v22.1 GOLD spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_str or "DISABLED"} '
+        f'[METAL] v23.0 MAX-60FPS spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_bin or "NONE"} '
+        f'(optO={int(run_spirv_opt_o)}, ssa={int(has_ssa)}, r2h={int(has_r2h)}, simp={int(has_simp)}, dce={int(has_dce)}) '
         f'| fast_math_ps={args.fast_math_ps} fp16_ps={args.fp16_ps} mask={fast_mask or "none"} overrides={overrides_dir or "none"}',
         flush=True,
     )
@@ -844,7 +883,8 @@ def main():
     passes_bytes = args.passes_metal.read_bytes()
 
     h_tc = hashlib.sha256()
-    h_tc.update(b'v22_1_gold_spirv_relaxed_fp16_localptrs_med16_cas')
+    h_tc.update(b'v23_0_max60_split_shadow_fm_fp16_r2h_simp_dce_cas')
+    h_tc.update(f'optO={int(run_spirv_opt_o)}|ssa={int(has_ssa)}|r2h={int(has_r2h)}|simp={int(has_simp)}|dce={int(has_dce)}'.encode())
     h_tc.update(script_bytes)
     h_tc.update(metal_ver.encode())
     h_tc.update(sc_ver.encode())
@@ -912,8 +952,8 @@ def main():
     else:
         tasks = [
             (
-                str(p), str(args.work), spirv_cross, spirv_opt_str,
-                metal_cmd_strict, metal_cmd_fast, msl_ver, extra_sc_flags,
+                str(p), str(args.work), spirv_cross, spirv_opt_bin, run_spirv_opt_o,
+                fp16_opt_flags, metal_cmd_strict, metal_cmd_fast, msl_ver, extra_sc_flags,
                 supports_invariant, args.fast_math_ps, fast_mask, args.fp16_ps,
                 str(overrides_dir) if overrides_dir else None,
             )

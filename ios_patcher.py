@@ -5855,7 +5855,7 @@ def patch_ios_native_settings(pc: Path):
             '        int drs_idx = (raw_drs == 0) ? 1 : (raw_drs == 85 ? 2 : (raw_drs == 75 ? 3 : 0));\n'
             '        const char* drs_names[4] = {"Auto (60 FPS)", "100% Native", "85%", "75%"};\n'
             '        PanelRow row{"ios_drs", "Dynamic Resolution (DRS)", drs_names[drs_idx],\n'
-            '            "Smooth 4-step resolution scaling (100/90/82/72%) to hold locked 60 FPS without throttling.",\n'
+            '            "Smooth 4-step resolution scaling (100/90/80/68%) to hold locked 60 FPS without throttling.",\n'
             '            false, false, {"Auto (60 FPS)", "100% Native", "85%", "75%"}, drs_idx,\n'
             '            [this, ios_set](int value) {\n'
             '              static constexpr int kMap[4] = {1, 0, 85, 75};\n'
@@ -5893,7 +5893,7 @@ def patch_ios_native_settings(pc: Path):
 
 
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v22.1 GOLD HARD-60HZ + 1-PASS CAS + 4-STEP DRS + SPIRV-MAXREG-CONST + DEAD-DRAW-CULL + FP16-MED16 + RML-XML-SAFE + AUDIO-48K-1024F)...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v23.0 MAX-60FPS 1X-MSAA + SHADOW-SAFE + SWIPE-1TO1 + IOS27-SAFE + 1-PASS CAS + 4-STEP DRS + SPIRV-MAXREG-CONST + DEAD-DRAW-CULL + FP16-MED16 + RML-XML-SAFE + AUDIO-48K-1024F)...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)

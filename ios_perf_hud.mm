@@ -1,4 +1,4 @@
-// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v22.1 GOLD HARD-60HZ+CAS+DRS METAL 3).
+// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v23.0 MAX-60FPS 1X-MSAA+SHADOW-SAFE+SWIPE-1TO1+CAS+DRS METAL 3).
 // Self-contained, ARC-enabled, zero CAMetalLayer swizzle, zero background timer when FPS is OFF.
 // Synchronized with backend_metal.mm (SETTINGS -> DISPLAY & EDIT -> A19 GFX) via ios_toggles.cfg.
 #import <Foundation/Foundation.h>
@@ -751,7 +751,7 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         [self saveStatePreservingUnknownKeys];
     }
     [self refreshButtons];
-    NSString* msg = (self.drsMode == 1) ? @"DRS: Auto (100→90→82→72% 60 FPS)"
+    NSString* msg = (self.drsMode == 1) ? @"DRS: Auto (100→90→80→68% 60 FPS)"
                   : (self.drsMode == 0) ? @"DRS: 100% Native"
                   : [NSString stringWithFormat:@"DRS: Fixed %d%%", self.drsMode];
     [self showToast:msg];
