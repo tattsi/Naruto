@@ -58,12 +58,67 @@ static void apply_toggles_file(const char *toggles_path) {
     fclose(f);
 }
 
+static void migrate_stale_ios_env_once(const char *env_path, const char *env_stamp) {
+    if (access(env_stamp, F_OK) == 0) return;
+    if (access(env_path, F_OK) == 0) {
+        FILE *in = fopen(env_path, "r");
+        if (in) {
+            if (fseek(in, 0, SEEK_END) == 0) {
+                long sz = ftell(in);
+                if (sz > 0 && sz <= 262144) {
+                    rewind(in);
+                    char *buf = (char *)malloc((size_t)sz + 1);
+                    if (buf) {
+                        size_t rd = fread(buf, 1, (size_t)sz, in);
+                        buf[rd] = '\0';
+                        char tmp_path[PATH_MAX];
+                        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", env_path);
+                        FILE *out = fopen(tmp_path, "w");
+                        int changed = 0;
+                        if (out) {
+                            char *line = buf;
+                            while (line && *line) {
+                                char *nl = strchr(line, '\n');
+                                if (nl) *nl = '\0';
+                                char *p = line;
+                                while (*p == ' ' || *p == '\t') ++p;
+                                if (strncmp(p, "NARUTO_IOS_RESIDENCY_SET=0", 26) == 0 ||
+                                    strncmp(p, "NARUTO_IOS_60HZ=0", 17) == 0) {
+                                    fprintf(out, "# [auto-disabled v23.15] %s\n", line);
+                                    changed = 1;
+                                } else {
+                                    fputs(line, out);
+                                    fputc('\n', out);
+                                }
+                                line = nl ? (nl + 1) : NULL;
+                            }
+                            fclose(out);
+                            if (changed && rename(tmp_path, env_path) == 0) {
+                                fprintf(stderr, "[ios_bootstrap] Auto-migrated stale v23.10 ios_env.txt overrides (re-enabled hybrid rset)\n");
+                            } else {
+                                unlink(tmp_path);
+                            }
+                        }
+                        free(buf);
+                    }
+                }
+            }
+            fclose(in);
+        }
+    }
+    FILE *st = fopen(env_stamp, "w");
+    if (st) {
+        fputs("v23_15\n", st);
+        fclose(st);
+    }
+}
+
 static void apply_ios_env_file(const char *env_path, const char *pipe_cache, const char *cache_dir, const char *cfg_path, const char *cfg_stamp) {
     if (access(env_path, F_OK) != 0) {
         FILE *tmpl = fopen(env_path, "w");
         if (tmpl) {
             fputs(
-                "# Optional low-level overrides for Naruto Rise iOS (A19 v23.10 SHADOW-FIX A19-MAX-CPU+GPU 1X-MSAA+1.0X-SH+BIAS24+SWIPE-1TO1)\n"
+                "# Optional low-level overrides for Naruto Rise iOS (A19 v23.15 FINAL-AUDIT+FIXED60HZ A19-MAX-CPU+GPU BATCH-RSET+SWAP-RES+TRIM16+KICK500x3+LOCK60HZ+ICACHE)\n"
                 "# Resolution, MSAA, DRS, CAS/MetalFX and Wide are controlled directly inside the game's DISPLAY / QUALITY menus.\n"
                 "# Remove '#' from any line and relaunch in LiveContainer (no IPA rebuild needed):\n"
                 "# NARUTO_IOS_BACKEND=vulkan      # uncomment to fall back to MoltenVK/Vulkan (default: metal)\n"
@@ -73,8 +128,8 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
                 "# NARUTO_IOS_OPAQUE_FIRST=1      # F1 solid-before-foliage Early-Z sorting inside pass (default: 1)\n"
                 "# NARUTO_IOS_TRIM_CONST=1        # v21 per-shader SPIR-V max_reg constant trimming (default: 1)\n"
                 "# NARUTO_IOS_CULL_DEAD_DRAWS=1   # v21 CPU cull dead draws with colorMask=0 & no Z/S write (default: 1)\n"
-                "# NARUTO_IOS_DISPLAYLINK=0       # OFF by default (iOS 27 safe; set 1 for CAMetalDisplayLink)\n"
-                "# NARUTO_IOS_ADAPTIVE_48HZ=0     # v21 HARD 60Hz default (set 1 to allow 48Hz fallback)\n"
+                "# NARUTO_IOS_LOCK_60HZ=1         # v23.13 Fixed 60 Hz ProMotion CADisplayLink pin (no 48Hz/120Hz; 0=off)\n"
+                "# NARUTO_IOS_DISPLAYLINK=0       # OFF by default (iOS 27 safe; set 1 for fixed-60Hz CAMetalDisplayLink)\n"
                 "# NARUTO_IOS_MSAA=1              # v23.0 Ironclad MSAA cap: 1=1x Locked 60 FPS (default), 2=2x, 4=4x\n"
                 "# NARUTO_IOS_SHADOW_SCALE=1.0    # v23.10 Native shadow RT scale (1.0=crisp default, 0.5=fast)\n"
                 "# NARUTO_IOS_DEPTH_BIAS_SCALE=1.0 # v23.10 Multiplier for D3D9->D32F depth_bias (-1.0 flips sign)\n"
@@ -88,8 +143,10 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
                 "# NARUTO_IOS_MAX_AF=4            # v23.0 Max anisotropic filtering on cool tier (1..16, default: 4)\n"
                 "# NARUTO_IOS_SHADOW_HALFRATE=0   # v20 30Hz shadows OFF by default (set 1/2 to test; can glitch shadows)\n"
                 "# NARUTO_IOS_AUX_RT_SCALE=1      # v18 0.75x bloom/blur pyramid RTs, 720p/UI untouched (default: 1)\n"
-                "# NARUTO_IOS_MIDFRAME_KICK=850   # v23.0 dual mid-frame GPU kick threshold (0=off, default: 850)\n"
-                "# NARUTO_IOS_60HZ=1              # fallback 60Hz Metal present pacing when DisplayLink=0 (default: 1)\n"
+                "# NARUTO_IOS_RESIDENCY_SET=1     # v23.12 Hybrid ResidencySet (static=rset, shadow/resolved=useResource; 0=full)\n"
+                "# NARUTO_IOS_SWAP_RESOLVE=1      # v23.12 Zero-Blit RT texture pool swap on full ClearSurfaces (default: 1)\n"
+                "# NARUTO_IOS_MIDFRAME_KICK=500   # v23.12 triple mid-frame GPU kick threshold (0=off, default: 500)\n"
+                "# NARUTO_IOS_RP_AUDIT=1          # v23.12 one-shot 1-frame render pass graph log (default: 1)\n"
                 "# NARUTO_IOS_TEX_DEDUP=1         # set 0 to disable 64-bit texture content dedup (default: 1)\n"
                 "# NARUTO_IOS_LAZY_RESOLVE=1      # set 0 to disable Lazy CoW 1x color resolve (default: 1)\n"
                 "# NARUTO_IOS_LATE_DRAWABLE=1     # set 0 to acquire drawable before 3D CB commit (default: 1)\n"
@@ -355,6 +412,7 @@ static void naruto_ios_a19_bootstrap(void) {
     char loc_path[PATH_MAX];
     char toggles_path[PATH_MAX];
     char env_path[PATH_MAX];
+    char env_stamp[PATH_MAX];
     char stdio_log[PATH_MAX];
     char pipe_cache[PATH_MAX];
     char pipe_stamp[PATH_MAX];
@@ -370,6 +428,7 @@ static void naruto_ios_a19_bootstrap(void) {
     snprintf(loc_path, sizeof(loc_path), "%s/data_location.json", docs);
     snprintf(toggles_path, sizeof(toggles_path), "%s/ios_toggles.cfg", user_dir);
     snprintf(env_path, sizeof(env_path), "%s/ios_env.txt", user_dir);
+    snprintf(env_stamp, sizeof(env_stamp), "%s/.a19_env_v23_15", user_dir);
     snprintf(stdio_log, sizeof(stdio_log), "%s/ios_stdio.log", logs_dir);
     snprintf(pipe_cache, sizeof(pipe_cache), "%s/native-vulkan-pipelines.bin", cache_dir);
     snprintf(pipe_stamp, sizeof(pipe_stamp), "%s/.mvk_a19_v12_3", cache_dir);
@@ -391,7 +450,7 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         setvbuf(stdout, NULL, _IOFBF, 16384);
         setvbuf(stderr, NULL, _IOLBF, 0);
-        fprintf(stderr, "[ios_bootstrap] v23.10-SHADOW-FIX msaaCap=1x shScale=1.0x bias24=1 shStrictPS=1 const64B=1 dualKick=2 af=4x swipe1to1=1 ios27Safe=1 hard60Hz=1 cas=1-pass drs=100/90/80/68 fp16=r2h-split cpuFull=1 permFZ=1 heapBmp=1 physPool=1 mathHooks=1 roConst=1 cgFlavor=1 noStrictAlias=1 audio=48k/1024f\n");
+        fprintf(stderr, "[ios_bootstrap] v23.15-FINAL-AUDIT+FIXED60HZ lock60Hz=1 no48Hz=1 batchRset=1 swapRes=1 trim16=1 kick=500x3 icache=1 msaaCap=1x shScale=1.0x bias24=1 shStrictPS=1 af=4x swipe1to1=1 ios27Safe=1 cas=1-pass drs=100/90/80/68 fp16=r2h-split cpuFull=1 permFZ=1 heapBmp=1 physPool=1 mathHooks=1 roConst=1 cgFlavor=1 noStrictAlias=1 audio=48k/1024f\n");
     }
 #if defined(NARUTO_IOS_PGO_GENERATE)
     {
@@ -457,6 +516,7 @@ static void naruto_ios_a19_bootstrap(void) {
     }
 
     /* 6. Чтение UI-тумблеров и ручных overrides из ios_env.txt */
+    migrate_stale_ios_env_once(env_path, env_stamp);
     apply_toggles_file(toggles_path);
     apply_ios_env_file(env_path, pipe_cache, cache_dir, cfg_path, cfg_stamp);
 

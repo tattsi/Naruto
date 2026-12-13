@@ -476,14 +476,171 @@ extern "C" __attribute__((visibility("default"), used)) void naruto_ios_set_fps_
 
 
 // ============================================================================
-// v18.0 Smart CAMetalDisplayLink Host (iOS 17+/18+, ProMotion 60Hz <-> 48Hz)
-// Dedicated high-QoS NSRunLoop thread; 28ms timeout fallback prevents any deadlock.
+// v23.13 Fixed 60 Hz ProMotion Pin (CADisplayLink, 100% iOS 27.2 safe)
+// Requests CAFrameRateRangeMake(60, 60, 60) on the main run loop without
+// attaching to CAMetalLayer (zero conflict with -nextDrawable on iOS 27+).
+// ============================================================================
+@interface NarutoFixed60HzTick : NSObject
+- (void)onTick:(CADisplayLink*)link;
+@end
+
+@implementation NarutoFixed60HzTick
+- (void)onTick:(CADisplayLink*)link {
+  (void)link;
+}
+@end
+
+@interface NarutoFixed60HzPin : NSObject
+- (instancetype)init;
+- (void)setPaused:(BOOL)paused;
+- (void)invalidate;
+@end
+
+@implementation NarutoFixed60HzPin {
+  std::mutex _mtx;
+  CADisplayLink* _link;
+  NarutoFixed60HzTick* _tick;
+  id _resignObs;
+  id _bgObs;
+  id _activeObs;
+  id _sceneDeactObs;
+  id _sceneBgObs;
+  id _sceneActObs;
+  bool _stopped;
+}
+
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    _stopped = false;
+    _tick = [NarutoFixed60HzTick new];
+    __weak typeof(self) weakSelf = self;
+    void (^setupBlock)(void) = ^{
+      NarutoFixed60HzPin* strongSelf = weakSelf;
+      if (!strongSelf) return;
+      {
+        std::lock_guard<std::mutex> lk(strongSelf->_mtx);
+        if (strongSelf->_stopped) return;
+      }
+      CADisplayLink* link = [CADisplayLink displayLinkWithTarget:strongSelf->_tick selector:@selector(onTick:)];
+      if (@available(iOS 15.0, *)) {
+        link.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, 60.0f, 60.0f);
+      } else {
+        link.preferredFramesPerSecond = 60;
+      }
+      [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+      bool discard = false;
+      {
+        std::lock_guard<std::mutex> lk(strongSelf->_mtx);
+        if (strongSelf->_stopped) {
+          discard = true;
+        } else {
+          strongSelf->_link = link;
+        }
+      }
+      if (discard) [link invalidate];
+    };
+    if ([NSThread isMainThread]) {
+      setupBlock();
+    } else {
+      dispatch_async(dispatch_get_main_queue(), setupBlock);
+    }
+    NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+    std::lock_guard<std::mutex> lk(_mtx);
+    _resignObs = [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification* n) {
+      (void)n;
+      [weakSelf setPaused:YES];
+    }];
+    _bgObs = [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification* n) {
+      (void)n;
+      [weakSelf setPaused:YES];
+    }];
+    _activeObs = [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification* n) {
+      (void)n;
+      [weakSelf setPaused:NO];
+    }];
+    if (@available(iOS 13.0, *)) {
+      _sceneDeactObs = [nc addObserverForName:UISceneWillDeactivateNotification object:nil queue:nil usingBlock:^(NSNotification* n) {
+        (void)n;
+        [weakSelf setPaused:YES];
+      }];
+      _sceneBgObs = [nc addObserverForName:UISceneDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification* n) {
+        (void)n;
+        [weakSelf setPaused:YES];
+      }];
+      _sceneActObs = [nc addObserverForName:UISceneDidActivateNotification object:nil queue:nil usingBlock:^(NSNotification* n) {
+        (void)n;
+        [weakSelf setPaused:NO];
+      }];
+    }
+  }
+  return self;
+}
+
+- (void)setPaused:(BOOL)paused {
+  CADisplayLink* link = nil;
+  {
+    std::lock_guard<std::mutex> lk(_mtx);
+    if (_stopped) return;
+    link = _link;
+  }
+  if (!link) return;
+  if ([NSThread isMainThread]) {
+    link.paused = paused;
+  } else {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      link.paused = paused;
+    });
+  }
+}
+
+- (void)invalidate {
+  CADisplayLink* link = nil;
+  id o1 = nil, o2 = nil, o3 = nil, o4 = nil, o5 = nil, o6 = nil;
+  {
+    std::lock_guard<std::mutex> lk(_mtx);
+    if (_stopped) return;
+    _stopped = true;
+    link = _link; _link = nil;
+    o1 = _resignObs;     _resignObs = nil;
+    o2 = _bgObs;         _bgObs = nil;
+    o3 = _activeObs;     _activeObs = nil;
+    o4 = _sceneDeactObs; _sceneDeactObs = nil;
+    o5 = _sceneBgObs;    _sceneBgObs = nil;
+    o6 = _sceneActObs;   _sceneActObs = nil;
+  }
+  NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+  if (o1) [nc removeObserver:o1];
+  if (o2) [nc removeObserver:o2];
+  if (o3) [nc removeObserver:o3];
+  if (o4) [nc removeObserver:o4];
+  if (o5) [nc removeObserver:o5];
+  if (o6) [nc removeObserver:o6];
+  if (link) {
+    if ([NSThread isMainThread]) {
+      [link invalidate];
+    } else {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [link invalidate];
+      });
+    }
+  }
+}
+
+- (void)dealloc {
+  [self invalidate];
+}
+
+@end
+
+// ============================================================================
+// v23.13 Fixed-60Hz CAMetalDisplayLink Host (opt-in via NARUTO_IOS_DISPLAYLINK=1)
+// Locked strictly to 60 Hz (no 48Hz/30Hz switching).
 // ============================================================================
 API_AVAILABLE(ios(17.0))
 @interface NarutoMetalDisplayLinkHost : NSObject <CAMetalDisplayLinkDelegate>
-- (instancetype)initWithMetalLayer:(CAMetalLayer*)layer initialHz:(int)hz;
+- (instancetype)initWithMetalLayer:(CAMetalLayer*)layer;
 - (id<CAMetalDrawable>)acquireDrawableWithTimeoutMs:(int)timeoutMs;
-- (void)setTargetHz:(int)hz;
 - (void)setPreferredLatency:(float)lat;
 - (void)setPaused:(BOOL)paused;
 - (void)invalidate;
@@ -507,12 +664,11 @@ API_AVAILABLE(ios(17.0))
   bool _ready;
   bool _stopped;
   bool _paused;
-  int _targetHz;
   float _prefLatency;
   uint64_t _lastAcquireNs;
 }
 
-- (instancetype)initWithMetalLayer:(CAMetalLayer*)layer initialHz:(int)hz {
+- (instancetype)initWithMetalLayer:(CAMetalLayer*)layer {
   self = [super init];
   if (self) {
     _layer = layer;
@@ -520,7 +676,6 @@ API_AVAILABLE(ios(17.0))
     _ready = false;
     _stopped = false;
     _paused = false;
-    _targetHz = (hz == 30 || hz == 48) ? hz : 60;
     _prefLatency = 1.0f;
     _lastAcquireNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     _thread = [[NSThread alloc] initWithTarget:self selector:@selector(runLoopMain) object:nil];
@@ -571,8 +726,7 @@ API_AVAILABLE(ios(17.0))
     CAMetalDisplayLink* link = [[CAMetalDisplayLink alloc] initWithMetalLayer:_layer];
     link.delegate = self;
     link.preferredFrameLatency = _prefLatency;
-    const float hz = static_cast<float>(_targetHz);
-    link.preferredFrameRateRange = CAFrameRateRangeMake(hz, hz, hz);
+    link.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, 60.0f, 60.0f);
     [link addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes];
     {
       std::lock_guard<std::mutex> lk(_mtx);
@@ -601,7 +755,6 @@ API_AVAILABLE(ios(17.0))
   {
     std::lock_guard<std::mutex> lk(_mtx);
     if (_stopped || _paused) return;
-    // Skip churning drawables on idle/loading pauses if a fresh drawable is already buffered (>200ms since acquire)
     if (_drawable != nil && nowNs > _lastAcquireNs && (nowNs - _lastAcquireNs) > 200000000ULL) {
       return;
     }
@@ -645,28 +798,6 @@ API_AVAILABLE(ios(17.0))
   if (rl && link) {
     CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{
       link.preferredFrameLatency = clamped;
-    });
-    CFRunLoopWakeUp(rl);
-    CFRelease(rl);
-  }
-}
-
-- (void)setTargetHz:(int)hz {
-  const int clamped = (hz == 30 || hz == 48) ? hz : 60;
-  CFRunLoopRef rl = nullptr;
-  CAMetalDisplayLink* link = nil;
-  {
-    std::lock_guard<std::mutex> lk(_mtx);
-    if (_stopped || _targetHz == clamped) return;
-    _targetHz = clamped;
-    rl = _runLoop;
-    link = _link;
-    if (rl) CFRetain(rl);
-  }
-  if (rl && link) {
-    const float fhz = static_cast<float>(clamped);
-    CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{
-      link.preferredFrameRateRange = CAFrameRateRangeMake(fhz, fhz, fhz);
     });
     CFRunLoopWakeUp(rl);
     CFRelease(rl);
@@ -1099,15 +1230,15 @@ inline MTLSamplerAddressMode MetalAddressMode(AddressMode mode) {
 }
 
 inline bool ApplyDrawConstants(std::span<const uint8_t> whole, std::span<const uint8_t> delta,
-                               std::array<uint8_t, 4096>& block, uint8_t& out_quad_mask) {
-  out_quad_mask = 0;
+                               std::array<uint8_t, 4096>& block, uint16_t& out_chunk_mask) {
+  out_chunk_mask = 0;
   if (whole.size() == block.size()) {
     if (!delta.empty()) return false;
-    for (unsigned q = 0; q < 4; ++q) {
-      const size_t off = size_t(q) * 1024;
-      if (std::memcmp(block.data() + off, whole.data() + off, 1024) != 0) {
-        std::memcpy(block.data() + off, whole.data() + off, 1024);
-        out_quad_mask |= uint8_t(1u << q);
+    for (unsigned c = 0; c < 16; ++c) {
+      const size_t off = size_t(c) * 256;
+      if (std::memcmp(block.data() + off, whole.data() + off, 256) != 0) {
+        std::memcpy(block.data() + off, whole.data() + off, 256);
+        out_chunk_mask |= uint16_t(1u << c);
       }
     }
     return true;
@@ -1124,144 +1255,360 @@ inline bool ApplyDrawConstants(std::span<const uint8_t> whole, std::span<const u
     const uint8_t* src = delta.data() + at + 4;
     if (std::memcmp(dst, src, sz) != 0) {
       std::memcpy(dst, src, sz);
-      const uint32_t q0 = uint32_t(first) >> 6;
-      const uint32_t q1 = uint32_t(first + count - 1u) >> 6;
-      for (uint32_t q = q0; q <= q1 && q < 4u; ++q) out_quad_mask |= uint8_t(1u << q);
+      const uint32_t c0 = uint32_t(first) >> 4;
+      const uint32_t c1 = uint32_t(first + count - 1u) >> 4;
+      for (uint32_t c = c0; c <= c1 && c < 16u; ++c) out_chunk_mask |= uint16_t(1u << c);
     }
     at += 4 + sz;
   }
   return at == delta.size();
 }
 
-// Conservative SPIR-V constant range analyzer (v22.4): traces PushConstant u64 -> OpConvertUToPtr
-// -> PhysicalStorageBuffer constant-block accesses and finds max statically indexed float4 register.
-// Bails out safely to 4096 on ANY dynamic index, pointer arithmetic, or unrecognized pattern.
-inline uint16_t ParseSpirvMaxConstBytes(const std::vector<uint8_t>& code) {
-  if (code.size() < 20 || (code.size() & 3u) != 0) return 4096u;
+// v23.12 Exact SPIR-V Constant Range Analyzer: handles DXC vk::RawBufferLoad (OpIAdd + OpConvertUToPtr),
+// PhysicalStorageBuffer OpAccessChain/OpPtrAccessChain, OpCompositeExtract, and strict dynamic bailout.
+// expected_member: 0 = vs_const (byte 0), 1 = ps_const (byte 8).
+inline uint16_t ParseSpirvMaxConstBytes(const std::vector<uint8_t>& code, uint32_t expected_member,
+                                        uint8_t* out_bail_reason = nullptr) {
+  auto bail = [&](uint8_t r) -> uint16_t {
+    if (out_bail_reason) *out_bail_reason = r;
+    return 4096u;
+  };
+  if (out_bail_reason) *out_bail_reason = 0u;
+  if (code.size() < 20 || (code.size() & 3u) != 0) return bail(1u);
   const auto* w = reinterpret_cast<const uint32_t*>(code.data());
-  if (w[0] != 0x07230203u) return 4096u;
+  if (w[0] != 0x07230203u) return bail(1u);
   const size_t nwords = code.size() / 4;
 
-  std::unordered_set<uint32_t> int32_tys, int64_tys, f32_tys, vec4_tys, arr_vec4_tys, struct_arr_tys;
-  std::unordered_set<uint32_t> push_ptr_tys, push_ptrs, push_u64_vals;
-  std::unordered_map<uint32_t, uint32_t> const_u32;
-  std::unordered_map<uint32_t, uint8_t> psb_ptr_kind;  // 1=vec4*, 2=arr_vec4*, 3=struct{arr_vec4}*
-  std::unordered_map<uint32_t, uint8_t> id_ptr_kind;
-  std::unordered_set<uint32_t> id_is_base_ptr;
+  struct TypeInfo {
+    uint8_t kind = 0;  // 1=int32, 2=int64, 3=scalar_other, 4=vec, 5=mat, 6=arr, 7=struct, 8=ptr
+    uint32_t elem_ty = 0;
+    uint32_t count = 0;
+    uint32_t size_bytes = 0;
+    uint32_t stride_bytes = 0;
+    uint32_t storage_class = 0;
+    std::vector<uint32_t> members;
+  };
+  struct PtrTrack {
+    uint32_t pointee_ty = 0;
+    uint64_t byte_off = 0;
+  };
 
-  bool saw_access = false;
-  uint32_t max_reg = 0;
+  std::unordered_map<uint32_t, uint32_t> array_stride_dec;
+  std::unordered_map<uint64_t, uint32_t> member_offset_dec;
+  std::unordered_map<uint32_t, TypeInfo> types;
+  std::unordered_map<uint32_t, uint64_t> const_int;
+  std::unordered_map<uint32_t, uint32_t> push_root_struct_ty;  // var_id -> struct_ty
+  std::unordered_map<uint32_t, uint32_t> push_ptr_byte_off;    // ptr_id -> byte offset in PushConstants
+  std::unordered_map<uint32_t, uint32_t> push_struct_val_ty;   // loaded struct val_id -> struct_ty
+  std::unordered_map<uint32_t, uint64_t> u64_off;              // tracked u64 -> byte offset from expected base
+  std::unordered_map<uint32_t, PtrTrack> psb_ptr;              // tracked PSB ptr -> (pointee_ty, byte_off)
+
+  const uint32_t expected_byte_off = expected_member * 8u;
+  bool saw_push_root = false;
+  bool saw_valid_push_layout = false;
+  bool saw_expected_member = false;
+  bool saw_load = false;
+  uint64_t max_end_byte = 0;
+
+  auto get_member_off = [&](uint32_t sty, uint32_t m_idx, uint32_t& out_off) -> bool {
+    auto it = member_offset_dec.find((uint64_t(sty) << 32) | m_idx);
+    if (it != member_offset_dec.end()) { out_off = it->second; return true; }
+    return false;
+  };
+
+  auto touches_tracked = [&](size_t start_op, uint32_t wc_in, size_t at_in) -> bool {
+    for (uint32_t k = uint32_t(start_op); k < wc_in; ++k) {
+      const uint32_t id = w[at_in + k];
+      if (u64_off.count(id) || psb_ptr.count(id)) return true;
+    }
+    return false;
+  };
 
   for (size_t at = 5; at < nwords;) {
     const uint32_t wc = w[at] >> 16;
     const uint32_t op = w[at] & 0xFFFFu;
-    if (!wc || at + wc > nwords) return 4096u;
+    if (!wc || at + wc > nwords) return bail(1u);
 
-    if (op == 21u && wc >= 4) {  // OpTypeInt
-      if (w[at + 2] == 32u) int32_tys.insert(w[at + 1]);
-      else if (w[at + 2] == 64u) int64_tys.insert(w[at + 1]);
-    } else if (op == 22u && wc >= 3 && w[at + 2] == 32u) {  // OpTypeFloat 32
-      f32_tys.insert(w[at + 1]);
-    } else if (op == 23u && wc >= 4 && f32_tys.count(w[at + 2]) && w[at + 3] == 4u) {  // OpTypeVector vec4
-      vec4_tys.insert(w[at + 1]);
-    } else if (op == 43u && wc >= 4 && int32_tys.count(w[at + 1])) {  // OpConstant int32
-      const_u32[w[at + 2]] = w[at + 3];
-    } else if (op == 28u && wc >= 4 && vec4_tys.count(w[at + 2])) {  // OpTypeArray vec4[1..256]
-      auto cit = const_u32.find(w[at + 3]);
-      if (cit != const_u32.end() && cit->second >= 1u && cit->second <= 256u) arr_vec4_tys.insert(w[at + 1]);
-    } else if (op == 29u && wc >= 3 && vec4_tys.count(w[at + 2])) {  // OpTypeRuntimeArray vec4[]
-      arr_vec4_tys.insert(w[at + 1]);
-    } else if (op == 30u && wc >= 3) {  // OpTypeStruct
-      for (uint32_t k = 2; k < wc; ++k) {
-        if (arr_vec4_tys.count(w[at + k])) { struct_arr_tys.insert(w[at + 1]); break; }
+    if (op == 71u && wc >= 4) {  // OpDecorate
+      if (w[at + 2] == 6u) array_stride_dec[w[at + 1]] = w[at + 3];
+    } else if (op == 72u && wc >= 5) {  // OpMemberDecorate
+      if (w[at + 3] == 35u) {  // Offset
+        member_offset_dec[(uint64_t(w[at + 1]) << 32) | w[at + 2]] = w[at + 4];
       }
+    } else if (op == 21u && wc >= 4) {  // OpTypeInt
+      TypeInfo ti;
+      ti.kind = (w[at + 2] == 32u) ? 1u : (w[at + 2] == 64u) ? 2u : 3u;
+      ti.size_bytes = w[at + 2] / 8u;
+      types[w[at + 1]] = ti;
+    } else if (op == 22u && wc >= 3) {  // OpTypeFloat
+      TypeInfo ti;
+      ti.kind = 3u;
+      ti.size_bytes = w[at + 2] / 8u;
+      types[w[at + 1]] = ti;
+    } else if (op == 23u && wc >= 4) {  // OpTypeVector
+      TypeInfo ti;
+      ti.kind = 4u;
+      ti.elem_ty = w[at + 2];
+      ti.count = w[at + 3];
+      auto eit = types.find(ti.elem_ty);
+      ti.stride_bytes = (eit != types.end()) ? eit->second.size_bytes : 4u;
+      ti.size_bytes = ti.stride_bytes * ti.count;
+      types[w[at + 1]] = ti;
+    } else if (op == 24u && wc >= 4) {  // OpTypeMatrix
+      TypeInfo ti;
+      ti.kind = 5u;
+      ti.elem_ty = w[at + 2];
+      ti.count = w[at + 3];
+      auto eit = types.find(ti.elem_ty);
+      ti.stride_bytes = (eit != types.end()) ? eit->second.size_bytes : 16u;
+      ti.size_bytes = ti.stride_bytes * ti.count;
+      types[w[at + 1]] = ti;
+    } else if ((op == 28u || op == 29u) && wc >= 3) {  // OpTypeArray / OpTypeRuntimeArray
+      TypeInfo ti;
+      ti.kind = 6u;
+      ti.elem_ty = w[at + 2];
+      auto sit = array_stride_dec.find(w[at + 1]);
+      auto eit = types.find(ti.elem_ty);
+      ti.stride_bytes = (sit != array_stride_dec.end()) ? sit->second : ((eit != types.end()) ? eit->second.size_bytes : 0u);
+      if (op == 28u && wc >= 4) {
+        auto lit = const_int.find(w[at + 3]);
+        if (lit != const_int.end() && lit->second <= 65536ull) {
+          ti.count = uint32_t(lit->second);
+          ti.size_bytes = uint32_t(std::min<uint64_t>(uint64_t(ti.stride_bytes) * ti.count, 1ull << 20));
+        }
+      }
+      types[w[at + 1]] = ti;
+    } else if (op == 30u && wc >= 2) {  // OpTypeStruct
+      TypeInfo ti;
+      ti.kind = 7u;
+      uint32_t max_m = 0;
+      for (uint32_t k = 2; k < wc; ++k) {
+        const uint32_t mty = w[at + k];
+        ti.members.push_back(mty);
+        uint32_t moff = 0;
+        if (get_member_off(w[at + 1], k - 2, moff)) {
+          auto mit = types.find(mty);
+          const uint32_t msz = (mit != types.end()) ? mit->second.size_bytes : 0u;
+          if (moff + msz > max_m) max_m = moff + msz;
+        }
+      }
+      ti.size_bytes = max_m;
+      types[w[at + 1]] = ti;
     } else if (op == 32u && wc >= 4) {  // OpTypePointer
-      const uint32_t sc = w[at + 2];
-      const uint32_t pty = w[at + 3];
-      if (sc == 9u) {  // PushConstant
-        push_ptr_tys.insert(w[at + 1]);
-      } else if (sc == 5349u) {  // PhysicalStorageBuffer
-        if (struct_arr_tys.count(pty)) psb_ptr_kind[w[at + 1]] = 3u;
-        else if (arr_vec4_tys.count(pty)) psb_ptr_kind[w[at + 1]] = 2u;
-        else if (vec4_tys.count(pty)) psb_ptr_kind[w[at + 1]] = 1u;
+      TypeInfo ti;
+      ti.kind = 8u;
+      ti.storage_class = w[at + 2];
+      ti.elem_ty = w[at + 3];
+      ti.size_bytes = (ti.storage_class == 5349u) ? 8u : 0u;
+      types[w[at + 1]] = ti;
+    } else if (op == 43u && wc >= 4) {  // OpConstant
+      auto tit = types.find(w[at + 1]);
+      if (tit != types.end()) {
+        if (tit->second.kind == 1u) {
+          const_int[w[at + 2]] = uint64_t(w[at + 3]);
+        } else if (tit->second.kind == 2u && wc >= 5) {
+          const_int[w[at + 2]] = uint64_t(w[at + 3]) | (uint64_t(w[at + 4]) << 32);
+        }
+      }
+    } else if (op == 46u && wc >= 3) {  // OpConstantNull
+      auto tit = types.find(w[at + 1]);
+      if (tit != types.end() && (tit->second.kind == 1u || tit->second.kind == 2u)) {
+        const_int[w[at + 2]] = 0ull;
       }
     } else if (op == 59u && wc >= 4) {  // OpVariable
-      if (w[at + 3] == 9u || push_ptr_tys.count(w[at + 1])) {
-        push_ptrs.insert(w[at + 2]);
-      }
-    } else if ((op == 61u || op == 81u || op == 83u) && wc >= 4) {  // OpLoad / OpCompositeExtract / OpCopyObject
-      const uint32_t ty = w[at + 1], rid = w[at + 2], src = w[at + 3];
-      if (auto pit = psb_ptr_kind.find(ty); pit != psb_ptr_kind.end()) {
-        id_ptr_kind[rid] = pit->second;
-        if (push_ptrs.count(src) || id_is_base_ptr.count(src)) id_is_base_ptr.insert(rid);
-      } else if (int64_tys.count(ty) && (push_ptrs.count(src) || push_u64_vals.count(src))) {
-        push_u64_vals.insert(rid);
-      } else if (op == 61u && push_ptrs.count(src)) {
-        push_u64_vals.insert(rid);
-      }
-    } else if (op == 120u && wc >= 4) {  // OpConvertUToPtr
-      if (auto pit = psb_ptr_kind.find(w[at + 1]); pit != psb_ptr_kind.end()) {
-        if (!push_u64_vals.count(w[at + 3])) {
-          return 4096u;
+      if (w[at + 3] == 9u) {  // PushConstant
+        uint32_t sty = 0;
+        if (auto ptit = types.find(w[at + 1]); ptit != types.end() && ptit->second.kind == 8u) {
+          sty = ptit->second.elem_ty;
         }
-        id_ptr_kind[w[at + 2]] = pit->second;
-        id_is_base_ptr.insert(w[at + 2]);
-      }
-    } else if (op == 57u || op == 117u || op == 124u || op == 245u) {  // FunctionCall / ConvertPtrToU / Bitcast / Phi
-      for (uint32_t k = 3; k < wc; ++k) {
-        if (id_ptr_kind.count(w[at + k])) return 4096u;
-      }
-      if (op == 124u && wc >= 4 && push_u64_vals.count(w[at + 3])) {
-        if (auto pit = psb_ptr_kind.find(w[at + 1]); pit != psb_ptr_kind.end()) {
-          id_ptr_kind[w[at + 2]] = pit->second;
-          id_is_base_ptr.insert(w[at + 2]);
+        push_root_struct_ty[w[at + 2]] = sty;
+        saw_push_root = true;
+        if (auto sit = types.find(sty); sit != types.end() && sit->second.kind == 7u && !sit->second.members.empty()) {
+          bool all8 = true;
+          for (uint32_t mty : sit->second.members) {
+            auto mit = types.find(mty);
+            if (mit == types.end() || mit->second.size_bytes != 8u) { all8 = false; break; }
+          }
+          if (all8) saw_valid_push_layout = true;
         }
       }
+    } else if ((op == 113u || op == 114u) && wc >= 4) {  // OpUConvert / OpSConvert
+      if (touches_tracked(3, wc, at)) return bail(4u);
+      auto cit = const_int.find(w[at + 3]);
+      if (cit != const_int.end()) const_int[w[at + 2]] = cit->second;
     } else if ((op == 65u || op == 66u || op == 67u || op == 70u) && wc >= 4) {  // AccessChain / PtrAccessChain
-      const uint32_t res_ty = w[at + 1];
       const uint32_t res_id = w[at + 2];
       const uint32_t base_id = w[at + 3];
-      if (push_ptrs.count(base_id) || push_ptr_tys.count(res_ty)) {
-        push_ptrs.insert(res_id);
-      }
-      if (auto pit = psb_ptr_kind.find(res_ty); pit != psb_ptr_kind.end()) {
-        id_ptr_kind[res_id] = pit->second;
-      }
-      auto bit = id_ptr_kind.find(base_id);
-      if (bit != id_ptr_kind.end()) {
-        const uint8_t kind = bit->second;
-        const bool is_ptr_ac = (op == 67u || op == 70u);
-        uint32_t reg_op_idx = 0;
-        if (kind == 3u) {
-          const uint32_t mem_off = is_ptr_ac ? 5u : 4u;
-          if (is_ptr_ac && wc >= 5) {
-            auto eit = const_u32.find(w[at + 4]);
-            if (eit == const_u32.end() || eit->second != 0u) return 4096u;
+      const bool is_ptr_ac = (op == 67u || op == 70u);
+
+      if (auto pr_it = push_root_struct_ty.find(base_id); pr_it != push_root_struct_ty.end()) {
+        uint32_t k = is_ptr_ac ? 5u : 4u;
+        if (k >= wc) return bail(3u);
+        uint32_t cur_sty = pr_it->second;
+        uint32_t total_off = 0;
+        while (k < wc) {
+          auto cit = const_int.find(w[at + k++]);
+          if (cit == const_int.end()) return bail(3u);
+          const uint32_t m_idx = uint32_t(cit->second);
+          uint32_t moff = m_idx * 8u;
+          if (cur_sty != 0u) {
+            uint32_t dec_off = 0;
+            if (get_member_off(cur_sty, m_idx, dec_off)) moff = dec_off;
+            auto stit = types.find(cur_sty);
+            if (stit != types.end() && stit->second.kind == 7u && m_idx < stit->second.members.size()) {
+              cur_sty = stit->second.members[m_idx];
+              if (auto ntit = types.find(cur_sty); ntit != types.end() && ntit->second.size_bytes == 8u) {
+                saw_valid_push_layout = true;
+              }
+            } else {
+              cur_sty = 0u;
+            }
           }
-          if (wc > mem_off + 1u) reg_op_idx = mem_off + 1u;
-        } else if (kind == 2u) {
-          if (is_ptr_ac && wc >= 5) {
-            auto eit = const_u32.find(w[at + 4]);
-            if (eit == const_u32.end() || eit->second != 0u) return 4096u;
-          }
-          reg_op_idx = is_ptr_ac ? 5u : 4u;
-        } else if (kind == 1u && is_ptr_ac) {
-          if (!id_is_base_ptr.count(base_id)) return 4096u;
-          reg_op_idx = 4u;
+          total_off += moff;
         }
-        if (reg_op_idx != 0u && wc > reg_op_idx) {
-          auto cit = const_u32.find(w[at + reg_op_idx]);
-          if (cit == const_u32.end() || cit->second >= 256u) return 4096u;
-          saw_access = true;
-          if (cit->second > max_reg) max_reg = cit->second;
+        push_ptr_byte_off[res_id] = total_off;
+      } else if (auto pit = psb_ptr.find(base_id); pit != psb_ptr.end()) {
+        uint64_t off = pit->second.byte_off;
+        uint32_t cur_ty = pit->second.pointee_ty;
+        uint32_t k = 4u;
+        if (is_ptr_ac) {
+          if (k >= wc) return bail(3u);
+          auto eit = const_int.find(w[at + k++]);
+          if (eit == const_int.end() || eit->second > 4096ull) return bail(3u);
+          auto ctit = types.find(cur_ty);
+          const uint32_t elem_sz = (ctit != types.end() && ctit->second.size_bytes > 0) ? ctit->second.size_bytes : 0u;
+          if (eit->second != 0ull && elem_sz == 0u) return bail(3u);
+          off += eit->second * elem_sz;
+        }
+        while (k < wc) {
+          auto iit = const_int.find(w[at + k++]);
+          if (iit == const_int.end() || iit->second > 4096ull) return bail(3u);
+          const uint32_t idx_val = uint32_t(iit->second);
+          auto ctit = types.find(cur_ty);
+          if (ctit == types.end()) return bail(3u);
+          const auto& ti = ctit->second;
+          if (ti.kind == 7u) {
+            uint32_t moff = 0;
+            if (idx_val >= ti.members.size() || !get_member_off(cur_ty, idx_val, moff)) return bail(3u);
+            off += moff;
+            cur_ty = ti.members[idx_val];
+          } else if (ti.kind == 6u || ti.kind == 5u || ti.kind == 4u) {
+            if (ti.stride_bytes == 0u) return bail(3u);
+            off += uint64_t(idx_val) * ti.stride_bytes;
+            cur_ty = ti.elem_ty;
+          } else {
+            return bail(3u);
+          }
+        }
+        if (off > 4096ull) return bail(3u);
+        psb_ptr[res_id] = {cur_ty, off};
+      } else if (touches_tracked(3, wc, at)) {
+        return bail(3u);
+      }
+    } else if (op == 61u && wc >= 4) {  // OpLoad
+      const uint32_t res_ty = w[at + 1];
+      const uint32_t res_id = w[at + 2];
+      const uint32_t src_ptr = w[at + 3];
+      if (auto pr_it = push_root_struct_ty.find(src_ptr); pr_it != push_root_struct_ty.end()) {
+        push_struct_val_ty[res_id] = pr_it->second;
+      } else if (auto pmit = push_ptr_byte_off.find(src_ptr); pmit != push_ptr_byte_off.end()) {
+        if (pmit->second == expected_byte_off) {
+          saw_expected_member = true;
+          auto rtit = types.find(res_ty);
+          if (rtit != types.end() && rtit->second.kind == 8u && rtit->second.storage_class == 5349u) {
+            psb_ptr[res_id] = {rtit->second.elem_ty, 0ull};
+          } else {
+            u64_off[res_id] = 0ull;
+          }
+        }
+      } else if (auto pit = psb_ptr.find(src_ptr); pit != psb_ptr.end()) {
+        auto rtit = types.find(res_ty);
+        if (rtit == types.end() || rtit->second.size_bytes == 0u) return bail(6u);
+        const uint64_t end_b = pit->second.byte_off + rtit->second.size_bytes;
+        if (end_b > 4096ull) return bail(6u);
+        saw_load = true;
+        if (end_b > max_end_byte) max_end_byte = end_b;
+      } else if (touches_tracked(3, wc, at)) {
+        return bail(6u);
+      }
+    } else if (op == 81u && wc >= 5) {  // OpCompositeExtract
+      const uint32_t res_ty = w[at + 1];
+      const uint32_t res_id = w[at + 2];
+      const uint32_t src = w[at + 3];
+      if (auto sv_it = push_struct_val_ty.find(src); sv_it != push_struct_val_ty.end()) {
+        if (wc == 5) {
+          const uint32_t m_idx = w[at + 4];
+          uint32_t moff = m_idx * 8u;
+          if (sv_it->second != 0u) {
+            uint32_t dec_off = 0;
+            if (get_member_off(sv_it->second, m_idx, dec_off)) moff = dec_off;
+          }
+          if (moff == expected_byte_off) {
+            saw_expected_member = true;
+            auto rtit = types.find(res_ty);
+            if (rtit != types.end() && rtit->second.kind == 8u && rtit->second.storage_class == 5349u) {
+              psb_ptr[res_id] = {rtit->second.elem_ty, 0ull};
+            } else {
+              u64_off[res_id] = 0ull;
+            }
+          }
+        }
+      } else if (touches_tracked(3, wc, at)) {
+        return bail(4u);
+      }
+    } else if (op == 128u && wc >= 5) {  // OpIAdd
+      const uint32_t res_id = w[at + 2];
+      const uint32_t a = w[at + 3];
+      const uint32_t b = w[at + 4];
+      auto ua = u64_off.find(a);
+      auto ub = u64_off.find(b);
+      if (ua != u64_off.end() && ub != u64_off.end()) return bail(2u);
+      if (ua != u64_off.end()) {
+        auto cb = const_int.find(b);
+        if (cb == const_int.end() || cb->second > 4096ull) return bail(2u);
+        u64_off[res_id] = ua->second + cb->second;
+      } else if (ub != u64_off.end()) {
+        auto ca = const_int.find(a);
+        if (ca == const_int.end() || ca->second > 4096ull) return bail(2u);
+        u64_off[res_id] = ub->second + ca->second;
+      } else if (psb_ptr.count(a) || psb_ptr.count(b)) {
+        return bail(2u);
+      }
+    } else if ((op == 120u || op == 124u || op == 83u) && wc >= 4) {  // OpConvertUToPtr / OpBitcast / OpCopyObject
+      const uint32_t res_ty = w[at + 1];
+      const uint32_t res_id = w[at + 2];
+      const uint32_t src = w[at + 3];
+      auto rtit = types.find(res_ty);
+      const bool is_psb_res = (rtit != types.end() && rtit->second.kind == 8u && rtit->second.storage_class == 5349u);
+      if (auto uit = u64_off.find(src); uit != u64_off.end()) {
+        if (is_psb_res) {
+          psb_ptr[res_id] = {rtit->second.elem_ty, uit->second};
+        } else if (op == 124u || op == 83u) {
+          u64_off[res_id] = uit->second;
+        } else {
+          return bail(4u);
+        }
+      } else if (auto pit = psb_ptr.find(src); pit != psb_ptr.end()) {
+        if (is_psb_res) {
+          psb_ptr[res_id] = {rtit->second.elem_ty, pit->second.byte_off};
+        } else {
+          return bail(4u);
         }
       }
+    } else if (op == 12u && wc > 5u) {  // OpExtInst
+      if (touches_tracked(5u, wc, at)) return bail(4u);
+    } else if (op >= 50u) {
+      const size_t op_start = (op == 62u || op == 247u || op == 249u || op == 250u || op == 251u || op == 254u) ? 1u : 3u;
+      if (wc > op_start && touches_tracked(op_start, wc, at)) return bail(4u);
     }
+
     at += wc;
   }
-  if (!saw_access) return 4096u;
-  const uint32_t raw_bytes = (max_reg + 1u) * 16u;
-  const uint32_t aligned = (raw_bytes + 63u) & ~63u;
+
+  if (!saw_push_root) return bail(1u);
+  if (!saw_expected_member) return saw_valid_push_layout ? 64u : bail(7u);
+  if (!saw_load) return bail(5u);
+  const uint32_t aligned = (uint32_t(max_end_byte) + 63u) & ~63u;
   return uint16_t(std::clamp(aligned, 64u, 4096u));
 }
 
@@ -1449,8 +1796,6 @@ struct RecordedDraw {
   NSUInteger idx_off = 0;
   uint32_t index_count = 0;
   int32_t base_vertex = 0;
-  uint32_t tex_start = 0;
-  uint32_t tex_count = 0;
   uint8_t topology = 0;
   bool index32 = false;
 };
@@ -1726,11 +2071,12 @@ struct Backend::State {
   bool use_unretained_cb = true;
   bool use_private_tex = true;
   bool use_fp16_msaa_resolve = true;
-  bool use_60hz_pacing = true;
+  bool use_lock_60hz = true;        // v23.13: Fixed 60 Hz ProMotion CADisplayLink pin (no 48Hz/120Hz)
   bool use_lazy_afbc = false;       // OFF by default: fixes magenta corner artifact on A19
   bool use_imp_cache = true;
   bool use_tex_dedup = true;        // 64-bit content hash skips no-op texture re-uploads
   bool use_lazy_resolve = true;     // Lazy CoW aliasing for 1x color full-surface resolves
+  bool use_swap_resolve = true;     // v23.12: Zero-Blit RT texture pool swap on full ClearSurfaces
   bool use_late_drawable = true;    // Commit 3D CB before nextDrawable() wait
   bool use_thermal_mip = true;      // Nearest mip filter on Thermal Fair/Serious
   bool use_upload_wc = true;        // WriteCombined CPU cache mode on write-only upload pages
@@ -1740,12 +2086,10 @@ struct Backend::State {
   bool use_inline_msaa_resolve = true; // v19: Inline TBDR hardware MSAA resolve inside E1 draw pass
   bool use_opaque_first = true;        // F1: Solid-before-foliage Early-Z sorting inside pass
   bool use_displaylink = false;     // v22.2: OFF by default (iOS 27 safe; opt-in via NARUTO_IOS_DISPLAYLINK=1)
-  bool use_adaptive_48hz = false;   // v21 FINAL: Hard 60Hz by default (opt-in 1 for 48Hz)
   bool use_trim_const = true;       // v21 FINAL: Per-shader SPIR-V max_reg constant trimming
   bool use_cull_dead_draws = true;  // v21 FINAL: CPU cull colorMask=0 + no depth/stencil write
   int dl_latency_level = 1;
   uint32_t frame_draws_count = 0;
-  uint32_t zero_draw_streak = 0;
   int use_shadow_halfrate = 0;      // v20: OFF by default (avoids shadow target reuse artifacts; opt-in 1/2)
   float shadow_rt_scale = 1.0f;     // v23.10: 1.0x native shadow RTs (eliminates 0.5x edge shimmer; opt-in 0.5 via ios_env.txt)
   float depth_bias_scale = 1.0f;    // v23.10: multiplier after D3D9->D32F 2^24 auto-scale
@@ -1762,7 +2106,7 @@ struct Backend::State {
   bool diag_1x1_tex = false;
   bool diag_null_ps = false;
   bool diag_skip_draw = false;
-  uint32_t midframe_kick_draws = 850;
+  uint32_t midframe_kick_draws = 500; // v23.12: early triple GPU kick for real CPU+GPU overlap
   uint32_t frame_kicks = 0;
   bool supports_bc = false;
   EncoderImpTable enc_imp;
@@ -1785,6 +2129,9 @@ struct Backend::State {
   std::mutex dss_mtx;
   std::unordered_map<DssKey, id<MTLDepthStencilState>, DssKeyHash> dss_cache;
   std::unordered_map<SamplerKey, SamplerEntry, SamplerKeyHash> sampler_cache;
+  bool has_last_sampler = false;
+  SamplerKey last_sampler_key{};
+  MTLResourceID last_sampler_rid{};
   id<MTLSamplerState> default_sampler = nil;
   id<MTLSamplerState> linear_clamp_sampler = nil;
   id<MTLTexture> fallback_tex[3]{nil, nil, nil};  // 2D, 3D, Cube
@@ -1854,12 +2201,15 @@ struct Backend::State {
     Surface* draw_color_surf = nullptr;
     Surface* draw_depth_surf = nullptr;
     std::vector<RecordedDraw> rec_draws;
-    std::vector<__unsafe_unretained id<MTLTexture>> rec_textures;
+    std::vector<__unsafe_unretained id<MTLResource>> rec_resources;
     std::vector<uint32_t> rec_sampled_resolve_keys;
     std::unordered_set<const void*> used_resources;
     std::unordered_map<ArgGroupKey, ArgGroupSlice, ArgGroupKeyHash> arg_groups;
-    // Constant block reuse (4-quadrant dirty tracking + per-shader max_reg size trimming)
-    std::array<uint64_t, 4> vs_uploaded_quad_gen{}, ps_uploaded_quad_gen{};
+    bool has_last_arg = false;
+    ArgGroupKey last_arg_key{};
+    ArgGroupSlice last_arg_slice{};
+    // Constant block reuse (16x256B chunk dirty tracking + exact SPIR-V max_reg trimming)
+    std::array<uint64_t, 16> vs_uploaded_chunk_gen{}, ps_uploaded_chunk_gen{};
     uint16_t vs_uploaded_bytes = 0, ps_uploaded_bytes = 0;
     uint64_t vs_constants = 0, ps_constants = 0;
     std::array<uint8_t, 512> last_shared{};
@@ -1950,6 +2300,15 @@ struct Backend::State {
   };
   std::unordered_map<uint32_t, Texture> textures;
   std::vector<Texture> retired_textures;
+  struct FreeRtEntry {
+    id<MTLTexture> texture = nil;
+    MTLResourceID gpu_id{};
+    uint32_t w = 0, h = 0;
+    uint64_t last_use = 0;
+  };
+  std::vector<FreeRtEntry> free_rt_pool;
+  size_t free_rt_pool_bytes = 0;
+  static constexpr size_t kMaxRtPoolBytes = size_t(48) << 20;
   uint64_t textures_released = 0, textures_retired = 0;
 
   // Sampled textures (Hybrid: Static->Private, Dynamic->3-slot Shared Ring, ZERO pass breaks & ZERO per-frame allocs!)
@@ -1966,7 +2325,7 @@ struct Backend::State {
     SwizzleViews views;
     TextureFormat format = TextureFormat::kUnknown;
     uint32_t width = 0, height = 0, levels = 0;
-    uint64_t layout = 0, version = 0, last_use = 0, content_hash = 0;
+    uint64_t layout = 0, version = 0, last_use = 0, content_hash = 0, written_seq = 0;
     bool cube = false;
     bool decoded_bc = false;
     bool is_dynamic = false;
@@ -1997,6 +2356,8 @@ struct Backend::State {
   std::map<std::string, uint32_t> vertex_locations;
   bool graphics_ready = false;
   std::unordered_map<uint64_t, PipelineSet::Pipeline> pipelines;
+  uint64_t last_pso_key = 0;
+  MetalPipelineObj* last_pso_ptr = nullptr;
   struct PrefetchedKey {
     uint64_t key = 0;
     uint32_t samples = 0;
@@ -2009,7 +2370,8 @@ struct Backend::State {
   std::map<uint64_t, std::string> pipeline_origins;
   std::map<uint64_t, uint32_t> pipeline_worlds, pipeline_create_us;
   std::array<uint8_t, 4096> vs_block{}, ps_block{};
-  std::array<uint64_t, 4> vs_quad_gen{1, 1, 1, 1}, ps_quad_gen{1, 1, 1, 1};
+  std::array<uint64_t, 16> vs_chunk_gen{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1},
+                           ps_chunk_gen{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};
 
   // Built-in Metal pass pipelines (Resolve, Clear, Present, UI)
   id<MTLRenderPipelineState> pso_depth_resolve_ms = nil;
@@ -2028,12 +2390,11 @@ struct Backend::State {
   // Presentation & MetalFX
   platform::NativeWindow window;
   CAMetalLayer* metal_layer = nil;
-  id display_link_host = nil;  // NarutoMetalDisplayLinkHost* (iOS 17+)
-  int pacing_target_hz = 60;
+  id display_link_host = nil;  // NarutoMetalDisplayLinkHost* (iOS 17+, opt-in)
+  NarutoFixed60HzPin* fixed_60hz_pin = nil;  // v23.13: Fixed 60 Hz ProMotion pin
+  static constexpr int pacing_target_hz = 60;
   double ema_gpu_ms = 0.0;
   uint32_t pace_frames = 0;
-  uint64_t over_budget_since_ns = 0;
-  uint64_t under_budget_since_ns = 0;
   uint32_t shadow_warm_frames = 0;
   bool shadow_seen_this_frame = false;
   bool Attached() const { return window.kind != platform::NativeWindow::Kind::kNone && metal_layer != nil; }
@@ -2050,6 +2411,11 @@ struct Backend::State {
     bool source_is_surface = false;
   };
   std::array<StageSlot, 2> stages;
+  bool has_borrowed_stage = false;
+  void RefreshHasBorrowedStage() {
+    has_borrowed_stage = (stages[0].staged && !stages[0].presented && stages[0].is_borrowed) ||
+                         (stages[1].staged && !stages[1].presented && stages[1].is_borrowed);
+  }
   std::array<uint16_t, 768> gamma{};
   std::array<uint32_t, 1024> cached_gamma_ramp{};
   id<MTLBuffer> gamma_ramp_buf = nil;
@@ -2090,7 +2456,9 @@ struct Backend::State {
   uint32_t prof_tex_up = 0, prof_buf_up = 0, prof_kept_d = 0, prof_kept_c = 0;
   uint32_t prof_zc_stage = 0, prof_fp16_res = 0, prof_priv_tex = 0, prof_kicks = 0, prof_discard = 0;
   uint32_t prof_afbc_promote = 0, prof_vs_skip = 0, prof_ps_skip = 0, prof_sh_skip = 0;
-  uint32_t prof_tex_dedup = 0, prof_lazy_res = 0, prof_cow_mat = 0, prof_sh_half = 0, prof_sh_half_draws = 0;
+  uint32_t prof_tex_dedup = 0, prof_lazy_res = 0, prof_swap_res = 0, prof_cow_mat = 0, prof_sh_half = 0, prof_sh_half_draws = 0;
+  bool rp_audit_enabled = true, rp_audit_active = false, rp_audit_done = false;
+  std::vector<std::string> rp_audit_log;
   uint32_t prof_pruned_d = 0, prof_pruned_c = 0, prof_reordered = 0, prof_inline_res = 0, prof_sten_skip = 0;
   uint32_t prof_dead_draws = 0, prof_miss16 = 0;
   uint64_t prof_const_bytes = 0, prof_hash_bytes = 0, last_present_ns = 0;
@@ -2161,7 +2529,26 @@ struct Backend::State {
     batch.bound_vs_push_valid = false;
     batch.bound_fs_push_valid = false;
     batch.bound_stream_count = 0;
-    batch.used_resources.clear();
+    if (!batch.used_resources.empty()) batch.used_resources.clear();
+  }
+
+  inline void AddRecResource(__unsafe_unretained id<MTLResource> res) {
+    if (!res) return;
+    const size_t n = batch.rec_resources.size();
+    if (n <= 16u && batch.used_resources.empty()) {
+      for (size_t i = 0; i < n; ++i) {
+        if (batch.rec_resources[i] == res) return;
+      }
+      if (n == 16u) {
+        for (size_t i = 0; i < n; ++i) batch.used_resources.insert((__bridge const void*)batch.rec_resources[i]);
+        batch.used_resources.insert((__bridge const void*)res);
+      }
+      batch.rec_resources.push_back(res);
+      return;
+    }
+    if (batch.used_resources.insert((__bridge const void*)res).second) {
+      batch.rec_resources.push_back(res);
+    }
   }
 
   void EncodeOneDraw(__unsafe_unretained id<MTLRenderCommandEncoder> enc, const RecordedDraw& d, bool use_imp) {
@@ -2398,7 +2785,8 @@ struct Backend::State {
     batch.rec_sampled_resolve_keys.clear();
 
     if (batch.rec_draws.empty() && !clear_c && !clear_d && !clear_s && !resolve_tex) {
-      batch.rec_textures.clear();
+      batch.rec_resources.clear();
+      if (!batch.used_resources.empty()) batch.used_resources.clear();
       return;
     }
 
@@ -2423,7 +2811,8 @@ struct Backend::State {
     }
     if (!eff_color && !eff_depth) {
       batch.rec_draws.clear();
-      batch.rec_textures.clear();
+      batch.rec_resources.clear();
+      if (!batch.used_resources.empty()) batch.used_resources.clear();
       return;
     }
 
@@ -2465,7 +2854,8 @@ struct Backend::State {
     if ((!eff_color || (dc && !resolve_tex)) && (!eff_depth || (dd && ds))) {
       ++prof_discard;
       batch.rec_draws.clear();
-      batch.rec_textures.clear();
+      batch.rec_resources.clear();
+      if (!batch.used_resources.empty()) batch.used_resources.clear();
       return;
     }
 
@@ -2551,8 +2941,15 @@ struct Backend::State {
       id<MTLRenderCommandEncoder> enc = [batch.cmd_buf renderCommandEncoderWithDescriptor:rp];
       if (!enc) {
         batch.rec_draws.clear();
-        batch.rec_textures.clear();
+        batch.rec_resources.clear();
+        if (!batch.used_resources.empty()) batch.used_resources.clear();
         return;
+      }
+      const bool use_rset = has_residency_set;
+      if (!use_rset) {
+        AddRecResource(static_fallback_arg_buf);
+        for (unsigned fi = 0; fi < 3; ++fi) AddRecResource(fallback_tex[fi]);
+        for (const auto& up : batch.pages) AddRecResource(up.buffer);
       }
       batch.cmd_buf_encoded = true;
       batch.render_enc = enc;
@@ -2563,12 +2960,18 @@ struct Backend::State {
       ++prof_rp;
       ++total_passes;
 
-      const bool use_rset = has_residency_set;
-      if (!use_rset) {
-        UseResourceInPass(static_fallback_arg_buf, MTLResourceUsageRead);
-        for (unsigned fi = 0; fi < 3; ++fi) UseResourceInPass(fallback_tex[fi], MTLResourceUsageRead);
-        for (const auto& up : batch.pages) UseResourceInPass(up.buffer, MTLResourceUsageRead);
-        for (id<MTLTexture> tx : batch.rec_textures) UseResourceInPass(tx, MTLResourceUsageRead);
+      if (__builtin_expect(rp_audit_active, 0) && rp_audit_log.size() < 160u) {
+        const uint32_t aw = eff_color ? eff_color->desc.width : (eff_depth ? eff_depth->desc.width : 0u);
+        const uint32_t ah = eff_color ? eff_color->desc.height : (eff_depth ? eff_depth->desc.height : 0u);
+        rp_audit_log.push_back(fmt::format("RP({}x{},c={}d={},clr={}{},n={})",
+            aw, ah, eff_color ? 1 : 0, eff_depth ? 1 : 0, clear_c ? "C" : "", clear_d ? "D" : "", batch.rec_draws.size()));
+      }
+      // v23.15 Batched Hybrid ResidencySet: ONE single Metal useResources: call for all unique mutable textures!
+      if (!batch.rec_resources.empty()) {
+        [enc useResources:batch.rec_resources.data()
+                    count:batch.rec_resources.size()
+                    usage:MTLResourceUsageRead
+                   stages:(MTLRenderStageVertex | MTLRenderStageFragment)];
       }
 
       const bool use_imp = use_imp_cache && enc_imp.ready;
@@ -2580,7 +2983,7 @@ struct Backend::State {
       ResetBoundState();
     }
     batch.rec_draws.clear();
-    batch.rec_textures.clear();
+    batch.rec_resources.clear();
   }
 
   void EndDrawPass(bool discard_color = false, bool discard_depth = false, bool discard_stencil = false) {
@@ -2701,10 +3104,133 @@ struct Backend::State {
     return true;
   }
 
+  void RetireTextureViews(Texture& t) {
+    if (t.views.views.empty()) return;
+    if (InFlight(t.last_use) || (batch_open && t.last_use == batch.sequence)) {
+      Texture rv;
+      rv.views = std::move(t.views);
+      rv.last_use = batch_open ? std::max(t.last_use, batch.sequence) : t.last_use;
+      retired_textures.push_back(std::move(rv));
+    } else {
+      UntrackSwizzleViews(t.views);
+    }
+    t.views.Clear();
+  }
+
+  void ReturnOrRetireOwnedTexture(id<MTLTexture> tex, MTLResourceID gpu_id, bool has_pfv,
+                                  bool is_depth, uint64_t last_use) {
+    if (!tex) return;
+    const bool poolable = !is_depth && has_pfv && (tex.storageMode == MTLStorageModePrivate) &&
+                          (tex.pixelFormat == MTLPixelFormatRGBA8Unorm) && (tex.sampleCount == 1u) &&
+                          ((tex.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView)) ==
+                           (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView));
+    const uint32_t w = uint32_t(tex.width), h = uint32_t(tex.height);
+    const size_t sz = size_t(w) * h * 4u;
+    if (poolable && free_rt_pool.size() < 96u && free_rt_pool_bytes + sz <= kMaxRtPoolBytes) {
+      free_rt_pool.push_back({tex, gpu_id, w, h, last_use});
+      free_rt_pool_bytes += sz;
+      return;
+    }
+    if (InFlight(last_use) || (batch_open && last_use == batch.sequence)) {
+      Texture old_t;
+      old_t.owned_texture = tex;
+      old_t.texture = tex;
+      old_t.last_use = last_use;
+      retired_textures.push_back(std::move(old_t));
+      ++textures_retired;
+    } else {
+      UntrackResidency(tex);
+      ++textures_released;
+    }
+  }
+
+  bool AcquireFromRtPool(uint32_t w, uint32_t h, id<MTLTexture> __strong& out_tex, MTLResourceID& out_gid) {
+    const uint64_t completed = completion->Completed();
+    for (size_t i = 0; i < free_rt_pool.size(); ++i) {
+      auto& e = free_rt_pool[i];
+      if (e.w == w && e.h == h && e.last_use <= completed) {
+        out_tex = e.texture;
+        out_gid = e.gpu_id;
+        free_rt_pool_bytes -= size_t(w) * h * 4u;
+        if (i + 1 < free_rt_pool.size()) free_rt_pool[i] = std::move(free_rt_pool.back());
+        free_rt_pool.pop_back();
+        return true;
+      }
+    }
+    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:w height:h mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    id<MTLTexture> fresh = [device newTextureWithDescriptor:td];
+    if (!fresh) return false;
+    TrackResidency(fresh);
+    out_tex = fresh;
+    out_gid = fresh.gpuResourceID;
+    return true;
+  }
+
+  void ClearRtPool() {
+    for (auto& e : free_rt_pool) UntrackResidency(e.texture);
+    free_rt_pool.clear();
+    free_rt_pool_bytes = 0;
+  }
+
+  // v23.12 Zero-Blit Texture Ownership Transfer on full 1x color ClearSurfaces:
+  // Hands the finished Surface texture directly to its unique aliased resolve Texture and installs
+  // an idle pooled texture into the Surface -> ZERO blit copy, ZERO WAR stall, ZERO cow_misses!
+  bool TrySwapAliasedSurface(Surface& surf) {
+    if (surf.desc.samples != 1 || surf.desc.format != SurfaceFormat::Color8888 || surf.alias_count != 1) return false;
+    Texture* aliased = nullptr;
+    for (auto& [tkey, t] : textures) {
+      if (t.alias_surface_key == surf.desc.key) {
+        aliased = &t;
+        break;
+      }
+    }
+    if (!aliased) {
+      surf.alias_count = 0;
+      return true;
+    }
+    // CRITICAL: Store any active draw pass on surf BEFORE transferring surf.texture to aliased!
+    if (IsDrawPassActive() && batch.draw_color_surf == &surf) {
+      EndDrawPass(false, false, false);
+    }
+    const uint32_t mw = surf.tex_w ? surf.tex_w : surf.desc.width;
+    const uint32_t mh = surf.tex_h ? surf.tex_h : surf.desc.height;
+    id<MTLTexture> fresh_tex = nil;
+    MTLResourceID fresh_gid{};
+    if (!AcquireFromRtPool(mw, mh, fresh_tex, fresh_gid)) return false;
+
+    const uint64_t old_owned_use = aliased->last_use;
+    if (aliased->owned_texture && aliased->owned_texture != surf.texture) {
+      ReturnOrRetireOwnedTexture(aliased->owned_texture, aliased->owned_gpu_id,
+                                 aliased->owned_has_pfv, aliased->depth, old_owned_use);
+    }
+    aliased->owned_texture = surf.texture;
+    aliased->owned_gpu_id = surf.gpu_id;
+    aliased->owned_has_pfv = true;
+    aliased->texture = surf.texture;
+    aliased->gpu_id = surf.gpu_id;
+    aliased->has_pfv = true;
+    aliased->alias_surface_key = 0;
+    aliased->last_use = std::max(aliased->last_use, surf.last_use);
+    surf.alias_count = 0;
+    surf.cow_misses = 0;
+
+    surf.texture = fresh_tex;
+    surf.gpu_id = fresh_gid;
+    ++prof_swap_res;
+    if (__builtin_expect(rp_audit_active, 0) && rp_audit_log.size() < 160u) {
+      rp_audit_log.push_back(fmt::format("SWAP({}x{})", surf.desc.width, surf.desc.height));
+    }
+    return true;
+  }
+
   void DetachTextureAlias(Texture& t) {
     if (t.alias_surface_key == 0) return;
-    if (auto sit = surfaces.find(t.alias_surface_key); sit != surfaces.end() && sit->second.alias_count > 0) {
-      --sit->second.alias_count;
+    if (auto sit = surfaces.find(t.alias_surface_key); sit != surfaces.end()) {
+      if (sit->second.alias_count > 0) --sit->second.alias_count;
+      if (sit->second.cow_misses > 0) --sit->second.cow_misses;
     }
     if (!t.views.views.empty()) {
       if (InFlight(t.last_use) || (batch_open && t.last_use == batch.sequence)) {
@@ -2725,7 +3251,7 @@ struct Backend::State {
 
   // Copy-on-Write safety for Lazy 1x Color Resolve: copies out aliased resolve texture ONLY
   // if the underlying source surface is mutated or destroyed before the resolve texture is overwritten.
-  bool MaterializeAliasedResolves(uint32_t surf_key, bool match_all, std::string& evidence) {
+  bool MaterializeAliasedResolves(uint32_t surf_key, bool match_all, std::string& evidence, bool count_miss = false) {
     if (!match_all) {
       auto sit = surfaces.find(surf_key);
       if (sit == surfaces.end() || sit->second.alias_count == 0) return true;
@@ -2788,7 +3314,7 @@ struct Backend::State {
         t.has_pfv = t.owned_has_pfv;
         t.alias_surface_key = 0;
         if (src.alias_count > 0) --src.alias_count;
-        if (src.cow_misses < 255u) ++src.cow_misses;
+        if (count_miss && src.cow_misses < 255u) ++src.cow_misses;
         src.last_use = t.last_use = batch.sequence;
         ++prof_cow_mat;
       }
@@ -2799,6 +3325,7 @@ struct Backend::State {
   // Copy-on-Write safety for Zero-Copy StageFront: materializes a borrowed stage texture ONLY
   // if the game tries to mutate or release the source before Present() consumes it.
   bool MaterializeBorrowedStage(uint32_t match_key, bool is_surface, bool match_all, std::string& evidence) {
+    if (!has_borrowed_stage) return true;
     for (auto& st : stages) {
       if (!st.staged || st.presented || !st.is_borrowed || !st.borrowed_tex) continue;
       if (!match_all && (st.source_key != match_key || st.source_is_surface != is_surface)) continue;
@@ -2828,6 +3355,7 @@ struct Backend::State {
         st.last_use = batch.sequence;
       }
     }
+    RefreshHasBorrowedStage();
     return true;
   }
 
@@ -2850,7 +3378,7 @@ struct Backend::State {
         done.used_resources.clear();
         done.arg_groups.clear();
         done.rec_draws.clear();
-        done.rec_textures.clear();
+        done.rec_resources.clear();
         done.rec_sampled_resolve_keys.clear();
         done.cmd_buf = nil;
         done.pre_blit_cb = nil;
@@ -2889,6 +3417,16 @@ struct Backend::State {
       return true;
     });
     std::erase_if(retired_ui_textures, [&](const UiTexture& t) { return t.last_use <= completed; });
+    if (free_rt_pool.size() > 80u) {
+      size_t pool_rem = free_rt_pool.size();
+      std::erase_if(free_rt_pool, [&](const FreeRtEntry& e) {
+        if (pool_rem <= 64u || e.last_use > completed) return false;
+        --pool_rem;
+        free_rt_pool_bytes -= size_t(e.w) * e.h * 4u;
+        UntrackResidency(e.texture);
+        return true;
+      });
+    }
   }
 
   bool OpenBatch(const char*& reason) {
@@ -2914,6 +3452,7 @@ struct Backend::State {
         batch.retained_cpp.clear();
         batch.used_resources.clear();
         batch.arg_groups.clear();
+        batch.has_last_arg = false;
         batch.operations = 0;
         batch.draws_in_batch = 0;
         batch.cmd_buf_encoded = false;
@@ -2921,15 +3460,15 @@ struct Backend::State {
         batch.rec_active = false;
         batch.rec_clear_c = batch.rec_clear_d = batch.rec_clear_s = false;
         batch.rec_draws.clear();
-        batch.rec_textures.clear();
+        batch.rec_resources.clear();
         batch.rec_sampled_resolve_keys.clear();
         batch.pass_stencil_used = false;
         batch.draw_color_ptr = nullptr;
         batch.draw_depth_ptr = nullptr;
         batch.draw_color_surf = nullptr;
         batch.draw_depth_surf = nullptr;
-        batch.vs_uploaded_quad_gen = {};
-        batch.ps_uploaded_quad_gen = {};
+        batch.vs_uploaded_chunk_gen = {};
+        batch.ps_uploaded_chunk_gen = {};
         batch.vs_uploaded_bytes = batch.ps_uploaded_bytes = 0;
         batch.vs_constants = batch.ps_constants = 0;
         batch.last_shared_gpu = 0;
@@ -2945,9 +3484,9 @@ struct Backend::State {
         batch.bound_stream_count = 0;
       } else {
         batch = Batch{};
-        batch.arg_groups.reserve(256);
-        batch.rec_draws.reserve(1024);
-        batch.rec_textures.reserve(256);
+        batch.arg_groups.reserve(512);
+        batch.rec_draws.reserve(2048);
+        batch.rec_resources.reserve(64);
         batch.rec_sampled_resolve_keys.reserve(16);
       }
       batch.sequence = next_sequence;
@@ -3137,7 +3676,13 @@ struct Backend::State {
         uint64_t(std::bit_cast<uint32_t>(min_lod)) |
             (uint64_t(std::bit_cast<uint32_t>(max_lod)) << 32),
     };
-    if (auto it = sampler_cache.find(key); it != sampler_cache.end()) return it->second.rid;
+    if (has_last_sampler && key == last_sampler_key) return last_sampler_rid;
+    if (auto it = sampler_cache.find(key); it != sampler_cache.end()) {
+      has_last_sampler = true;
+      last_sampler_key = key;
+      last_sampler_rid = it->second.rid;
+      return it->second.rid;
+    }
 
     MTLSamplerDescriptor* d = [MTLSamplerDescriptor new];
     d.supportArgumentBuffers = YES;
@@ -3157,6 +3702,9 @@ struct Backend::State {
     if (made) {
       const MTLResourceID rid = made.gpuResourceID;
       sampler_cache.emplace(key, SamplerEntry{made, rid});
+      has_last_sampler = true;
+      last_sampler_key = key;
+      last_sampler_rid = rid;
       return rid;
     }
     return default_sampler_id;
@@ -3366,13 +3914,18 @@ struct Backend::State {
       obj->blending_enabled = (w[18] != 0) && (w[0] != 0x00010001u) && (w[17] == 0);
       obj->writes_color = (w[18] != 0) && (w[17] == 0) && ((w[1] & 15u) != 0);
       obj->has_discard = (!w[17] && d.ps.Present()) ? HasSpirvDiscard(*d.ps.bytes) : false;
-      obj->vs_const_bytes = d.vs.Present() ? ParseSpirvMaxConstBytes(*d.vs.bytes) : 4096u;
-      obj->ps_const_bytes = (!w[17] && d.ps.Present()) ? ParseSpirvMaxConstBytes(*d.ps.bytes) : 64u;
-      static std::atomic<uint32_t> s_trim_logs{0};
-      if ((obj->vs_const_bytes < 4096u || obj->ps_const_bytes < 4096u) &&
-          s_trim_logs.fetch_add(1, std::memory_order_relaxed) < 6u) {
-        std::fprintf(stderr, "[ios_metal][TRIM] vs=%uB ps=%uB (%s / %s)\n",
-                     obj->vs_const_bytes, obj->ps_const_bytes, d.vs.key.c_str(), d.ps.key.c_str());
+      uint8_t vs_bail = 0, ps_bail = 0;
+      obj->vs_const_bytes = d.vs.Present() ? ParseSpirvMaxConstBytes(*d.vs.bytes, 0u, &vs_bail) : 4096u;
+      obj->ps_const_bytes = (!w[17] && d.ps.Present()) ? ParseSpirvMaxConstBytes(*d.ps.bytes, 1u, &ps_bail) : 64u;
+      static std::atomic<uint32_t> s_trim_ok_logs{0}, s_trim_bail_logs{0};
+      if ((obj->vs_const_bytes < 4096u || (!w[17] && obj->ps_const_bytes < 4096u)) &&
+          s_trim_ok_logs.fetch_add(1, std::memory_order_relaxed) < 10u) {
+        std::fprintf(stderr, "[ios_metal][TRIM] vs=%uB(b%u) ps=%uB(b%u) (%s / %s)\n",
+                     obj->vs_const_bytes, vs_bail, obj->ps_const_bytes, ps_bail, d.vs.key.c_str(), d.ps.key.c_str());
+      } else if ((vs_bail != 0u || (!w[17] && ps_bail != 0u)) &&
+                 s_trim_bail_logs.fetch_add(1, std::memory_order_relaxed) < 4u) {
+        std::fprintf(stderr, "[ios_metal][TRIM-BAIL] vs=%uB(b%u) ps=%uB(b%u) (%s / %s)\n",
+                     obj->vs_const_bytes, vs_bail, obj->ps_const_bytes, ps_bail, d.vs.key.c_str(), d.ps.key.c_str());
       }
       obj->samples = std::max(1u, w[8]);
       out = std::move(obj);
@@ -3857,9 +4410,14 @@ struct Backend::State {
               t.owned_texture = surf.texture;
               t.owned_gpu_id = surf.gpu_id;
               t.owned_has_pfv = true;
+              t.texture = surf.texture;
+              t.gpu_id = surf.gpu_id;
+              t.has_pfv = true;
               t.alias_surface_key = 0;
+              t.last_use = std::max(t.last_use, surf.last_use);
               transferred_to_alias = true;
             } else {
+              RetireTextureViews(t);
               t.texture = nil;
               t.alias_surface_key = 0;
               t.content_defined = false;
@@ -3867,6 +4425,7 @@ struct Backend::State {
           }
           surf.alias_count = 0;
         }
+        surf.cow_misses = 0;
         if (!transferred_to_alias && surf.texture) {
           Surface old_s;
           old_s.texture = surf.texture;
@@ -3886,6 +4445,13 @@ struct Backend::State {
         ++resized;
         if (!is_depth && surf.guest.width == 1280u) { sample_w = new_w; sample_h = new_h; }
       }
+      const uint64_t drs_completed = completion->Completed();
+      std::erase_if(free_rt_pool, [&](const FreeRtEntry& e) {
+        if (e.w < 640u || e.last_use > drs_completed) return false;
+        free_rt_pool_bytes -= size_t(e.w) * e.h * 4u;
+        UntrackResidency(e.texture);
+        return true;
+      });
       active_drs_scale = target_scale;
       g_ios_active_drs_pct.store(int(std::lround(active_drs_scale * 100.0f)), std::memory_order_relaxed);
       if (resized > 0) {
@@ -4023,26 +4589,30 @@ struct Backend::State {
     }
     last_present_ns = now_ns;
 
-    // Pure non-3D menu/loading cool-down (0 3D draws for >=15 consecutive frames -> 30Hz; instant 60Hz on first 3D draw)
-    const uint32_t cur_frame_draws = frame_draws_count;
-    frame_draws_count = 0;
-    if (cur_frame_draws == 0u) {
-      if (zero_draw_streak < 100u) ++zero_draw_streak;
-      if (zero_draw_streak == 15u && pacing_target_hz != 30) {
-        pacing_target_hz = 30;
-        if (@available(iOS 17.0, *)) {
-          if (display_link_host) [(NarutoMetalDisplayLinkHost*)display_link_host setTargetHz:30];
+    // One-shot 1-frame RP_AUDIT dump during heavy Konoha gameplay (>=1500 draws)
+    if (rp_audit_active) {
+      rp_audit_active = false;
+      rp_audit_done = true;
+      std::string line;
+      line.reserve(2048);
+      for (size_t i = 0; i < rp_audit_log.size(); ++i) {
+        if (!line.empty()) line += ' ';
+        line += rp_audit_log[i];
+        if (line.size() >= 700 || i + 1 == rp_audit_log.size()) {
+          std::fprintf(stderr, "[ios_metal][RP_AUDIT] %s\n", line.c_str());
+          line.clear();
         }
       }
-    } else {
-      zero_draw_streak = 0;
-      if (pacing_target_hz == 30) {
-        pacing_target_hz = 60;
-        if (@available(iOS 17.0, *)) {
-          if (display_link_host) [(NarutoMetalDisplayLinkHost*)display_link_host setTargetHz:60];
-        }
-      }
+      rp_audit_log.clear();
+      rp_audit_log.shrink_to_fit();
+    } else if (rp_audit_enabled && !rp_audit_done && presents >= 240 && frame_draws_count >= 1500u) {
+      rp_audit_active = true;
+      rp_audit_log.clear();
+      rp_audit_log.reserve(160);
     }
+
+    // v23.13: Strictly fixed 60 Hz (no 30Hz/48Hz/120Hz switching)
+    frame_draws_count = 0;
 
     // v21.0 Fast GPU-load EMA (15-frame window) -> catches A19 clock drops immediately even if thermalState==0
     ++pace_frames;
@@ -4122,37 +4692,7 @@ struct Backend::State {
       ApplyDrsScaleIfNeeded(float(drs_mode) * 0.01f);
     }
 
-    // Optional opt-in 48Hz fallback (OFF by default in v21.0 FINAL -> Hard 60Hz!)
-    if (use_adaptive_48hz && zero_draw_streak == 0u && ema_gpu_ms > 0.1) {
-      const bool drs_at_floor = (drs_mode != 1) || (active_drs_scale <= 0.70f);
-      if (pacing_target_hz == 60) {
-        if (drs_at_floor && ema_gpu_ms > 16.2) {
-          if (over_budget_since_ns == 0) over_budget_since_ns = now_ns;
-          if (now_ns - over_budget_since_ns >= 1800000000ULL) {
-            pacing_target_hz = 48;
-            over_budget_since_ns = under_budget_since_ns = 0;
-            if (@available(iOS 17.0, *)) {
-              if (display_link_host) [(NarutoMetalDisplayLinkHost*)display_link_host setTargetHz:48];
-            }
-          }
-        } else {
-          over_budget_since_ns = 0;
-        }
-      } else if (pacing_target_hz == 48) {
-        if (ema_gpu_ms < 13.2) {
-          if (under_budget_since_ns == 0) under_budget_since_ns = now_ns;
-          if (now_ns - under_budget_since_ns >= 3500000000ULL) {
-            pacing_target_hz = 60;
-            under_budget_since_ns = over_budget_since_ns = 0;
-            if (@available(iOS 17.0, *)) {
-              if (display_link_host) [(NarutoMetalDisplayLinkHost*)display_link_host setTargetHz:60];
-            }
-          }
-        } else {
-          under_budget_since_ns = 0;
-        }
-      }
-    }
+    // v23.13: 48Hz fallback removed completely — hard fixed 60 Hz
 
     if (prof_win_start_ns == 0) {
       prof_win_start_ns = now_ns;
@@ -4211,13 +4751,13 @@ struct Backend::State {
       const unsigned long long avail_mb = static_cast<unsigned long long>(os_proc_available_memory() >> 20);
       std::fprintf(stderr,
                    "[ios_mtl_prof] fps=%.1f (p95=%.1fms m16=%.0f%% gpu=%.1fms hz=%d drs=%.2f tier=%d cpu=%.0f%%(%s) mem=%lluMB) | "
-                   "rp=%.1f draws=%.0f(dead=%.0f) res=%.1f(in=%.1f,fp16=%.1f,lazy=%.1f,cow=%.1f) clr=%.1f kick=%.1f | "
+                   "rp=%.1f draws=%.0f(dead=%.0f) res=%.1f(in=%.1f,lazy=%.1f,swap=%.1f,cow=%.1f) clr=%.1f kick=%.1f | "
                    "texUp=%.1f(dedup=%.1f,priv=%.1f,hMB=%.2f) bufUp=%.1f cKB=%.0f | "
                    "prn=%.1f/%.1f stSkip=%.1f reord=%.0f disc=%.1f | cSkip=vs%.0f/ps%.0f/sh%.0f zc=%.0f%% | "
                    "psoNew=%u up=%s(t=%d) wide=%d lat=%d\n",
                    fps, p95_ms, miss16_pct, gpu_ms, pacing_target_hz, active_drs_scale, eff_tier, cpu_pct, top_thr, avail_mb,
                    prof_rp * inv, prof_draws * inv, prof_dead_draws * inv, prof_resolves * inv, prof_inline_res * inv,
-                   prof_fp16_res * inv, prof_lazy_res * inv, prof_cow_mat * inv, prof_clears * inv, prof_kicks * inv,
+                   prof_lazy_res * inv, prof_swap_res * inv, prof_cow_mat * inv, prof_clears * inv, prof_kicks * inv,
                    prof_tex_up * inv, prof_tex_dedup * inv, prof_priv_tex * inv, (double(prof_hash_bytes) / 1048576.0) * inv,
                    prof_buf_up * inv, (double(prof_const_bytes) / 1024.0) * inv,
                    prof_pruned_d * inv, prof_pruned_c * inv, prof_sten_skip * inv, prof_reordered * inv, prof_discard * inv,
@@ -4240,7 +4780,7 @@ struct Backend::State {
     prof_tex_up = prof_buf_up = prof_kept_d = prof_kept_c = 0;
     prof_zc_stage = prof_fp16_res = prof_priv_tex = prof_kicks = prof_discard = 0;
     prof_afbc_promote = prof_vs_skip = prof_ps_skip = prof_sh_skip = 0;
-    prof_tex_dedup = prof_lazy_res = prof_cow_mat = prof_sh_half = prof_sh_half_draws = 0;
+    prof_tex_dedup = prof_lazy_res = prof_swap_res = prof_cow_mat = prof_sh_half = prof_sh_half_draws = 0;
     prof_pruned_d = prof_pruned_c = prof_reordered = prof_inline_res = prof_sten_skip = 0;
     prof_dead_draws = prof_miss16 = 0;
     prof_const_bytes = prof_hash_bytes = 0;
@@ -4291,8 +4831,8 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
       state_->use_private_tex = !(env_pt && env_pt[0] == '0');
       const char* env_fr = std::getenv("NARUTO_IOS_FP16_MSAA_RESOLVE");
       state_->use_fp16_msaa_resolve = !(env_fr && env_fr[0] == '0');
-      const char* env_60 = std::getenv("NARUTO_IOS_60HZ");
-      state_->use_60hz_pacing = !(env_60 && env_60[0] == '0');
+      const char* env_l60 = std::getenv("NARUTO_IOS_LOCK_60HZ");
+      state_->use_lock_60hz = !(env_l60 && env_l60[0] == '0');
       const char* env_afbc = std::getenv("NARUTO_IOS_LAZY_AFBC");
       state_->use_lazy_afbc = (env_afbc && env_afbc[0] == '1');  // OFF by default in v16
       const char* env_imp = std::getenv("NARUTO_IOS_IMP_CACHE");
@@ -4301,6 +4841,10 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
       state_->use_tex_dedup = !(env_td && env_td[0] == '0');
       const char* env_lr = std::getenv("NARUTO_IOS_LAZY_RESOLVE");
       state_->use_lazy_resolve = !(env_lr && env_lr[0] == '0');
+      const char* env_sr = std::getenv("NARUTO_IOS_SWAP_RESOLVE");
+      state_->use_swap_resolve = !(env_sr && env_sr[0] == '0');
+      const char* env_rpa = std::getenv("NARUTO_IOS_RP_AUDIT");
+      state_->rp_audit_enabled = !(env_rpa && env_rpa[0] == '0');
       const char* env_ld = std::getenv("NARUTO_IOS_LATE_DRAWABLE");
       state_->use_late_drawable = !(env_ld && env_ld[0] == '0');
       const char* env_tm = std::getenv("NARUTO_IOS_THERMAL_MIP");
@@ -4319,8 +4863,6 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
       state_->use_opaque_first = !(env_of && env_of[0] == '0');
       const char* env_dl = std::getenv("NARUTO_IOS_DISPLAYLINK");
       state_->use_displaylink = (env_dl && env_dl[0] == '1');
-      const char* env_a48 = std::getenv("NARUTO_IOS_ADAPTIVE_48HZ");
-      state_->use_adaptive_48hz = (env_a48 && env_a48[0] == '1');  // v21 FINAL: Hard 60Hz default!
       const char* env_tc = std::getenv("NARUTO_IOS_TRIM_CONST");
       state_->use_trim_const = !(env_tc && env_tc[0] == '0');
       const char* env_cd = std::getenv("NARUTO_IOS_CULL_DEAD_DRAWS");
@@ -4534,14 +5076,16 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
 #else
     constexpr int kPgoGenActive = 0;
 #endif
-    std::fprintf(stderr, "[ios_metal] Native Metal 3 v23.10 SHADOW-FIX A19-MAX-CPU+GPU (BIAS-24+SH1.0+SH-STRICT-PS+FP16-SAFE) READY on %s (msaa=%u(cap=%u), shScale=%.2f, bias=%.2f, slope=%.2f, dClamp=%d, bc=%d, rset=%d, drs=%d(%.2f), maxAf=%.0f, defPass=%d, inMsaa=%d, opaqueFirst=%d, dispLink=%d, adapt48=%d, shHalf=%d, auxScale=%d, texDedup=%d, lazyRes=%d, lateDraw=%d, thermMip=%d, pgoGen=%d)\n",
+    std::fprintf(stderr, "[ios_metal] Native Metal 3 v23.15 FINAL-AUDIT+FIXED60HZ A19-MAX-CPU+GPU (BATCH-RSET+SWAP-RES+TRIM16+KICK500x3+LOCK60HZ+ICACHE) READY on %s (msaa=%u(cap=%u), shScale=%.2f, bias=%.2f, slope=%.2f, dClamp=%d, bc=%d, rset=%d, swapRes=%d, kick=%u, lock60=%d, drs=%d(%.2f), maxAf=%.0f, defPass=%d, inMsaa=%d, opaqueFirst=%d, dispLink=%d, shHalf=%d, auxScale=%d, texDedup=%d, lazyRes=%d, lateDraw=%d, thermMip=%d, pgoGen=%d)\n",
                  dev_name.c_str(), state_->render_mode.msaa_samples, state_->eff_msaa_cap, state_->shadow_rt_scale,
                  state_->depth_bias_scale, state_->depth_slope_scale, state_->depth_clamp_mode,
-                 state_->supports_bc ? 1 : 0, has_rset, state_->drs_mode, state_->active_drs_scale,
+                 state_->supports_bc ? 1 : 0, has_rset, state_->use_swap_resolve ? 1 : 0,
+                 state_->midframe_kick_draws, state_->use_lock_60hz ? 1 : 0,
+                 state_->drs_mode, state_->active_drs_scale,
                  state_->max_af_base, state_->use_deferred_pass ? 1 : 0,
                  state_->use_inline_msaa_resolve ? 1 : 0,
                  state_->use_opaque_first ? 1 : 0, state_->use_displaylink ? 1 : 0,
-                 state_->use_adaptive_48hz ? 1 : 0, state_->use_shadow_halfrate,
+                 state_->use_shadow_halfrate,
                  state_->use_aux_rt_scale ? 1 : 0, state_->use_tex_dedup ? 1 : 0,
                  state_->use_lazy_resolve ? 1 : 0, state_->use_late_drawable ? 1 : 0,
                  state_->use_thermal_mip ? 1 : 0, kPgoGenActive);
@@ -4598,6 +5142,7 @@ bool Backend::Shutdown(std::string& evidence) {
   state_->rp_aux = nil;
   state_->gamma_ramp_buf = nil;
   state_->static_fallback_arg_buf = nil;
+  state_->ClearRtPool();
   state_->retired_surfaces.clear();
   state_->retired_textures.clear();
   state_->retired_sampled.clear();
@@ -4609,6 +5154,10 @@ bool Backend::Shutdown(std::string& evidence) {
   state_->buffers.clear();
   state_->ui_textures.clear();
   state_->pipelines.clear();
+  state_->last_pso_key = 0;
+  state_->last_pso_ptr = nullptr;
+  state_->has_last_sampler = false;
+  state_->has_borrowed_stage = false;
   state_->pipeline_set.Clear();
   for (unsigned i = 0; i < 3; ++i) {
     state_->ui_vbuf_ring[i] = nil;
@@ -4622,6 +5171,10 @@ bool Backend::Shutdown(std::string& evidence) {
   }
   state_->has_residency_set = false;
   state_->residency_dirty = false;
+  if (state_->fixed_60hz_pin) {
+    [state_->fixed_60hz_pin invalidate];
+    state_->fixed_60hz_pin = nil;
+  }
   if (@available(iOS 17.0, *)) {
     if (state_->display_link_host) {
       [(NarutoMetalDisplayLinkHost*)state_->display_link_host invalidate];
@@ -4808,13 +5361,21 @@ bool Backend::ClearSurfaces(const ClearRequest& request, uint64_t& fence, std::s
 
   const bool skip_shadow = state_->ShouldSkipShadowThisFrame();
   @autoreleasepool {
-    // CoW safety FIRST: materialize any borrowed stage or lazy resolve alias before discarding active draws!
+    // CoW safety FIRST: materialize any borrowed stage; on full 1x color clear prefer Zero-Blit RT Pool Swap!
     for (auto* surface : colors) {
       if (skip_shadow && IsSquareShadowSize(surface->desc.width, surface->desc.height)) continue;
       HostRect rect;
       if (!ClearRect(state_->render_mode.scale, request, surface->desc.width, surface->desc.height, rect)) continue;
       if (!state_->MaterializeBorrowedStage(surface->desc.key, true, false, evidence)) return false;
-      if (surface->alias_count > 0 && !state_->MaterializeAliasedResolves(surface->desc.key, false, evidence)) return false;
+      const bool is_full = (rect.left == 0 && rect.top == 0 &&
+                            rect.right == int32_t(surface->desc.width) &&
+                            rect.bottom == int32_t(surface->desc.height));
+      if (surface->alias_count > 0) {
+        if (!(is_full && state_->use_swap_resolve && surface->desc.samples == 1 &&
+              surface->alias_count == 1 && state_->TrySwapAliasedSurface(*surface))) {
+          if (!state_->MaterializeAliasedResolves(surface->desc.key, false, evidence, true)) return false;
+        }
+      }
     }
     if (state_->IsDrawPassActive()) {
       bool disc_c = false, disc_d = false, disc_s = false;
@@ -5038,8 +5599,11 @@ bool Backend::AttachWindow(const platform::NativeWindow& window, std::string& ev
   if (!s.EnsureBuiltInPipelines(evidence)) return false;
   if (@available(iOS 17.0, *)) {
     if (s.use_displaylink) {
-      s.display_link_host = [[NarutoMetalDisplayLinkHost alloc] initWithMetalLayer:layer initialHz:s.pacing_target_hz];
+      s.display_link_host = [[NarutoMetalDisplayLinkHost alloc] initWithMetalLayer:layer];
     }
+  }
+  if (s.use_lock_60hz && !s.display_link_host) {
+    s.fixed_60hz_pin = [[NarutoFixed60HzPin alloc] init];
   }
 
   std::fprintf(stderr, "[ios_metal] Attached CAMetalLayer %p (drawable=%.0fx%.0f, client=%ux%u)\n",
@@ -5057,6 +5621,10 @@ bool Backend::DetachWindow(std::string& evidence) {
     std::lock_guard lk(g_ios_toggle_mtx);
     if (g_ios_active_metal_layer == s.metal_layer) g_ios_active_metal_layer = nil;
   }
+  if (s.fixed_60hz_pin) {
+    [s.fixed_60hz_pin invalidate];
+    s.fixed_60hz_pin = nil;
+  }
   if (@available(iOS 17.0, *)) {
     if (s.display_link_host) {
       [(NarutoMetalDisplayLinkHost*)s.display_link_host invalidate];
@@ -5066,6 +5634,7 @@ bool Backend::DetachWindow(std::string& evidence) {
   s.metal_layer = nil;
   s.window = {};
   s.stages = {};
+  s.has_borrowed_stage = false;
   s.fx_scaler = nil;
   s.fx_input = nil;
   s.fx_output = nil;
@@ -5121,6 +5690,7 @@ bool Backend::Reconfigure(const RenderMode& requested, const PresentMode& presen
   if (!s.MaterializeBorrowedStage(0, false, true, evidence)) return false;
   if (!s.MaterializeAliasedResolves(0, true, evidence)) return false;
   if (!WaitIdle(evidence)) return false;
+  s.ClearRtPool();
 
   const auto old_render = s.render_mode;
   decltype(s.surfaces) old_surfaces;
@@ -5210,6 +5780,7 @@ bool Backend::StageFront(uint32_t key, uint32_t& slot, std::string& evidence) {
     stage.source_key = stage_src_is_surf ? stage_src_key : key;
     stage.source_is_surface = stage_src_is_surf || (surf_to_flush != nullptr);
     stage.is_borrowed = true;
+    s.has_borrowed_stage = true;
     ++s.prof_zc_stage;
   } else {
     @autoreleasepool {
@@ -5227,6 +5798,7 @@ bool Backend::StageFront(uint32_t key, uint32_t& slot, std::string& evidence) {
       stage.borrowed_tex = nil;
       stage.is_borrowed = false;
       stage.source_key = 0;
+      s.RefreshHasBorrowedStage();
       stage.source_is_surface = false;
 
       id<MTLBlitCommandEncoder> blit = s.BlitEncoder();
@@ -5268,6 +5840,7 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
     stage.presented = true;
     stage.borrowed_tex = nil;
     stage.is_borrowed = false;
+    s.RefreshHasBorrowedStage();
     evidence = fmt::format("{{\"presented\":false,\"skipped\":\"{}\"}}", why);
     return true;
   };
@@ -5315,13 +5888,10 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
         return skipped("gpu-paused");
       }
       id<CAMetalDrawable> drawable = nil;
-      bool from_display_link = false;
       const bool using_dl = (s.use_displaylink && s.display_link_host != nil);
       if (@available(iOS 17.0, *)) {
         if (using_dl) {
-          const int dl_timeout_ms = (s.pacing_target_hz == 30) ? 75 : 55;
-          drawable = [(NarutoMetalDisplayLinkHost*)s.display_link_host acquireDrawableWithTimeoutMs:dl_timeout_ms];
-          if (drawable) from_display_link = true;
+          drawable = [(NarutoMetalDisplayLinkHost*)s.display_link_host acquireDrawableWithTimeoutMs:55];
         }
       }
       // iOS 27+ throws CAMetalLayerInvalidOperation if -nextDrawable is called while CAMetalDisplayLink is attached.
@@ -5518,14 +6088,8 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
       [enc_cap endEncoding];
     }
 
-    if (from_display_link) {
-      [cb presentDrawable:drawable];
-    } else if (s.use_60hz_pacing) {
-      const CFTimeInterval min_dur = (s.pacing_target_hz == 30) ? 0.0290 : (s.pacing_target_hz == 48) ? 0.0168 : 0.0125;
-      [cb presentDrawable:drawable afterMinimumDuration:min_dur];
-    } else {
-      [cb presentDrawable:drawable];
-    }
+    // v23.13: Clean presentDrawable (fixed 60 Hz via CADisplayLink pin, zero afterMinimumDuration 48 FPS trap!)
+    [cb presentDrawable:drawable];
     if (s.shadow_seen_this_frame) {
       if (s.shadow_warm_frames < 10u) ++s.shadow_warm_frames;
       s.shadow_seen_this_frame = false;
@@ -5543,6 +6107,7 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
     stage.presented = true;
     stage.borrowed_tex = nil;
     stage.is_borrowed = false;
+    s.RefreshHasBorrowedStage();
     if (++s.presents == 1) {
       std::fprintf(stderr, "[ios_metal] First frame presented (%ux%u, stage=%ux%u, ui=%d, fx=%d, wide=%d, gammaIdent=%d)\n",
                    dw, dh, stage.width, stage.height, ui ? 1 : 0, use_fx ? 1 : 0, wide_mode, s.gamma_is_identity ? 1 : 0);
@@ -5729,10 +6294,10 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
       }
     }
 
-    // v16 Lazy CoW Resolve for 1x color full-surface copies (skips blit unless source is later mutated!)
+    // v23.14 Zero-Blit Lazy CoW Resolve (including 256x256/128x128 shadow RTs when use_swap_resolve=1!)
     bool did_lazy_alias = false;
-    if (s.use_lazy_resolve && source.cow_misses < 2u && !depth && source.desc.samples == 1 && !request.has_rect &&
-        !IsSquareShadowSize(host.dest_width, host.dest_height) &&
+    if (s.use_lazy_resolve && source.cow_misses < 4u && !depth && source.desc.samples == 1 && !request.has_rect &&
+        (s.use_swap_resolve || !IsSquareShadowSize(host.dest_width, host.dest_height)) &&
         host.dest_x == 0 && host.dest_y == 0 && same_size_req) {
       const auto copies = ResolveCopies(s.render_mode.scale, box, 0, 0);
       if (copies.size() == 1 && copies[0].dest_x == 0 && copies[0].dest_y == 0 &&
@@ -5741,6 +6306,14 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
           copies[0].source.bottom == int32_t(source.desc.height)) {
         if (s.IsDrawPassActive() && s.batch.draw_color_surf == &source) s.EndDrawPass();
         s.DetachTextureAlias(dest);
+        s.RetireTextureViews(dest);
+        if (s.use_swap_resolve && dest.owned_texture) {
+          s.ReturnOrRetireOwnedTexture(dest.owned_texture, dest.owned_gpu_id,
+                                       dest.owned_has_pfv, dest.depth, dest.last_use);
+          dest.owned_texture = nil;
+          dest.owned_gpu_id = {};
+          dest.owned_has_pfv = true;
+        }
         dest.texture = source.texture;
         dest.gpu_id = source.gpu_id;
         dest.has_pfv = true;
@@ -5755,6 +6328,10 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
         ++s.prof_lazy_res;
         did_lazy_alias = true;
       }
+    }
+    if (__builtin_expect(s.rp_audit_active, 0) && s.rp_audit_log.size() < 160u) {
+      s.rp_audit_log.push_back(fmt::format("RES({}x{},d={},s={},lazy={})",
+          host.dest_width, host.dest_height, depth ? 1 : 0, source.desc.samples, did_lazy_alias ? 1 : 0));
     }
 
     if (!did_lazy_alias) {
@@ -5892,11 +6469,13 @@ bool Backend::ResolveSurface(const ResolveRequest& request, uint64_t& fence, std
     fence = s.batch.sequence;
     ++s.batch.operations;
     ++s.operations;
-    if (s.midframe_kick_draws > 0 && s.frame_kicks < 2u &&
-        s.batch.draws_in_batch >= s.midframe_kick_draws && s.batches_in_flight.size() < 2) {
-      if (!s.CloseBatch(reason)) return MetalError(evidence, reason);
-      ++s.frame_kicks;
-      ++s.prof_kicks;
+    if (s.midframe_kick_draws > 0 && s.frame_kicks < 3u && s.batch.draws_in_batch >= s.midframe_kick_draws) {
+      s.Reclaim(s.completion->Completed());
+      if (s.batches_in_flight.size() < 6u) {
+        if (!s.CloseBatch(reason)) return MetalError(evidence, reason);
+        ++s.frame_kicks;
+        ++s.prof_kicks;
+      }
     }
     evidence = fmt::format("{{\"resolved\":true,\"fence\":{},\"source\":{},\"dest\":{}}}",
                            fence, request.source_key, request.dest_key);
@@ -6183,6 +6762,7 @@ bool Backend::UploadSampled(const DrawTexture& t, std::string& evidence) {
       entry.version = t.version;
       entry.content_hash = new_hash;
       entry.last_use = s.batch.sequence;
+      entry.written_seq = s.batch.sequence;
       ++s.prof_priv_tex;
     } else {
       for (uint32_t i = 0; i < subresources; ++i) {
@@ -6394,16 +6974,24 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
 
   State::Surface *color = nullptr, *depth = nullptr;
   if (!r.depth_only || r.color_key) {
-    auto it = s.surfaces.find(r.color_key);
-    if (it == s.surfaces.end() || it->second.desc.format != SurfaceFormat::Color8888)
-      return MetalError(evidence, "native-draw-color-surface-unknown");
-    color = &it->second;
+    if (s.batch.draw_color_surf && s.batch.draw_color_surf->desc.key == r.color_key) {
+      color = s.batch.draw_color_surf;
+    } else {
+      auto it = s.surfaces.find(r.color_key);
+      if (it == s.surfaces.end() || it->second.desc.format != SurfaceFormat::Color8888)
+        return MetalError(evidence, "native-draw-color-surface-unknown");
+      color = &it->second;
+    }
   }
   if (r.depth_enable || r.stencil_enable) {
-    auto it = s.surfaces.find(r.depth_key);
-    if (it == s.surfaces.end() || it->second.desc.format != SurfaceFormat::DepthStencil)
-      return MetalError(evidence, "native-draw-depth-surface");
-    depth = &it->second;
+    if (s.batch.draw_depth_surf && s.batch.draw_depth_surf->desc.key == r.depth_key) {
+      depth = s.batch.draw_depth_surf;
+    } else {
+      auto it = s.surfaces.find(r.depth_key);
+      if (it == s.surfaces.end() || it->second.desc.format != SurfaceFormat::DepthStencil)
+        return MetalError(evidence, "native-draw-depth-surface");
+      depth = &it->second;
+    }
     if (color && (depth->desc.samples != color->desc.samples || depth->desc.width < color->desc.width ||
                   depth->desc.height < color->desc.height || depth->tex_w < color->tex_w ||
                   depth->tex_h < color->tex_h))
@@ -6438,14 +7026,12 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
   const auto& target = color ? *color : *depth;
   // v18 30Hz Shadow Amortization: skip shadow-map geometry draws on odd frames (Fair+)
   if (s.ShouldSkipShadowThisFrame() && IsSquareShadowSize(target.desc.width, target.desc.height)) {
-    uint8_t vs_qm = 0, ps_qm = 0;
-    if (!ApplyDrawConstants(r.vs_constants, r.vs_constants_delta, s.vs_block, vs_qm) ||
-        !ApplyDrawConstants(r.ps_constants, r.ps_constants_delta, s.ps_block, ps_qm))
+    uint16_t vs_cm = 0, ps_cm = 0;
+    if (!ApplyDrawConstants(r.vs_constants, r.vs_constants_delta, s.vs_block, vs_cm) ||
+        !ApplyDrawConstants(r.ps_constants, r.ps_constants_delta, s.ps_block, ps_cm))
       return MetalError(evidence, "native-draw-constants");
-    for (unsigned q = 0; q < 4; ++q) {
-      if (vs_qm & (1u << q)) ++s.vs_quad_gen[q];
-      if (ps_qm & (1u << q)) ++s.ps_quad_gen[q];
-    }
+    for (uint32_t m = vs_cm; m; m &= m - 1) ++s.vs_chunk_gen[std::countr_zero(m)];
+    for (uint32_t m = ps_cm; m; m &= m - 1) ++s.ps_chunk_gen[std::countr_zero(m)];
     for (const auto& t : r.textures) {
       if (!t.resolved && !t.data.empty()) {
         if (!UploadSampled(t, evidence)) return false;
@@ -6470,14 +7056,18 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
                      prefetched->depth == (depth != nullptr) && prefetched->color == (color != nullptr);
   if (!keyed && !words()) return MetalError(evidence, "native-draw-topology-uncovered");
   const uint64_t key = keyed ? prefetched->key : MetalPipelineKey(r.vs, r.ps, layout_id, state_words);
-  auto& pipeline = s.pipelines[key];
-  const bool created = !pipeline;
+  MetalPipelineObj* p = nullptr;
+  bool created = false;
   bool skip_draw = false;
-  if (!pipeline) {
-    if (keyed && !words()) {
-      s.pipelines.erase(key);
-      return MetalError(evidence, "native-draw-topology-uncovered");
-    }
+  if (key == s.last_pso_key && s.last_pso_ptr) {
+    p = s.last_pso_ptr;
+  } else if (auto pit = s.pipelines.find(key); pit != s.pipelines.end() && pit->second) {
+    p = static_cast<MetalPipelineObj*>(pit->second.get());
+    s.last_pso_key = key;
+    s.last_pso_ptr = p;
+  } else {
+    created = true;
+    if (keyed && !words()) return MetalError(evidence, "native-draw-topology-uncovered");
     const PipelineDesc desc{r.vs, r.ps, r.elements, layout_id, state_words};
     const uint64_t triple = TripleKey(r.vs.key, r.ps.key, layout_id);
     auto policy = r.pipeline_take;
@@ -6486,37 +7076,33 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
     auto take = s.pipeline_set.Take(key, triple, policy);
     skip_draw = take.skip;
     if (take.post) s.pipeline_set.Post(key, PipelineDesc(desc), false, false);
-    pipeline = std::move(take.pipeline);
-    s.pipeline_origins[key] = take.origin ? take.origin : "created";
-    if (skip_draw) {
-      s.pipelines.erase(key);
-      s.pipeline_origins.erase(key);
-    } else if (!pipeline) {
-      const auto t0 = std::chrono::steady_clock::now();
-      const auto res = s.MakeGraphicsPipeline(desc, pipeline);
-      if (!res.ok) {
-        s.pipelines.erase(key);
-        return MetalError(evidence, res.reason, res.code);
-      }
-      const auto us = uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::steady_clock::now() - t0).count());
-      s.pipeline_create_us[key] = us;
-      s.pipeline_origins[key] = s.pipeline_set.NoteCreated(take, triple, us);
-    }
+    PipelineSet::Pipeline made = std::move(take.pipeline);
     if (!skip_draw) {
+      s.pipeline_origins[key] = take.origin ? take.origin : "created";
+      if (!made) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto res = s.MakeGraphicsPipeline(desc, made);
+        if (!res.ok) return MetalError(evidence, res.reason, res.code);
+        const auto us = uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+        s.pipeline_create_us[key] = us;
+        s.pipeline_origins[key] = s.pipeline_set.NoteCreated(take, triple, us);
+      }
       s.pipeline_worlds[key] = WorldKey();
       s.pipeline_descs.emplace(key, desc);
+      p = static_cast<MetalPipelineObj*>(made.get());
+      s.pipelines[key] = std::move(made);
+      s.last_pso_key = key;
+      s.last_pso_ptr = p;
     }
   }
 
-  uint8_t vs_qm = 0, ps_qm = 0;
-  if (!ApplyDrawConstants(r.vs_constants, r.vs_constants_delta, s.vs_block, vs_qm) ||
-      !ApplyDrawConstants(r.ps_constants, r.ps_constants_delta, s.ps_block, ps_qm))
+  uint16_t vs_cm = 0, ps_cm = 0;
+  if (!ApplyDrawConstants(r.vs_constants, r.vs_constants_delta, s.vs_block, vs_cm) ||
+      !ApplyDrawConstants(r.ps_constants, r.ps_constants_delta, s.ps_block, ps_cm))
     return MetalError(evidence, "native-draw-constants");
-  for (unsigned q = 0; q < 4; ++q) {
-    if (vs_qm & (1u << q)) ++s.vs_quad_gen[q];
-    if (ps_qm & (1u << q)) ++s.ps_quad_gen[q];
-  }
+  for (uint32_t m = vs_cm; m; m &= m - 1) ++s.vs_chunk_gen[std::countr_zero(m)];
+  for (uint32_t m = ps_cm; m; m &= m - 1) ++s.ps_chunk_gen[std::countr_zero(m)];
 
   // Upload any inline textures (UMA Shared: never breaks active render pass!)
   for (const auto& t : r.textures) {
@@ -6525,7 +7111,6 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
     }
   }
   if (skip_draw) return true;
-  auto* p = static_cast<MetalPipelineObj*>(pipeline.get());
   if (s.use_cull_dead_draws && p && !p->writes_color && !p->depth_write && !p->stencil_enable) {
     ++s.prof_dead_draws;
     fence = s.batch_open ? s.batch.sequence : (s.next_sequence - 1);
@@ -6535,10 +7120,10 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
   }
 
   if (color && !s.MaterializeBorrowedStage(color->desc.key, true, false, evidence)) return false;
-  if (color && color->alias_count > 0 && !s.MaterializeAliasedResolves(color->desc.key, false, evidence)) return false;
+  if (color && color->alias_count > 0 && !s.MaterializeAliasedResolves(color->desc.key, false, evidence, true)) return false;
   const char* reason = nullptr;
-  if (s.batch_open && s.midframe_kick_draws > 0 && s.frame_kicks < 2u &&
-      s.batch.draws_in_batch >= s.midframe_kick_draws && s.batches_in_flight.size() < 2) {
+  if (s.batch_open && s.midframe_kick_draws > 0 && s.frame_kicks < 3u &&
+      s.batch.draws_in_batch >= s.midframe_kick_draws) {
     const void* next_cptr = color ? (__bridge const void*)color->texture : nullptr;
     const void* next_dptr = depth ? (__bridge const void*)depth->texture : nullptr;
     const bool will_switch = !s.IsDrawPassActive() ||
@@ -6546,9 +7131,12 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
         (color && color->pending_clear_color) ||
         (depth && (depth->pending_clear_depth || depth->pending_clear_stencil));
     if (will_switch) {
-      if (!s.CloseBatch(reason)) return MetalError(evidence, reason);
-      ++s.frame_kicks;
-      ++s.prof_kicks;
+      s.Reclaim(s.completion->Completed());
+      if (s.batches_in_flight.size() < 6u) {
+        if (!s.CloseBatch(reason)) return MetalError(evidence, reason);
+        ++s.frame_kicks;
+        ++s.prof_kicks;
+      }
     }
   }
   if (!s.OpenBatch(reason)) return MetalError(evidence, reason);
@@ -6592,8 +7180,10 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
         __unsafe_unretained id<MTLTexture> view = nil;
         MTLResourceID view_rid{};
         bool view_created = false;
+        bool needs_hazard_track = !use_rset;
         const bool non_ident = (t.component_mapping != kIdentityMapping);
         if (t.resolved) {
+          needs_hazard_track = true;
           auto it = s.textures.find(t.key);
           if (it == s.textures.end() || !it->second.content_defined || !it->second.texture)
             return MetalError(evidence, "native-draw-resolve-texture-undefined");
@@ -6639,6 +7229,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
             view = it->second.texture;
             view_rid = it->second.gpu_id;
           }
+          if (it->second.written_seq == s.batch.sequence) needs_hazard_track = true;
           it->second.last_use = s.batch.sequence;
         }
         if (view_created) s.TrackResidency(view);
@@ -6654,7 +7245,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
           slot_tex2d_id[slot] = view_rid;
           mask2d |= (1u << slot);
         }
-        if (!use_rset && bound_tex_count < bound_textures.size()) bound_textures[bound_tex_count++] = view;
+        if (needs_hazard_track && bound_tex_count < bound_textures.size()) bound_textures[bound_tex_count++] = view;
 
         slot_smp_id[slot] = s.GetSamplerId(t, eff_tier_now);
         maskSmp |= (1u << slot);
@@ -6673,8 +7264,13 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       for (uint32_t m = maskCube; m; m &= m - 1) arg_key.words[arg_key.count++] = slot_cube_id[std::countr_zero(m)]._impl;
       for (uint32_t m = maskSmp; m; m &= m - 1) arg_key.words[arg_key.count++] = slot_smp_id[std::countr_zero(m)]._impl;
 
-      if (auto it = s.batch.arg_groups.find(arg_key); it != s.batch.arg_groups.end()) {
+      if (s.batch.has_last_arg && arg_key == s.batch.last_arg_key) {
+        arg_slice = s.batch.last_arg_slice;
+      } else if (auto it = s.batch.arg_groups.find(arg_key); it != s.batch.arg_groups.end()) {
         arg_slice = it->second;
+        s.batch.has_last_arg = true;
+        s.batch.last_arg_key = arg_key;
+        s.batch.last_arg_slice = arg_slice;
       } else {
         const bool has_cube = (maskCube != 0);
         const size_t arg_bytes = has_cube ? 768u : 512u;
@@ -6699,27 +7295,30 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
         arg_slice.off3 = aoff + off3;
         arg_slice.has_cube = has_cube;
         s.batch.arg_groups.emplace(arg_key, arg_slice);
+        s.batch.has_last_arg = true;
+        s.batch.last_arg_key = arg_key;
+        s.batch.last_arg_slice = arg_slice;
       }
     }
 
     // Allocate constants + inline vertex/index data in one contiguous UMA slice
-    // v23.0: Per-shader SPIR-V max_reg 64B-aligned trimmed copies + 4-quadrant dirty tracking!
+    // v23.12: Exact SPIR-V max_reg 64B-aligned trimmed copies + 16x256B chunk dirty tracking!
     auto align64 = [](size_t n) { return (n + 63) & ~size_t(63); };
     const uint16_t vs_req = s.use_trim_const ? p->vs_const_bytes : uint16_t(4096u);
     const uint16_t ps_req = s.use_trim_const ? p->ps_const_bytes : uint16_t(4096u);
-    const uint32_t vs_quads = (uint32_t(vs_req) + 1023u) >> 10;
-    const uint32_t ps_quads = (uint32_t(ps_req) + 1023u) >> 10;
+    const uint32_t vs_chunks = (uint32_t(vs_req) + 255u) >> 8;
+    const uint32_t ps_chunks = (uint32_t(ps_req) + 255u) >> 8;
     bool vs_reuse = s.use_smart_const && (s.batch.vs_constants != 0) && (s.batch.vs_uploaded_bytes >= vs_req);
     if (vs_reuse) {
-      for (uint32_t q = 0; q < vs_quads; ++q) {
-        if (s.batch.vs_uploaded_quad_gen[q] != s.vs_quad_gen[q]) { vs_reuse = false; break; }
+      for (uint32_t c = 0; c < vs_chunks; ++c) {
+        if (s.batch.vs_uploaded_chunk_gen[c] != s.vs_chunk_gen[c]) { vs_reuse = false; break; }
       }
     }
     const bool need_ps = !p->depth_only;
     bool ps_reuse = !need_ps || (s.use_smart_const && (s.batch.ps_constants != 0) && (s.batch.ps_uploaded_bytes >= ps_req));
     if (need_ps && ps_reuse) {
-      for (uint32_t q = 0; q < ps_quads; ++q) {
-        if (s.batch.ps_uploaded_quad_gen[q] != s.ps_quad_gen[q]) { ps_reuse = false; break; }
+      for (uint32_t c = 0; c < ps_chunks; ++c) {
+        if (s.batch.ps_uploaded_chunk_gen[c] != s.ps_chunk_gen[c]) { ps_reuse = false; break; }
       }
     }
     const bool sh_reuse = s.use_smart_const && (s.batch.last_shared_gpu != 0) &&
@@ -6760,14 +7359,14 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
         std::memcpy(cpu + vs_at, s.vs_block.data(), vs_req);
         s.batch.vs_constants = gpu_base + vs_at;
         s.batch.vs_uploaded_bytes = vs_req;
-        for (uint32_t q = 0; q < vs_quads; ++q) s.batch.vs_uploaded_quad_gen[q] = s.vs_quad_gen[q];
+        for (uint32_t c = 0; c < vs_chunks; ++c) s.batch.vs_uploaded_chunk_gen[c] = s.vs_chunk_gen[c];
         s.prof_const_bytes += vs_req;
       }
       if (!ps_reuse) {
         std::memcpy(cpu + ps_at, s.ps_block.data(), ps_req);
         s.batch.ps_constants = gpu_base + ps_at;
         s.batch.ps_uploaded_bytes = ps_req;
-        for (uint32_t q = 0; q < ps_quads; ++q) s.batch.ps_uploaded_quad_gen[q] = s.ps_quad_gen[q];
+        for (uint32_t c = 0; c < ps_chunks; ++c) s.batch.ps_uploaded_chunk_gen[c] = s.ps_chunk_gen[c];
         s.prof_const_bytes += ps_req;
       }
       if (!sh_reuse) {
@@ -6891,11 +7490,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
         if (clear_s) { s.batch.rec_clear_stencil = depth->clear_stencil_val; depth->pending_clear_stencil = false; }
       }
       if (sw > 0 && sh > 0) {
-        if (!use_rset && bound_tex_count > 0) {
-          rd.tex_start = uint32_t(s.batch.rec_textures.size());
-          rd.tex_count = bound_tex_count;
-          for (uint32_t ti = 0; ti < bound_tex_count; ++ti) s.batch.rec_textures.push_back(bound_textures[ti]);
-        }
+        for (uint32_t ti = 0; ti < bound_tex_count; ++ti) s.AddRecResource(bound_textures[ti]);
         for (uint32_t ri = 0; ri < draw_resolved_count; ++ri) {
           const uint32_t rk = draw_resolved_keys[ri];
           if (std::find(s.batch.rec_sampled_resolve_keys.begin(),
@@ -6970,8 +7565,8 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       }
       if (!use_rset) {
         for (const auto& up : s.batch.pages) s.UseResourceInPass(up.buffer, MTLResourceUsageRead);
-        for (uint32_t ti = 0; ti < bound_tex_count; ++ti) s.UseResourceInPass(bound_textures[ti], MTLResourceUsageRead);
       }
+      for (uint32_t ti = 0; ti < bound_tex_count; ++ti) s.UseResourceInPass(bound_textures[ti], MTLResourceUsageRead);
       if (sw > 0 && sh > 0) {
         s.EncodeOneDraw(s.batch.render_enc, rd, s.use_imp_cache && s.enc_imp.ready);
       }
