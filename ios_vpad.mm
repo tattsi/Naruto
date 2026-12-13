@@ -662,6 +662,11 @@ static bool g_sdlVirtReady = false;
 
 static bool vpadRumbleCbBool(void* userdata, Uint16 lowFreq, Uint16 highFreq) {
     (void)userdata;
+    static std::atomic<uint32_t> g_lastRumblePair{0};
+    const uint32_t pair = (uint32_t(lowFreq) << 16) | uint32_t(highFreq);
+    if (pair == g_lastRumblePair.exchange(pair, std::memory_order_relaxed)) {
+        return true;
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NarutoGameRumbleBridge shared] applyRumbleLow:lowFreq high:highFreq];
     });
@@ -1238,7 +1243,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         self.exclusiveTouch = NO;
         self.layer.shadowOpacity = 0.0f;
         self.layer.shadowRadius = 0.0f;
-        self.layer.masksToBounds = YES;
+        self.layer.masksToBounds = NO;  // v21.0: avoids CoreAnimation offscreen clipping pass on buttons
 
         _innerRim = [CALayer layer];
         _innerRim.backgroundColor = [UIColor clearColor].CGColor;
@@ -1583,10 +1588,13 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         self.bounds.size.width * 0.5 + nx * radius,
         self.bounds.size.height * 0.5 + ny * radius
     );
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    _knobLayer.position = knobPt;
-    [CATransaction commit];
+    CGPoint prevPos = _knobLayer.position;
+    if (std::fabs(knobPt.x - prevPos.x) >= 0.5 || std::fabs(knobPt.y - prevPos.y) >= 0.5) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _knobLayer.position = knobPt;
+        [CATransaction commit];
+    }
 
     float dz = 0.07f;
     {
@@ -1996,6 +2004,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 @property (nonatomic, strong) UIButton* camSwipeBtn;
 @property (nonatomic, strong) UIButton* hapticBtn;
 @property (nonatomic, strong) UIButton* metalFxBtn;
+@property (nonatomic, strong) UIButton* drsBtn;
 @property (nonatomic, strong) UIButton* fpsMeterBtn;
 @property (nonatomic, strong) UIButton* metalHudBtn;
 @property (nonatomic, strong) UISlider* scaleSlider;
@@ -2056,6 +2065,11 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         [nc addObserver:self selector:@selector(onAppBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
         [nc addObserver:self selector:@selector(onAppResignOrBackground:) name:UIApplicationWillResignActiveNotification object:nil];
         [nc addObserver:self selector:@selector(onAppResignOrBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+        if (@available(iOS 13.0, *)) {
+            [nc addObserver:self selector:@selector(onAppResignOrBackground:) name:UISceneWillDeactivateNotification object:nil];
+            [nc addObserver:self selector:@selector(onAppResignOrBackground:) name:UISceneDidEnterBackgroundNotification object:nil];
+            [nc addObserver:self selector:@selector(onAppBecomeActive:) name:UISceneDidActivateNotification object:nil];
+        }
         [nc addObserver:self selector:@selector(onExternalTogglesChanged:) name:@"NarutoIosTogglesDidChangeNotification" object:nil];
     }
     return self;
@@ -2236,18 +2250,20 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     UIButton* saveBtn = [self makePill:@"Save & Exit" frame:CGRectMake(496, 74, 116, 28)
                                  color:[UIColor greenColor] action:@selector(onSaveAndExit) compact:NO];
 
-    // Divider + Row 4 (y = 114): Live A19 MetalFX, FPS Meter & Apple Metal HUD toggles
+    // Divider + Row 4 (y = 114): Live A19 Sharpening, DRS, FPS Meter & Apple Metal HUD toggles
     UIView* gfxDiv = [[UIView alloc] initWithFrame:CGRectMake(10, 108, 600, 1)];
     gfxDiv.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
-    UILabel* lGfx = [[UILabel alloc] initWithFrame:CGRectMake(10, 114, 70, 26)];
+    UILabel* lGfx = [[UILabel alloc] initWithFrame:CGRectMake(10, 114, 66, 26)];
     lGfx.text = @"A19 GFX:";
     lGfx.textColor = hueColor(0, 1.0);
     lGfx.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightBold];
-    self.metalFxBtn  = [self makePill:@"MetalFX: OFF"   frame:CGRectMake(84,  114, 170, 26)
+    self.metalFxBtn  = [self makePill:@"Sharp: CAS"   frame:CGRectMake(80,  114, 128, 26)
                                 color:[UIColor cyanColor] action:@selector(onToggleMetalFx) compact:NO];
-    self.fpsMeterBtn = [self makePill:@"FPS Meter: ON"  frame:CGRectMake(262, 114, 170, 26)
+    self.drsBtn      = [self makePill:@"DRS: AUTO"    frame:CGRectMake(214, 114, 126, 26)
+                                color:hueColor(1, 1.0) action:@selector(onToggleDrs) compact:NO];
+    self.fpsMeterBtn = [self makePill:@"FPS: ON"      frame:CGRectMake(346, 114, 128, 26)
                                 color:hueColor(3, 1.0) action:@selector(onToggleFpsMeter) compact:NO];
-    self.metalHudBtn = [self makePill:@"Metal HUD: OFF" frame:CGRectMake(440, 114, 172, 26)
+    self.metalHudBtn = [self makePill:@"MTL HUD: OFF" frame:CGRectMake(480, 114, 132, 26)
                                 color:hueColor(0, 1.0) action:@selector(onToggleMetalHud) compact:NO];
 
     for (UIView* sub in @[
@@ -2256,7 +2272,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         self.snapBtn, self.dynStickBtn, self.camSwipeBtn, self.hapticBtn, resetBtn,
         lSz, self.scaleSlider, lIA, self.itemAlphaSlider, lMA, self.masterAlphaSlider,
         self.auxSliderLbl, self.deadzoneSlider, saveBtn,
-        gfxDiv, lGfx, self.metalFxBtn, self.fpsMeterBtn, self.metalHudBtn
+        gfxDiv, lGfx, self.metalFxBtn, self.drsBtn, self.fpsMeterBtn, self.metalHudBtn
     ]) {
         [self.studioPanel addSubview:sub];
     }
@@ -2347,18 +2363,26 @@ void naruto_ios_pause_sdl_audio(bool pause) {
                            forState:UIControlStateNormal];
     [self.hapticBtn setTitle:(p.hapticsEnabled ? @"Vib:ON" : @"Vib:OFF") forState:UIControlStateNormal];
     const int fxMode = vpadGetLiveToggle("naruto_ios_get_metalfx_enabled", 2);
+    const int drsMode = vpadGetLiveToggle("naruto_ios_get_drs_mode", 1);
     const bool fpsOn = vpadGetLiveToggle("naruto_ios_get_fps_meter_enabled", 1) != 0;
     const bool mhudOn = vpadGetLiveToggle("naruto_ios_get_metal_hud_enabled", 0) != 0;
     UIColor* dimCol = [UIColor colorWithWhite:0.62 alpha:1.0];
-    NSString* fxTitle = (fxMode == 2) ? @"MetalFX: AUTO" : (fxMode == 1 ? @"MetalFX: ON" : @"MetalFX: OFF");
+    NSString* fxTitle = (fxMode == 2) ? @"Sharp: CAS" : (fxMode == 1 ? @"Sharp: MFX" : @"Sharp: OFF");
     UIColor* fxCol = (fxMode == 2) ? hueColor(4, 1.0) : (fxMode == 1 ? [UIColor cyanColor] : dimCol);
     [self.metalFxBtn setTitle:fxTitle forState:UIControlStateNormal];
     [self.metalFxBtn setTitleColor:fxCol forState:UIControlStateNormal];
     self.metalFxBtn.layer.borderColor = [fxCol colorWithAlphaComponent:0.78].CGColor;
-    [self.fpsMeterBtn setTitle:(fpsOn ? @"FPS Meter: ON" : @"FPS Meter: OFF") forState:UIControlStateNormal];
+    NSString* drsTitle = (drsMode == 0) ? @"DRS: 100%"
+                       : (drsMode == 1) ? @"DRS: AUTO"
+                       : [NSString stringWithFormat:@"DRS: %d%%", drsMode];
+    UIColor* drsCol = (drsMode != 0) ? hueColor(1, 1.0) : dimCol;
+    [self.drsBtn setTitle:drsTitle forState:UIControlStateNormal];
+    [self.drsBtn setTitleColor:drsCol forState:UIControlStateNormal];
+    self.drsBtn.layer.borderColor = [drsCol colorWithAlphaComponent:0.78].CGColor;
+    [self.fpsMeterBtn setTitle:(fpsOn ? @"FPS: ON" : @"FPS: OFF") forState:UIControlStateNormal];
     [self.fpsMeterBtn setTitleColor:(fpsOn ? hueColor(3, 1.0) : dimCol) forState:UIControlStateNormal];
     self.fpsMeterBtn.layer.borderColor = [(fpsOn ? hueColor(3, 1.0) : dimCol) colorWithAlphaComponent:0.78].CGColor;
-    [self.metalHudBtn setTitle:(mhudOn ? @"Metal HUD: ON" : @"Metal HUD: OFF") forState:UIControlStateNormal];
+    [self.metalHudBtn setTitle:(mhudOn ? @"MTL HUD: ON" : @"MTL HUD: OFF") forState:UIControlStateNormal];
     [self.metalHudBtn setTitleColor:(mhudOn ? hueColor(0, 1.0) : dimCol) forState:UIControlStateNormal];
     self.metalHudBtn.layer.borderColor = [(mhudOn ? hueColor(0, 1.0) : dimCol) colorWithAlphaComponent:0.78].CGColor;
 
@@ -2554,6 +2578,14 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     int cur = vpadGetLiveToggle("naruto_ios_get_metalfx_enabled", 2);
     int next = (cur == 0) ? 2 : (cur == 2 ? 1 : 0);
     vpadSetLiveToggle("naruto_ios_set_metalfx_enabled", next);
+    [[NarutoGameRumbleBridge shared] tapLight];
+    [self syncControlsToSelected];
+}
+
+- (void)onToggleDrs {
+    int cur = vpadGetLiveToggle("naruto_ios_get_drs_mode", 1);
+    int next = (cur == 1) ? 0 : (cur == 0 ? 85 : (cur == 85 ? 75 : 1));
+    vpadSetLiveToggle("naruto_ios_set_drs_mode", next);
     [[NarutoGameRumbleBridge shared] tapLight];
     [self syncControlsToSelected];
 }

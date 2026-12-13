@@ -246,6 +246,8 @@ def inject_spirv_relaxed_precision(spv_bytes: bytes, tier: str = 'full') -> tupl
     frag_depth_vars: set[int] = set()
     output_color_vars: set[int] = set()
     func_float_vars: set[int] = set()
+    local_float_ptrs: set[int] = set()
+    out_color_ptrs: set[int] = set()
 
     res_type_of: dict[int, int] = {}
     op_of: dict[int, int] = {}
@@ -291,8 +293,10 @@ def inject_spirv_relaxed_precision(spv_bytes: bytes, tier: str = 'full') -> tupl
             ty, rid, sc = words[at + 1], words[at + 2], words[at + 3]
             if sc == 3 and ty in ptr_to_float_out and rid not in builtin_vars:
                 output_color_vars.add(rid)
+                out_color_ptrs.add(rid)
             elif sc == 7 and ty in ptr_to_float_fn:
                 func_float_vars.add(rid)
+                local_float_ptrs.add(rid)
             elif sc == 1:  # Input ([[stage_in]] must stay float4 to match VS)
                 keep_fp32.add(rid)
         elif op == _OP_STORE and wc >= 3:
@@ -322,8 +326,20 @@ def inject_spirv_relaxed_precision(spv_bytes: bytes, tier: str = 'full') -> tupl
             keep_fp32.add(words[at + 2])
             keep_fp32.add(words[at + 3])
         elif op in (_OP_ACCESS_CHAIN, _OP_IN_BOUNDS_ACCESS_CHAIN) and wc >= 4:
-            keep_fp32.add(words[at + 2])
-            keep_fp32.add(words[at + 3])  # Keep base pointer consistent in FP32
+            res_id, base_id = words[at + 2], words[at + 3]
+            # Only keep non-function/non-output access chains (buffers/inputs) in FP32;
+            # XenosRecomp uses OpAccessChain on local r0..r31 vec4 registers for .x/.y/.z/.w!
+            if base_id in local_float_ptrs:
+                local_float_ptrs.add(res_id)
+                deps_of.setdefault(res_id, []).append(base_id)
+                deps_of.setdefault(base_id, []).append(res_id)
+            elif base_id in out_color_ptrs:
+                out_color_ptrs.add(res_id)
+                deps_of.setdefault(res_id, []).append(base_id)
+                deps_of.setdefault(base_id, []).append(res_id)
+            else:
+                keep_fp32.add(res_id)
+                keep_fp32.add(base_id)
             for k in range(4, wc):
                 keep_fp32.add(words[at + k])
         elif op == _OP_LOAD and wc >= 4:
@@ -331,14 +347,16 @@ def inject_spirv_relaxed_precision(spv_bytes: bytes, tier: str = 'full') -> tupl
             res_type_of[rid] = ty
             op_of[rid] = op
             deps_of.setdefault(rid, []).append(ptr)
-            if ptr not in func_float_vars:
+            if ptr not in local_float_ptrs:
                 keep_fp32.add(rid)
         elif op == _OP_EXT_INST and wc >= 5:
             ty, rid, ext_op = words[at + 1], words[at + 2], words[at + 4]
             res_type_of[rid] = ty
             op_of[rid] = op
             deps_of.setdefault(rid, []).extend(words[at + 5:at + wc])
-            if ext_op in (35, 51, 73, 74, 75, 76):  # Modf / Frexp / InterpolateAt*
+            # Keep Sqrt/InverseSqrt/Length/Distance/Normalize + Modf/Frexp/InterpolateAt* in FP32
+            # to prevent FP16 (>65504) overflow on world-space distance/fog/normal calculations!
+            if ext_op in (31, 32, 33, 34, 35, 51, 66, 67, 68, 69, 73, 74, 75):
                 keep_fp32.add(rid)
         elif op in _ARITH_PROMOTABLE_OPS and wc >= 4:
             ty, rid = words[at + 1], words[at + 2]
@@ -612,7 +630,7 @@ def compile_one_shader(task):
         if stage == 'frag' and not override_used and fp16_ps_mode != 'off' and not _STRICT_DEPTH_PS_PAT.search(msl_s):
             f4_c = msl_s.count('float4 ')
             smp_c = msl_s.count('.sample(') + msl_s.count('.read(')
-            want_full = (fp16_ps_mode == 'all') or (fp16_ps_mode == 'heavy' and f4_c >= 40 and smp_c >= 3) or (fp16_ps_mode == 'medium' and f4_c >= 24 and smp_c >= 2)
+            want_full = (fp16_ps_mode == 'all') or (fp16_ps_mode == 'heavy' and f4_c >= 40 and smp_c >= 3) or (fp16_ps_mode == 'medium' and f4_c >= 16 and smp_c >= 1)
             want_tex = (fp16_ps_mode in ('all', 'medium')) or (fp16_ps_mode == 'heavy' and f4_c >= 18 and smp_c >= 1)
 
             def _try_spirv_fp16_tier(tier_kind: str, tier_code: int):
@@ -778,8 +796,8 @@ def main():
                         help='Opt-in spirv-opt -O on fragment shaders (OFF by default to prevent shadow flicker)')
     parser.add_argument('--fast-math-ps', choices=('safe', 'strict', 'off', 'all'), default='safe',
                         help='Per-shader -ffast-math for fragment shaders: safe (all non-depth color PS), strict, off, all')
-    parser.add_argument('--fp16-ps', choices=('heavy', 'medium', 'all', 'off'), default='heavy',
-                        help='UV-safe FP16 promotion for heavy color fragment shaders (default: heavy)')
+    parser.add_argument('--fp16-ps', choices=('heavy', 'medium', 'all', 'off'), default='medium',
+                        help='UV-safe FP16 promotion for color fragment shaders (default: medium)')
     parser.add_argument('--overrides-dir', type=Path, default=None,
                         help='Optional directory with manual shader_overrides/<name>.metal files')
     parser.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
@@ -811,7 +829,7 @@ def main():
     fast_mask = os.environ.get('NARUTO_FAST_MASK', '').strip()
     overrides_dir = args.overrides_dir if (args.overrides_dir and args.overrides_dir.is_dir()) else None
     print(
-        f'[METAL] v20.2 spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_str or "DISABLED"} '
+        f'[METAL] v22.1 GOLD spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_str or "DISABLED"} '
         f'| fast_math_ps={args.fast_math_ps} fp16_ps={args.fp16_ps} mask={fast_mask or "none"} overrides={overrides_dir or "none"}',
         flush=True,
     )
@@ -826,7 +844,7 @@ def main():
     passes_bytes = args.passes_metal.read_bytes()
 
     h_tc = hashlib.sha256()
-    h_tc.update(b'v20_2_spirv_relaxed_fp16_heavy_invariant')
+    h_tc.update(b'v22_1_gold_spirv_relaxed_fp16_localptrs_med16_cas')
     h_tc.update(script_bytes)
     h_tc.update(metal_ver.encode())
     h_tc.update(sc_ver.encode())
@@ -980,7 +998,7 @@ def main():
 
         game_count = len(game_airs)
         print(
-            f'[METAL][V20] Compiled {game_count} shaders (VS={vs_count} invariant={inv_hits}, '
+            f'[METAL][V22] Compiled {game_count} shaders (VS={vs_count} invariant={inv_hits}, '
             f'PS={ps_count} fastMath={fast_hits} strict={ps_count - fast_hits}, '
             f'fp16Full={fp16_full_hits} fp16TexOut={fp16_tex_hits}, '
             f'spirvOpt={opt_hits}, overrides={ovr_hits})',

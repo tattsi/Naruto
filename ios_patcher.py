@@ -212,7 +212,7 @@ namespace plume {
         layer.position = CGPointMake(bounds.size.width * 0.5, bounds.size.height * 0.5);
         layer.maximumDrawableCount = 3;
         layer.presentsWithTransaction = NO;
-        layer.allowsNextDrawableTimeout = NO;
+        layer.allowsNextDrawableTimeout = YES;
         CGSize px = CGSizeMake(std::lround(bounds.size.width * scale),
                                std::lround(bounds.size.height * scale));
         if (px.width > 0 && px.height > 0) {
@@ -5174,6 +5174,49 @@ def patch_ios_menu_polish(pc: Path):
     }
     touched_files = 0
 
+    def _inject_style_safe(tag: str, attrs: str, style_decl: str) -> str:
+        """Safely injects CSS into a start or self-closing (<tag ... />) XML/RML tag."""
+        stripped = attrs.rstrip()
+        self_closing = stripped.endswith('/')
+        body = stripped[:-1].rstrip() if self_closing else attrs
+        if re.search(r'\bstyle\s*=\s*["\']', body, re.IGNORECASE):
+            new_body = re.sub(
+                r'(\bstyle\s*=\s*["\'])',
+                rf'\1{style_decl} ',
+                body,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+        else:
+            new_body = body + f' style="{style_decl}"'
+        return f'<{tag}{new_body} />' if self_closing else f'<{tag}{new_body}>'
+
+    def _insert_rml_marker_safe(text: str, marker: str) -> str:
+        """Inserts an XML comment marker strictly inside the root element (never before <?xml> or <rml>)."""
+        if marker in text:
+            return text
+        for pat in (r'<rml\b[^>]*>', r'<template\b[^>]*>', r'<body\b[^>]*>'):
+            m_root = re.search(pat, text, flags=re.IGNORECASE)
+            if m_root:
+                pos_ins = m_root.end()
+                return text[:pos_ins] + f'\n<!-- {marker} -->' + text[pos_ins:]
+        m_close = re.search(r'</(?:body|rml|template)\s*>', text, flags=re.IGNORECASE)
+        if m_close:
+            pos_ins = m_close.start()
+            return text[:pos_ins] + f'<!-- {marker} -->\n' + text[pos_ins:]
+        return text
+
+    def _validate_rml_output(text: str, label: str) -> None:
+        """Fails fast in CI if any patched .rml file contains malformed XML/RML syntax."""
+        if re.search(r'/\s+style\s*=', text):
+            raise RuntimeError(f'[PATCH][FATAL] Malformed self-closing tag with trailing style in {label}')
+        m_decl = re.search(r'<\?xml\b', text, flags=re.IGNORECASE)
+        if m_decl and text[:m_decl.start()].strip():
+            raise RuntimeError(f'[PATCH][FATAL] Non-whitespace before <?xml declaration in {label}')
+        m_rml = re.search(r'<rml\b', text, flags=re.IGNORECASE)
+        if m_rml and '<!-- NARUTO_IOS_A19_' in text[:m_rml.start()]:
+            raise RuntimeError(f'[PATCH][FATAL] Marker comment placed before <rml> in {label}')
+
     def _inject_display_none_on_quit_tags(text: str) -> tuple[str, bool]:
         changed = False
         tag_re = re.compile(r'<([a-zA-Z][a-zA-Z0-9_-]*)([^<>]{0,400})>')
@@ -5183,8 +5226,8 @@ def patch_ios_menu_polish(pc: Path):
             tag, attrs = m.group(1), m.group(2)
             if tag.lower() not in ('button', 'div', 'li', 'span', 'a', 'input'):
                 return m.group(0)
-            id_m = re.search(r'\bid\s*=\s*"([^"]*quit[^"]*)"', attrs, re.IGNORECASE)
-            act_m = re.search(r'\b(?:data-[a-z0-9_-]+|name|class)\s*=\s*"[^"]*\bquit\b[^"]*"', attrs, re.IGNORECASE)
+            id_m = re.search(r'\bid\s*=\s*["\']([^"\']*quit[^"\']*)["\']', attrs, re.IGNORECASE)
+            act_m = re.search(r'\b(?:data-[a-z0-9_-]+|name|class)\s*=\s*["\'][^"\']*\bquit\b[^"\']*["\']', attrs, re.IGNORECASE)
             if not (id_m or act_m):
                 return m.group(0)
             if id_m:
@@ -5192,17 +5235,7 @@ def patch_ios_menu_polish(pc: Path):
             if 'display: none' in attrs or 'display:none' in attrs:
                 return m.group(0)
             changed = True
-            if re.search(r'\bstyle\s*=\s*"', attrs, re.IGNORECASE):
-                new_attrs = re.sub(
-                    r'(\bstyle\s*=\s*")',
-                    r'\1display: none; ',
-                    attrs,
-                    count=1,
-                    flags=re.IGNORECASE,
-                )
-            else:
-                new_attrs = attrs + ' style="display: none;"'
-            return f'<{tag}{new_attrs}>'
+            return _inject_style_safe(tag, attrs, 'display: none;')
 
         out = tag_re.sub(repl, text)
         return out, changed
@@ -5302,7 +5335,9 @@ def patch_ios_menu_polish(pc: Path):
         updated, c1 = _inject_display_none_on_quit_tags(raw)
         updated, c2 = _replace_pc_hints_and_version(updated, is_cpp=False, filename=rml.name)
         if c1 or c2:
-            rml.write_text('<!-- NARUTO_IOS_A19_MENU_RML_V2 -->\n' + updated, encoding='utf-8')
+            updated = _insert_rml_marker_safe(updated, 'NARUTO_IOS_A19_MENU_RML_V2')
+            _validate_rml_output(updated, str(rml.relative_to(app_dir)))
+            rml.write_text(updated, encoding='utf-8')
             touched_files += 1
             print(f'[PATCH][MENU][OK] {rml.relative_to(app_dir)} (quit_hide={c1}, labels={c2})', flush=True)
 
@@ -5398,14 +5433,11 @@ def patch_ios_skip_sentry_and_clean_advanced(pc: Path):
                     for m in textid_line_re.finditer(ln):
                         discovered_text_ids.add(m.group(1))
 
-    # 0b. Scan settings.cpp statements AND 4-line windows (catches toggle() AND braced PanelRow{...})
+    # 0b. Scan individual C++ statements in settings.cpp (never sliding windows that bleed into neighbor rows!)
     settings_cpp = menu_dir / 'settings.cpp'
     if settings_cpp.is_file():
         sraw = settings_cpp.read_text(encoding='utf-8', errors='replace')
-        slines = sraw.splitlines()
         chunks = [m.group(0) for m in re.finditer(r'[^;{}]+;', sraw)]
-        for idx in range(len(slines)):
-            chunks.append('\n'.join(slines[idx:idx + 4]))
         for stmt in chunks:
             low_stmt = stmt.lower()
             if 'ios_' in low_stmt:
@@ -5419,14 +5451,15 @@ def patch_ios_skip_sentry_and_clean_advanced(pc: Path):
             if not hit:
                 continue
             m_id = re.search(r'"([A-Za-z0-9_.-]+)"', stmt)
-            if m_id and not m_id.group(1).startswith('ios_'):
+            if m_id and _is_shader_toast_token(m_id.group(1)):
                 discovered_row_ids.add(m_id.group(1))
             for m_mem in re.finditer(r'&GameConfig::([A-Za-z_]\w*)', stmt):
-                discovered_cfg_members.add(m_mem.group(1))
+                if _is_shader_toast_token(m_mem.group(1)):
+                    discovered_cfg_members.add(m_mem.group(1))
 
     # 0c. Scan RML/RCSS/C++ for "COMPILING" + "SHADER" UI element IDs and classes
-    id_attr_re = re.compile(r'\bid\s*=\s*"([A-Za-z0-9_-]+)"')
-    cls_attr_re = re.compile(r'\bclass\s*=\s*"([^"]+)"')
+    id_attr_re = re.compile(r'\bid\s*=\s*["\']([A-Za-z0-9_-]+)["\']')
+    cls_attr_re = re.compile(r'\bclass\s*=\s*["\']([^"\']+)["\']')
     css_sel_re = re.compile(r'([#.])([A-Za-z][A-Za-z0-9_-]{2,})')
     for fpath in sorted(app_dir.rglob('*')):
         if not fpath.is_file() or fpath.suffix.lower() not in ('.rml', '.rcss', '.cpp', '.h', '.hpp', '.inc'):
@@ -5440,7 +5473,7 @@ def patch_ios_skip_sentry_and_clean_advanced(pc: Path):
             print(f'[PATCH][SHADER_TOAST][AUDIT] Found compiling+shader reference in {fpath.relative_to(pc)}', flush=True)
             for m_ge in re.finditer(r'GetElementById\s*\(\s*"([A-Za-z0-9_-]+)"\s*\)', raw):
                 eid = m_ge.group(1)
-                if not any(g in eid.lower() for g in ('root', 'body', 'menu', 'title', 'fps', 'settings', 'dialog', 'modal', 'list', 'tab')):
+                if _is_shader_toast_token(eid):
                     discovered_ui_ids.add(eid)
         if not (has_compiling_shader or 'shader' in fpath.name.lower() or 'toast' in fpath.name.lower() or fpath.suffix.lower() in ('.rml', '.rcss')):
             continue
@@ -5552,14 +5585,39 @@ def patch_ios_skip_sentry_and_clean_advanced(pc: Path):
             if not hit_tag or 'display: none' in attrs or 'display:none' in attrs:
                 return m.group(0)
             changed_rml = True
-            if re.search(r'\bstyle\s*=\s*"', attrs, re.IGNORECASE):
-                new_attrs = re.sub(r'(\bstyle\s*=\s*")', r'\1display: none; visibility: hidden; ', attrs, count=1, flags=re.IGNORECASE)
+            stripped_a = attrs.rstrip()
+            self_close = stripped_a.endswith('/')
+            body_a = stripped_a[:-1].rstrip() if self_close else attrs
+            if re.search(r'\bstyle\s*=\s*["\']', body_a, re.IGNORECASE):
+                new_body = re.sub(r'(\bstyle\s*=\s*["\'])', r'\1display: none; visibility: hidden; ', body_a, count=1, flags=re.IGNORECASE)
             else:
-                new_attrs = attrs + ' style="display: none; visibility: hidden;"'
-            return f'<{tag}{new_attrs}>'
+                new_body = body_a + ' style="display: none; visibility: hidden;"'
+            return f'<{tag}{new_body} />' if self_close else f'<{tag}{new_body}>'
         updated_rml = rml_tag_re.sub(_hide_rml_tag, raw)
         if changed_rml:
-            rml.write_text('<!-- NARUTO_IOS_A19_NO_SHADER_TOAST_RML -->\n' + updated_rml, encoding='utf-8')
+            inserted_marker = False
+            for pat in (r'<rml\b[^>]*>', r'<template\b[^>]*>', r'<body\b[^>]*>'):
+                m_root = re.search(pat, updated_rml, flags=re.IGNORECASE)
+                if m_root:
+                    pos_ins = m_root.end()
+                    updated_rml = (
+                        updated_rml[:pos_ins]
+                        + '\n<!-- NARUTO_IOS_A19_NO_SHADER_TOAST_RML -->'
+                        + updated_rml[pos_ins:]
+                    )
+                    inserted_marker = True
+                    break
+            if not inserted_marker:
+                m_close = re.search(r'</(?:body|rml|template)\s*>', updated_rml, flags=re.IGNORECASE)
+                if m_close:
+                    pos_ins = m_close.start()
+                    updated_rml = updated_rml[:pos_ins] + '<!-- NARUTO_IOS_A19_NO_SHADER_TOAST_RML -->\n' + updated_rml[pos_ins:]
+            if re.search(r'/\s+style\s*=', updated_rml):
+                raise RuntimeError(f'[PATCH][FATAL] Malformed self-closing tag in {rml.relative_to(pc)}')
+            m_decl = re.search(r'<\?xml\b', updated_rml, flags=re.IGNORECASE)
+            if m_decl and updated_rml[:m_decl.start()].strip():
+                raise RuntimeError(f'[PATCH][FATAL] Non-whitespace before <?xml in {rml.relative_to(pc)}')
+            rml.write_text(updated_rml, encoding='utf-8')
             print(f'[PATCH][SHADER_TOAST][RML] Hidden in {rml.relative_to(pc)}', flush=True)
 
     # B. Short-circuit Sentry prompt functions, force shader toast GameConfig default OFF,
@@ -5781,16 +5839,30 @@ def patch_ios_native_settings(pc: Path):
             '      {\n'
             '        int fx_mode = ios_get("naruto_ios_get_metalfx_enabled", 2);\n'
             '        if (fx_mode < 0 || fx_mode > 2) fx_mode = 2;\n'
-            '        using BoolValT = decltype(Bool(true));\n'
-            '        BoolValT fx_val = (fx_mode == 2) ? BoolValT("Auto (Thermal)") : Bool(fx_mode != 0);\n'
-            '        PanelRow row{"ios_metalfx", "MetalFX Spatial Upscaling", std::move(fx_val),\n'
-            '            "Apple MetalFX upscaler. Auto suspends on Fair/Serious heat to hold 60 FPS.",\n'
-            '            false, false, {Text("off"), Text("on"), "Auto (Thermal)"}, fx_mode,\n'
+            '        const char* fx_names[3] = {"Off", "MetalFX Spatial", "CAS (Fast 60 FPS)"};\n'
+            '        PanelRow row{"ios_metalfx", "Upscaler / Sharpening", fx_names[fx_mode],\n'
+            '            "CAS runs in 1 pass (~0.12ms) for maximum 60 FPS stability; MetalFX is heavier.",\n'
+            '            false, false, {"Off", "MetalFX Spatial", "CAS (Fast 60 FPS)"}, fx_mode,\n'
             '            [this, ios_set](int value) {\n'
             '              ios_set("naruto_ios_set_metalfx_enabled", value);\n'
             '              Redraw("ios_metalfx");\n'
             '            }, {}};\n'
             '        row.section = "Apple A19 / Metal 3";\n'
+            '        rows.push_back(std::move(row));\n'
+            '      }\n'
+            '      {\n'
+            '        int raw_drs = ios_get("naruto_ios_get_drs_mode", 1);\n'
+            '        int drs_idx = (raw_drs == 0) ? 1 : (raw_drs == 85 ? 2 : (raw_drs == 75 ? 3 : 0));\n'
+            '        const char* drs_names[4] = {"Auto (60 FPS)", "100% Native", "85%", "75%"};\n'
+            '        PanelRow row{"ios_drs", "Dynamic Resolution (DRS)", drs_names[drs_idx],\n'
+            '            "Smooth 4-step resolution scaling (100/90/82/72%) to hold locked 60 FPS without throttling.",\n'
+            '            false, false, {"Auto (60 FPS)", "100% Native", "85%", "75%"}, drs_idx,\n'
+            '            [this, ios_set](int value) {\n'
+            '              static constexpr int kMap[4] = {1, 0, 85, 75};\n'
+            '              const int m = (value >= 0 && value < 4) ? kMap[value] : 1;\n'
+            '              ios_set("naruto_ios_set_drs_mode", m);\n'
+            '              Redraw("ios_drs");\n'
+            '            }, {}};\n'
             '        rows.push_back(std::move(row));\n'
             '      }\n'
             '      {\n'
@@ -5821,7 +5893,7 @@ def patch_ios_native_settings(pc: Path):
 
 
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v20.2 AUDITED-SPIRV-FP16+DRS+AUDIO+SWIPE METAL 3 + GPU-LOAD-GOV + WRITE-COMBINED-VB + NO-SHADER-TOAST + AUDIO-48K-1024F + FLICK-SWIPE)...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v22.1 GOLD HARD-60HZ + 1-PASS CAS + 4-STEP DRS + SPIRV-MAXREG-CONST + DEAD-DRAW-CULL + FP16-MED16 + RML-XML-SAFE + AUDIO-48K-1024F)...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)

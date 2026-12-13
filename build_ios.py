@@ -488,7 +488,7 @@ def build_metal_shader_library(jobs: int, spirv_opt: Path | None = None) -> Path
     if overrides_dir.is_dir():
         extra_args.extend(['--overrides-dir', overrides_dir])
     fast_ps = ENV.get('NARUTO_FAST_MATH_PS', 'safe').strip() or 'safe'
-    fp16_ps = ENV.get('NARUTO_FP16_PS', 'heavy').strip() or 'heavy'
+    fp16_ps = ENV.get('NARUTO_FP16_PS', 'medium').strip() or 'medium'
     extra_args.extend(['--fast-math-ps', fast_ps, '--fp16-ps', fp16_ps])
     run(
         'python3', script,
@@ -805,7 +805,7 @@ def main():
     h_sdk = hashlib.sha256()
     h_sdk.update((ROOT / 'ios_patcher.py').read_bytes())
     h_sdk.update(best_cpu.encode())
-    h_sdk.update(b'perf_v20_2_audited_spirv_fp16')
+    h_sdk.update(b'perf_v22_1_gold_hard60_cas_drs_asyncarc_trimconst_fp16med16')
     h_sdk.update(pgo_tag.encode())
     h_sdk.update(b'fast_dev' if args.fast_dev else (b'full_lto' if use_full_lto else b'thin_lto'))
     h_sdk.update(b'perf_off' if perf_off else b'perf_on')
