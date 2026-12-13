@@ -48,8 +48,7 @@ static void apply_toggles_file(const char *toggles_path) {
             setenv("NARUTO_IOS_METALFX", val, 1);
         } else if ((strcmp(key, "DRS") == 0 || strcmp(key, "NARUTO_IOS_DRS") == 0) && val[0]) {
             setenv("NARUTO_IOS_DRS", val, 1);
-        } else if ((strcmp(key, "MSAA") == 0 || strcmp(key, "NARUTO_IOS_MSAA") == 0) && val[0]) {
-            setenv("NARUTO_IOS_MSAA", val, 1);
+        /* MSAA is controlled by narutorise.toml (SETTINGS -> QUALITY) or explicit ios_env.txt override */
         } else if ((strcmp(key, "FPS") == 0 || strcmp(key, "NARUTO_IOS_FPS_HUD") == 0) && val[0]) {
             setenv("NARUTO_IOS_FPS_HUD", val, 1);
         } else if (strcmp(key, "WIDE") == 0 && val[0]) {
@@ -59,12 +58,12 @@ static void apply_toggles_file(const char *toggles_path) {
     fclose(f);
 }
 
-static void apply_ios_env_file(const char *env_path, const char *pipe_cache, const char *metal_cache_old, const char *metal_cache_v16, const char *metal_cache_v18, const char *metal_cache_v19, const char *metal_cache_v20, const char *metal_cache_v20_2, const char *metal_cache_v21_0, const char *metal_cache_v21_1, const char *metal_cache_v22_0, const char *metal_cache_v22_1, const char *metal_cache_v22_2, const char *metal_cache_v22_3, const char *metal_cache_v22_5, const char *metal_cache_v23_0, const char *cfg_path, const char *cfg_stamp) {
+static void apply_ios_env_file(const char *env_path, const char *pipe_cache, const char *cache_dir, const char *cfg_path, const char *cfg_stamp) {
     if (access(env_path, F_OK) != 0) {
         FILE *tmpl = fopen(env_path, "w");
         if (tmpl) {
             fputs(
-                "# Optional low-level overrides for Naruto Rise iOS (A19 v23.0 MAX-60FPS 1X-MSAA+0.5X-SH+64B-CONST+DUALKICK+SWIPE-1TO1)\n"
+                "# Optional low-level overrides for Naruto Rise iOS (A19 v23.8 A19-MAX-CPU+GPU 1X-MSAA+0.5X-SH+64B-CONST+DUALKICK+SWIPE-1TO1)\n"
                 "# Resolution, MSAA, DRS, CAS/MetalFX and Wide are controlled directly inside the game's DISPLAY / QUALITY menus.\n"
                 "# Remove '#' from any line and relaunch in LiveContainer (no IPA rebuild needed):\n"
                 "# NARUTO_IOS_BACKEND=vulkan      # uncomment to fall back to MoltenVK/Vulkan (default: metal)\n"
@@ -78,7 +77,10 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
                 "# NARUTO_IOS_ADAPTIVE_48HZ=0     # v21 HARD 60Hz default (set 1 to allow 48Hz fallback)\n"
                 "# NARUTO_IOS_MSAA=1              # v23.0 Ironclad MSAA cap: 1=1x Locked 60 FPS (default), 2=2x, 4=4x\n"
                 "# NARUTO_IOS_SHADOW_SCALE=0.5    # v23.0 Char shadow RT scale: 0.5=128/64px (default), 1.0=native\n"
-                "# NARUTO_IOS_DRS=1               # v21 4-step DRS: 0=100%, 1=auto(1.00->0.90->0.82->0.72), 85/75=fixed (def: 1)\n"
+                "# NARUTO_IOS_DRS=1               # v23.1 4-step DRS: 0=100%, 1=auto(1.00->0.90->0.80->0.68), 85/75=fixed (def: 1)\n"
+                "# NARUTO_IOS_MATH_HOOKS=1        # v23.1 ARM64 NEON matrix mul & octree C++ hooks (0=off, default: 1)\n"
+                "# NARUTO_IOS_HEAP_BITMAP=1       # v23.2 64-bit free-page bitmap in BaseHeap::AllocRange (0=off, default: 1)\n"
+                "# NARUTO_IOS_PHYS_POOL=1         # v23.2 16MB kernel physical memory pool cache (0=off, default: 1)\n"
                 "# NARUTO_IOS_MAX_AF=4            # v23.0 Max anisotropic filtering on cool tier (1..16, default: 4)\n"
                 "# NARUTO_IOS_SHADOW_HALFRATE=0   # v20 30Hz shadows OFF by default (set 1/2 to test; can glitch shadows)\n"
                 "# NARUTO_IOS_AUX_RT_SCALE=1      # v18 0.75x bloom/blur pyramid RTs, 720p/UI untouched (default: 1)\n"
@@ -145,47 +147,33 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
             if (unlink(pipe_cache) == 0) {
                 fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Vulkan pipeline cache: %s\n", pipe_cache);
             }
-            if (unlink(metal_cache_old) == 0) {
-                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared legacy Metal pipeline cache: %s\n", metal_cache_old);
-            }
-            if (unlink(metal_cache_v16) == 0) {
-                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Metal v16 pipeline cache: %s\n", metal_cache_v16);
-            }
-            if (unlink(metal_cache_v18) == 0) {
-                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Metal v18 pipeline cache: %s\n", metal_cache_v18);
-            }
-            if (unlink(metal_cache_v19) == 0) {
-                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Metal v19 pipeline cache: %s\n", metal_cache_v19);
-            }
-            if (unlink(metal_cache_v20) == 0) {
-                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Metal v20 pipeline cache: %s\n", metal_cache_v20);
-            }
-            if (unlink(metal_cache_v20_2) == 0) {
-                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Metal v20.2 pipeline cache: %s\n", metal_cache_v20_2);
-            }
-            if (unlink(metal_cache_v21_0) == 0) {
-                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Metal v21.0 pipeline cache: %s\n", metal_cache_v21_0);
-            }
-            if (unlink(metal_cache_v21_1) == 0) {
-                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Metal v21.1 pipeline cache: %s\n", metal_cache_v21_1);
-            }
-            if (unlink(metal_cache_v22_0) == 0) {
-                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Metal v22.0 pipeline cache: %s\n", metal_cache_v22_0);
-            }
-            if (unlink(metal_cache_v22_1) == 0) {
-                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Metal v22.1 pipeline cache: %s\n", metal_cache_v22_1);
-            }
-            if (unlink(metal_cache_v22_2) == 0) {
-                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Metal v22.2 pipeline cache: %s\n", metal_cache_v22_2);
-            }
-            if (unlink(metal_cache_v22_3) == 0) {
-                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Metal v22.3 pipeline cache: %s\n", metal_cache_v22_3);
-            }
-            if (unlink(metal_cache_v22_5) == 0) {
-                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Metal v22.5 pipeline cache: %s\n", metal_cache_v22_5);
-            }
-            if (unlink(metal_cache_v23_0) == 0) {
-                fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Metal v23.0 pipeline cache: %s\n", metal_cache_v23_0);
+            static const char *kAllMetalCaches[] = {
+                "native-metal-pipelines.metallib",
+                "native-metal-pipelines-v16.metallib",
+                "native-metal-pipelines-v18.metallib",
+                "native-metal-pipelines-v19.metallib",
+                "native-metal-pipelines-v20.metallib",
+                "native-metal-pipelines-v20_2.metallib",
+                "native-metal-pipelines-v21_0.metallib",
+                "native-metal-pipelines-v21_1.metallib",
+                "native-metal-pipelines-v22_0.metallib",
+                "native-metal-pipelines-v22_1.metallib",
+                "native-metal-pipelines-v22_2.metallib",
+                "native-metal-pipelines-v22_3.metallib",
+                "native-metal-pipelines-v22_5.metallib",
+                "native-metal-pipelines-v23_0.metallib",
+                "native-metal-pipelines-v23_1.metallib",
+                "native-metal-pipelines-v23_2.metallib",
+                "native-metal-pipelines-v23_3.metallib",
+                "native-metal-pipelines-v23_8.metallib",
+                "native-metal-pipelines-v23_8.metallib",
+            };
+            for (size_t ci = 0; ci < sizeof(kAllMetalCaches) / sizeof(kAllMetalCaches[0]); ++ci) {
+                char mp[PATH_MAX];
+                snprintf(mp, sizeof(mp), "%s/%s", cache_dir, kAllMetalCaches[ci]);
+                if (unlink(mp) == 0) {
+                    fprintf(stderr, "[ios_bootstrap] ios_env.txt cleared Metal pipeline cache: %s\n", mp);
+                }
             }
             continue;
         }
@@ -207,7 +195,7 @@ static void write_a19_default_toml(const char *cfg_path, const char *user_dir,
     FILE *f = fopen(cfg_path, "w");
     if (!f) return;
     fprintf(f,
-        "# Auto-generated for iOS (Apple A19 v23.0 MAX-60FPS METAL 3)\n"
+        "# Auto-generated for iOS (Apple A19 v23.8 A19-MAX-CPU+GPU METAL 3)\n"
         "user_data_root = \"%s\"\n"
         "cache_root = \"%s\"\n"
         "custom_game_root = \"%s\"\n"
@@ -263,12 +251,16 @@ static int migrate_existing_toml_inplace(const char *cfg_path) {
     int has_shader_ind = (strstr(buf, "shader_compilation_indicator") != NULL);
     int has_sentry_prompted = (strstr(buf, "sentry_prompted") != NULL);
     int has_sentry_enabled = (strstr(buf, "sentry_enabled") != NULL);
+    int has_msaa = (strstr(buf, "msaa_samples") != NULL);
     char *line = buf;
     while (line && *line) {
         char *nl = strchr(line, '\n');
         if (nl) *nl = '\0';
         if (strstr(line, "present_effect = \"none\"")) {
             fputs("present_effect = \"bilinear\"\n", out);
+            changed = 1;
+        } else if (strstr(line, "msaa_samples") && !strstr(line, "= 1") && !strstr(line, "=1")) {
+            fputs("msaa_samples = 1\n", out);
             changed = 1;
         } else if (strstr(line, "shader_compilation_indicator") && strstr(line, "true")) {
             fputs("shader_compilation_indicator = false\n", out);
@@ -285,6 +277,7 @@ static int migrate_existing_toml_inplace(const char *cfg_path) {
         }
         line = nl ? (nl + 1) : NULL;
     }
+    if (!has_msaa) { fputs("msaa_samples = 1\n", out); changed = 1; }
     if (!has_shader_ind) { fputs("shader_compilation_indicator = false\n", out); changed = 1; }
     if (!has_sentry_prompted) { fputs("sentry_prompted = true\n", out); changed = 1; }
     if (!has_sentry_enabled) { fputs("sentry_enabled = false\n", out); changed = 1; }
@@ -299,7 +292,9 @@ static int migrate_existing_toml_inplace(const char *cfg_path) {
 
 __attribute__((constructor(101)))
 static void naruto_ios_a19_bootstrap(void) {
+#if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
 
     /* 1. Оптимальный профиль MoltenVK под Apple A19 */
     setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1", 1);
@@ -349,20 +344,6 @@ static void naruto_ios_a19_bootstrap(void) {
     char stdio_log[PATH_MAX];
     char pipe_cache[PATH_MAX];
     char pipe_stamp[PATH_MAX];
-    char metal_cache_old[PATH_MAX];
-    char metal_cache_v16[PATH_MAX];
-    char metal_cache_v18[PATH_MAX];
-    char metal_cache_v19[PATH_MAX];
-    char metal_cache_v20[PATH_MAX];
-    char metal_cache_v20_2[PATH_MAX];
-    char metal_cache_v21_0[PATH_MAX];
-    char metal_cache_v21_1[PATH_MAX];
-    char metal_cache_v22_0[PATH_MAX];
-    char metal_cache_v22_1[PATH_MAX];
-    char metal_cache_v22_2[PATH_MAX];
-    char metal_cache_v22_3[PATH_MAX];
-    char metal_cache_v22_5[PATH_MAX];
-    char metal_cache_v23_0[PATH_MAX];
     char metal_stamp[PATH_MAX];
 
     snprintf(docs, sizeof(docs), "%s/Documents", home);
@@ -371,28 +352,14 @@ static void naruto_ios_a19_bootstrap(void) {
     snprintf(cache_dir, sizeof(cache_dir), "%s/cache", user_dir);
     snprintf(logs_dir, sizeof(logs_dir), "%s/logs", user_dir);
     snprintf(cfg_path, sizeof(cfg_path), "%s/narutorise.toml", user_dir);
-    snprintf(cfg_stamp, sizeof(cfg_stamp), "%s/.a19_toml_v23_0", user_dir);
+    snprintf(cfg_stamp, sizeof(cfg_stamp), "%s/.a19_toml_v23_8", user_dir);
     snprintf(loc_path, sizeof(loc_path), "%s/data_location.json", docs);
     snprintf(toggles_path, sizeof(toggles_path), "%s/ios_toggles.cfg", user_dir);
     snprintf(env_path, sizeof(env_path), "%s/ios_env.txt", user_dir);
     snprintf(stdio_log, sizeof(stdio_log), "%s/ios_stdio.log", logs_dir);
     snprintf(pipe_cache, sizeof(pipe_cache), "%s/native-vulkan-pipelines.bin", cache_dir);
     snprintf(pipe_stamp, sizeof(pipe_stamp), "%s/.mvk_a19_v12_3", cache_dir);
-    snprintf(metal_cache_old, sizeof(metal_cache_old), "%s/native-metal-pipelines.metallib", cache_dir);
-    snprintf(metal_cache_v16, sizeof(metal_cache_v16), "%s/native-metal-pipelines-v16.metallib", cache_dir);
-    snprintf(metal_cache_v18, sizeof(metal_cache_v18), "%s/native-metal-pipelines-v18.metallib", cache_dir);
-    snprintf(metal_cache_v19, sizeof(metal_cache_v19), "%s/native-metal-pipelines-v19.metallib", cache_dir);
-    snprintf(metal_cache_v20, sizeof(metal_cache_v20), "%s/native-metal-pipelines-v20.metallib", cache_dir);
-    snprintf(metal_cache_v20_2, sizeof(metal_cache_v20_2), "%s/native-metal-pipelines-v20_2.metallib", cache_dir);
-    snprintf(metal_cache_v21_0, sizeof(metal_cache_v21_0), "%s/native-metal-pipelines-v21_0.metallib", cache_dir);
-    snprintf(metal_cache_v21_1, sizeof(metal_cache_v21_1), "%s/native-metal-pipelines-v21_1.metallib", cache_dir);
-    snprintf(metal_cache_v22_0, sizeof(metal_cache_v22_0), "%s/native-metal-pipelines-v22_0.metallib", cache_dir);
-    snprintf(metal_cache_v22_1, sizeof(metal_cache_v22_1), "%s/native-metal-pipelines-v22_1.metallib", cache_dir);
-    snprintf(metal_cache_v22_2, sizeof(metal_cache_v22_2), "%s/native-metal-pipelines-v22_2.metallib", cache_dir);
-    snprintf(metal_cache_v22_3, sizeof(metal_cache_v22_3), "%s/native-metal-pipelines-v22_3.metallib", cache_dir);
-    snprintf(metal_cache_v22_5, sizeof(metal_cache_v22_5), "%s/native-metal-pipelines-v22_5.metallib", cache_dir);
-    snprintf(metal_cache_v23_0, sizeof(metal_cache_v23_0), "%s/native-metal-pipelines-v23_0.metallib", cache_dir);
-    snprintf(metal_stamp, sizeof(metal_stamp), "%s/.metal_a19_v23_0", cache_dir);
+    snprintf(metal_stamp, sizeof(metal_stamp), "%s/.metal_a19_v23_8", cache_dir);
 
     ensure_dir(docs);
     ensure_dir(game_dir);
@@ -410,7 +377,7 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         setvbuf(stdout, NULL, _IOFBF, 16384);
         setvbuf(stderr, NULL, _IOLBF, 0);
-        fprintf(stderr, "[ios_bootstrap] v23.0-MAX60 msaaCap=1x shScale=0.5x const64B=1 dualKick=2 af=4x swipe1to1=1 ios27Safe=1 hard60Hz=1 cas=1-pass drs=100/90/80/68 fp16=r2h-split audio=48k/1024f\n");
+        fprintf(stderr, "[ios_bootstrap] v23.8-A19MAX msaaCap=1x shScale=0.5x const64B=1 dualKick=2 af=4x swipe1to1=1 ios27Safe=1 hard60Hz=1 cas=1-pass drs=100/90/80/68 fp16=r2h-split cpuFull=1 permFZ=1 heapBmp=1 physPool=1 mathHooks=1 roConst=1 cgFlavor=1 noStrictAlias=1 audio=48k/1024f\n");
     }
 #if defined(NARUTO_IOS_PGO_GENERATE)
     {
@@ -437,57 +404,45 @@ static void naruto_ios_a19_bootstrap(void) {
         }
     }
 
-    /* 5b. Одноразовая очистка старого v15/v16 Metal PSO кэша при переходе на v18 */
+    /* 5b. Одноразовая очистка старых Metal PSO кэшей при переходе на v23.8 FINAL */
     if (access(metal_stamp, F_OK) != 0) {
-        if (unlink(metal_cache_old) == 0) {
-            fprintf(stderr, "[ios_bootstrap] cleared legacy Metal pipeline cache: %s\n", metal_cache_old);
-        }
-        if (unlink(metal_cache_v16) == 0) {
-            fprintf(stderr, "[ios_bootstrap] cleared v16 Metal pipeline cache: %s\n", metal_cache_v16);
-        }
-        if (unlink(metal_cache_v18) == 0) {
-            fprintf(stderr, "[ios_bootstrap] cleared v18 Metal pipeline cache: %s\n", metal_cache_v18);
-        }
-        if (unlink(metal_cache_v19) == 0) {
-            fprintf(stderr, "[ios_bootstrap] cleared v19 Metal pipeline cache: %s\n", metal_cache_v19);
-        }
-        if (unlink(metal_cache_v20) == 0) {
-            fprintf(stderr, "[ios_bootstrap] cleared v20 Metal pipeline cache: %s\n", metal_cache_v20);
-        }
-        if (unlink(metal_cache_v20_2) == 0) {
-            fprintf(stderr, "[ios_bootstrap] cleared v20.2 Metal pipeline cache: %s\n", metal_cache_v20_2);
-        }
-        if (unlink(metal_cache_v21_0) == 0) {
-            fprintf(stderr, "[ios_bootstrap] cleared v21.0 Metal pipeline cache: %s\n", metal_cache_v21_0);
-        }
-        if (unlink(metal_cache_v21_1) == 0) {
-            fprintf(stderr, "[ios_bootstrap] cleared v21.1 Metal pipeline cache: %s\n", metal_cache_v21_1);
-        }
-        if (unlink(metal_cache_v22_0) == 0) {
-            fprintf(stderr, "[ios_bootstrap] cleared v22.0 Metal pipeline cache: %s\n", metal_cache_v22_0);
-        }
-        if (unlink(metal_cache_v22_1) == 0) {
-            fprintf(stderr, "[ios_bootstrap] cleared v22.1 Metal pipeline cache: %s\n", metal_cache_v22_1);
-        }
-        if (unlink(metal_cache_v22_2) == 0) {
-            fprintf(stderr, "[ios_bootstrap] cleared v22.2 Metal pipeline cache: %s\n", metal_cache_v22_2);
-        }
-        if (unlink(metal_cache_v22_3) == 0) {
-            fprintf(stderr, "[ios_bootstrap] cleared v22.3 Metal pipeline cache: %s\n", metal_cache_v22_3);
-        }
-        if (unlink(metal_cache_v22_5) == 0) {
-            fprintf(stderr, "[ios_bootstrap] cleared v22.5 Metal pipeline cache: %s\n", metal_cache_v22_5);
+        static const char *kOldMetalCaches[] = {
+            "native-metal-pipelines.metallib",
+            "native-metal-pipelines-v16.metallib",
+            "native-metal-pipelines-v18.metallib",
+            "native-metal-pipelines-v19.metallib",
+            "native-metal-pipelines-v20.metallib",
+            "native-metal-pipelines-v20_2.metallib",
+            "native-metal-pipelines-v21_0.metallib",
+            "native-metal-pipelines-v21_1.metallib",
+            "native-metal-pipelines-v22_0.metallib",
+            "native-metal-pipelines-v22_1.metallib",
+            "native-metal-pipelines-v22_2.metallib",
+            "native-metal-pipelines-v22_3.metallib",
+            "native-metal-pipelines-v22_5.metallib",
+            "native-metal-pipelines-v23_0.metallib",
+            "native-metal-pipelines-v23_1.metallib",
+            "native-metal-pipelines-v23_2.metallib",
+            "native-metal-pipelines-v23_3.metallib",
+            "native-metal-pipelines-v23_8.metallib",
+        };
+        for (size_t ci = 0; ci < sizeof(kOldMetalCaches) / sizeof(kOldMetalCaches[0]); ++ci) {
+            char mp[PATH_MAX];
+            snprintf(mp, sizeof(mp), "%s/%s", cache_dir, kOldMetalCaches[ci]);
+            if (unlink(mp) == 0) {
+                fprintf(stderr, "[ios_bootstrap] cleared stale Metal pipeline cache: %s\n", mp);
+            }
         }
         FILE *ms = fopen(metal_stamp, "w");
         if (ms) {
-            fputs("v23_0_max60_msaa1x_sh05_const64_dualkick_fp16\n", ms);
+            fputs("v23_8_a19_final_no_t1_half_tex_vk13_fastar\n", ms);
             fclose(ms);
         }
     }
 
     /* 6. Чтение UI-тумблеров и ручных overrides из ios_env.txt */
     apply_toggles_file(toggles_path);
-    apply_ios_env_file(env_path, pipe_cache, metal_cache_old, metal_cache_v16, metal_cache_v18, metal_cache_v19, metal_cache_v20, metal_cache_v20_2, metal_cache_v21_0, metal_cache_v21_1, metal_cache_v22_0, metal_cache_v22_1, metal_cache_v22_2, metal_cache_v22_3, metal_cache_v22_5, metal_cache_v23_0, cfg_path, cfg_stamp);
+    apply_ios_env_file(env_path, pipe_cache, cache_dir, cfg_path, cfg_stamp);
 
     setenv("XDG_CONFIG_HOME", user_dir, 1);
     setenv("XDG_DATA_HOME", user_dir, 1);
@@ -504,17 +459,17 @@ static void naruto_ios_a19_bootstrap(void) {
         write_a19_default_toml(cfg_path, user_dir, cache_dir, game_dir);
         FILE *cs = fopen(cfg_stamp, "w");
         if (cs) {
-            fputs("v23_0\n", cs);
+            fputs("v23_8\n", cs);
             fclose(cs);
         }
-        fprintf(stderr, "[ios_bootstrap] Wrote A19 v23.0 MAX-60FPS Native Metal default narutorise.toml (msaa=1x, latency=2, effect=bilinear, post=none)\n");
+        fprintf(stderr, "[ios_bootstrap] Wrote A19 v23.8 A19-MAX-CPU+GPU Native Metal default narutorise.toml (msaa=1x, latency=2, effect=bilinear, post=none)\n");
     } else if (access(cfg_stamp, F_OK) != 0) {
         int migrated = migrate_existing_toml_inplace(cfg_path);
         FILE *cs = fopen(cfg_stamp, "w");
         if (cs) {
-            fputs("v23_0\n", cs);
+            fputs("v23_8\n", cs);
             fclose(cs);
         }
-        fprintf(stderr, "[ios_bootstrap] Preserved user narutorise.toml (present_effect migrated=%d)\n", migrated);
+        fprintf(stderr, "[ios_bootstrap] Preserved user narutorise.toml (v23.8 msaa=1x/present_effect migrated=%d)\n", migrated);
     }
 }

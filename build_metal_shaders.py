@@ -9,8 +9,10 @@ import re
 import resource
 import shutil
 import struct
+from collections import Counter
 import subprocess
 import sys
+import time
 
 
 def sanitize_fn_name(stem: str) -> str:
@@ -103,18 +105,13 @@ def inject_invariant_position(msl: str) -> tuple[str, bool]:
     return updated, (n > 0)
 
 
-# v20.0: Only genuinely depth/NaN-sensitive PS stay -fno-fast-math.
-# Previously in v19, rejecting discard_fragment, floor, fract, as_type<, and any '<' / '>'
-# forced 1809/1809 PS (100%) to strict math. All VS still stay strictly -fno-fast-math + invariant!
-# v23.0: Split shadow-safe fast-math vs FP16 gate:
-# - _STRICT_DEPTH_PS_PAT (-fno-fast-math): protects depth/shadow packing & comparison shaders (as_type/step/derivs)
-#   so shadows never flicker, while still allowing floor/fract toon/UV shaders to use -ffast-math.
-# - _FP16_FORBID_PAT: only skips FP16 on true depth/NaN shaders, because inject_spirv_relaxed_precision ALREADY
-#   isolates OpBitcast(as_type), derivatives, UV, Pow/Exp/Log/Sqrt/Normalize/Cross, and FDiv in exact FP32!
-_STRICT_DEPTH_PS_PAT = re.compile(
-    r'\[\[depth\(|depth2d|depthcube|sample_compare|as_type<|'
-    r'\b(?:isnan|isinf|dfdx|dfdy|fwidth|step|smoothstep)\s*\('
-)
+# v23.4: Exact depth/NaN/scalar-RT fast-math gate.
+# XenosRecomp emits as_type<> and step() in nearly 100% of PS (which previously forced fastMath=0/1809).
+# In Metal, -ffast-math does not alter bitwise as_type<> reinterprets or step() comparisons;
+# only depth outputs, depth samplers, isnan/isinf checks, and scalar R32F shadow/depth outputs need strict IEEE math.
+_DEPTH_PS_PAT = re.compile(r'\[\[depth\(|depth2d|depthcube|sample_compare')
+_NAN_PS_PAT = re.compile(r'\b(?:isnan|isinf)\s*\(')
+_SCALAR_COLOR_OUT_PAT = re.compile(r'\bfloat\s+\w+\s*\[\[color\(0\)\]\]')
 _FP16_FORBID_PAT = re.compile(
     r'\[\[depth\(|depth2d|depthcube|sample_compare|\b(?:isnan|isinf)\s*\('
 )
@@ -124,13 +121,11 @@ _ULTRA_STRICT_PS_PAT = re.compile(
 )
 
 
-def is_safe_fast_math_ps(msl: str, stem: str, mode: str, fast_mask: str) -> bool:
-    """Decides whether a fragment shader uses -ffast-math.
-    All VS stay strictly -fno-fast-math.
-    In 'safe' mode (v20 default): all color PS without depth output / depth samplers / isnan / isinf
-    use -ffast-math (~95%+ of PS, unlocking FMA fusion & fast rcp/rsqrt on Apple10 GPU)."""
+def is_safe_fast_math_ps(msl: str, stem: str, mode: str, fast_mask: str) -> tuple[bool, str]:
+    """Decides whether a fragment shader uses -ffast-math; returns (use_fast, reason).
+    All VS stay strictly -fno-fast-math + invariant."""
     if mode == 'off':
-        return False
+        return False, 'off'
     if fast_mask:
         if fast_mask.startswith('mod:'):
             parts = fast_mask.split(':')
@@ -139,20 +134,26 @@ def is_safe_fast_math_ps(msl: str, stem: str, mode: str, fast_mask: str) -> bool
                     mod_n, mod_k = int(parts[1]), int(parts[2])
                     h = int(hashlib.sha256(stem.encode()).hexdigest()[:8], 16)
                     if (h % max(1, mod_n)) != mod_k:
-                        return False
+                        return False, 'mask'
                 except ValueError:
                     pass
         else:
             prefixes = [x.strip().lower() for x in fast_mask.split(',') if x.strip()]
             low = stem.lower()
             if prefixes and not any(low.startswith(px) or px in low for px in prefixes):
-                return False
+                return False, 'mask'
     if mode == 'all':
-        return True
+        return True, 'all'
     if mode == 'strict':
-        return not bool(_ULTRA_STRICT_PS_PAT.search(msl))
-    # 'safe' (v20 default): protect depth-writing / depth-comparing / NaN-testing PS
-    return not bool(_STRICT_DEPTH_PS_PAT.search(msl))
+        return (False, 'ultra') if _ULTRA_STRICT_PS_PAT.search(msl) else (True, 'ok')
+    # 'safe' (v23.4 default): protect depth outputs/samplers, NaN/Inf checks, and scalar R32F outputs
+    if _DEPTH_PS_PAT.search(msl):
+        return False, 'depth'
+    if _NAN_PS_PAT.search(msl):
+        return False, 'nan'
+    if _SCALAR_COLOR_OUT_PAT.search(msl):
+        return False, 'scalar'
+    return True, 'ok'
 
 
 # SPIR-V opcodes for exact SSA-graph RelaxedPrecision (FP16) injection
@@ -209,7 +210,7 @@ _OP_PHI = 245
 _PRE_TYPE_OPS = {
     17, 10, 11, 14, 15, 16, 331,
     7, 4, 3, 2, 5, 6, 330,
-    71, 72, 73, 74, 75,
+    71, 72, 73, 74, 75, 332, 5632, 5633,
 }
 _ARITH_PROMOTABLE_OPS = {
     _OP_FNEGATE, _OP_FADD, _OP_FSUB, _OP_FMUL,
@@ -433,16 +434,37 @@ def inject_spirv_relaxed_precision(spv_bytes: bytes, tier: str = 'full', decorat
     return struct.pack(f'<{len(out_words)}I', *out_words), len(to_decorate)
 
 
-def upgrade_msl_textures_to_half(msl: str) -> tuple[str, bool]:
-    """Upgrades texture2d<float> & texturecube<float> -> half for Apple10 2x hardware sample rate."""
-    if _STRICT_DEPTH_PS_PAT.search(msl):
-        return msl, False
-    out, n1 = re.subn(r'\btexture2d<\s*float\s*>', 'texture2d<half>', msl)
-    out, n2 = re.subn(r'\btexturecube<\s*float\s*>', 'texturecube<half>', out)
-    return out, (n1 + n2) > 0
+def resolve_metal_tool(tool: str) -> list[str]:
+    """Resolves direct Xcode Metal binary path once so we avoid 3300+ xcrun wrapper spawns."""
+    r = subprocess.run(['xcrun', '-sdk', 'iphoneos', '-f', tool], capture_output=True, text=True)
+    if r.returncode == 0:
+        p = r.stdout.strip()
+        if p and Path(p).is_file():
+            return [p]
+    return ['xcrun', '-sdk', 'iphoneos', tool]
 
 
-def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: Path | None = None):
+def detect_spirv_opt_target_flags(spirv_opt_bin: str | None, sample_spv: Path | None,
+                                  work_dir: Path, has_ssa: bool) -> list[str]:
+    """Probes spirv-opt against a real game .spv so Vulkan 1.2/1.3 PhysicalStorageBuffer shaders pass."""
+    if not spirv_opt_bin or not sample_spv or not sample_spv.is_file():
+        return ['--target-env=vulkan1.3']
+    probe_out = work_dir / '_spv_opt_probe.spv'
+    pass_arg = '--ssa-rewrite' if has_ssa else '--eliminate-dead-code-aggressive'
+    for cand in (['--target-env=vulkan1.3'], ['--target-env=vulkan1.2'], ['--skip-validation'], []):
+        r = subprocess.run(
+            [spirv_opt_bin, *cand, pass_arg, str(sample_spv), '-o', str(probe_out)],
+            capture_output=True, text=True,
+        )
+        probe_out.unlink(missing_ok=True)
+        if r.returncode == 0:
+            print(f'[METAL][SPV-OPT] Selected target flags: {cand or ["default"]}', flush=True)
+            return cand
+    print('[METAL][SPV-OPT][WARN] All probe flags failed, falling back to --skip-validation', flush=True)
+    return ['--skip-validation']
+
+
+def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, metal_bin: list[str], sample_spv: Path | None = None):
     """Probes Xcode metal & spirv-cross capabilities for highest safe iOS 18 / A19 MSL optimization."""
     probe_src = work_dir / '_probe.metal'
     probe_air = work_dir / '_probe.air'
@@ -454,7 +476,7 @@ def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: P
     )
 
     metal_ver = subprocess.run(
-        ['xcrun', '-sdk', 'iphoneos', 'metal', '--version'],
+        [*metal_bin, '--version'],
         capture_output=True, text=True,
     ).stdout.strip()
     sc_help = subprocess.run([spirv_cross, '--help'], capture_output=True, text=True).stdout
@@ -464,7 +486,7 @@ def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: P
     supports_invariant = False
     for std_flag, msl_num in (('metal3.2', '30200'), ('metal3.1', '30100'), ('metal3.0', '30000')):
         r = subprocess.run(
-            ['xcrun', '-sdk', 'iphoneos', 'metal', f'-std={std_flag}', '-mios-version-min=18.0',
+            [*metal_bin, f'-std={std_flag}', '-mios-version-min=18.0',
              '-O2', '-c', str(probe_src), '-o', str(probe_air)],
             capture_output=True, text=True,
         )
@@ -482,7 +504,7 @@ def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: P
         )
         for std_flag, msl_num in (('metal3.2', '30200'), ('metal3.1', '30100'), ('metal3.0', '30000')):
             r = subprocess.run(
-                ['xcrun', '-sdk', 'iphoneos', 'metal', f'-std={std_flag}', '-mios-version-min=18.0',
+                [*metal_bin, f'-std={std_flag}', '-mios-version-min=18.0',
                  '-O2', '-c', str(probe_src), '-o', str(probe_air)],
                 capture_output=True, text=True,
             )
@@ -493,7 +515,7 @@ def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: P
 
     opt_flag = '-O2'
     r_o3 = subprocess.run(
-        ['xcrun', '-sdk', 'iphoneos', 'metal', f'-std={best_std}', '-mios-version-min=18.0',
+        [*metal_bin, f'-std={best_std}', '-mios-version-min=18.0',
          '-O3', '-c', str(probe_src), '-o', str(probe_air)],
         capture_output=True, text=True,
     )
@@ -502,7 +524,7 @@ def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: P
 
     strict_math: list[str] = []
     r_nfm = subprocess.run(
-        ['xcrun', '-sdk', 'iphoneos', 'metal', f'-std={best_std}', '-mios-version-min=18.0',
+        [*metal_bin, f'-std={best_std}', '-mios-version-min=18.0',
          opt_flag, '-fno-fast-math', '-c', str(probe_src), '-o', str(probe_air)],
         capture_output=True, text=True,
     )
@@ -511,7 +533,7 @@ def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: P
 
     fast_math: list[str] = []
     r_fm = subprocess.run(
-        ['xcrun', '-sdk', 'iphoneos', 'metal', f'-std={best_std}', '-mios-version-min=18.0',
+        [*metal_bin, f'-std={best_std}', '-mios-version-min=18.0',
          opt_flag, '-ffast-math', '-c', str(probe_src), '-o', str(probe_air)],
         capture_output=True, text=True,
     )
@@ -522,7 +544,7 @@ def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, sample_spv: P
     probe_air.unlink(missing_ok=True)
 
     base_cmd = [
-        'xcrun', '-sdk', 'iphoneos', 'metal',
+        *metal_bin,
         f'-std={best_std}',
         '-mios-version-min=18.0',
         opt_flag,
@@ -615,68 +637,87 @@ def compile_one_shader(task):
                 cmd_fb = [c for c in cmd if c not in extra_sc_flags]
                 res = subprocess.run(cmd_fb, capture_output=True, text=True)
             if res.returncode != 0:
-                return None, None, f'spirv-cross failed: {res.stderr.strip()}', False, False, 0
+                return None, None, f'spirv-cross failed: {res.stderr.strip()}', False, False, 'err', 0, 'err', ''
             try:
                 msl_s, inf = normalize_entry_point_buffers(res.stdout, fn_name)
             except Exception as exc:
-                return None, None, f'normalize failed: {exc}', False, False, 0
+                return None, None, f'normalize failed: {exc}', False, False, 'err', 0, 'err', ''
 
         inv_applied = False
         if stage == 'vert' and supports_invariant:
             msl_s, inv_applied = inject_invariant_position(msl_s)
 
         use_fast = False
+        fm_reason = 'vs' if stage == 'vert' else 'off'
         if allow_fast_math and stage == 'frag' and not override_used:
-            use_fast = is_safe_fast_math_ps(msl_s, stem, fast_math_ps_mode, fast_mask)
+            use_fast, fm_reason = is_safe_fast_math_ps(msl_s, stem, fast_math_ps_mode, fast_mask)
         elif override_used and stage == 'frag' and '/* FAST_MATH */' in msl_s:
-            use_fast = True
+            use_fast, fm_reason = True, 'override'
 
         chosen_cmd = metal_cmd_fast if use_fast else metal_cmd_strict
-        fp16_tier = 0  # 0=FP32, 1=Tex+Out FP16, 2=Full UV-safe ALU FP16
+        fp16_tier = 0  # 0=FP32, 2=Full UV-safe ALU FP16 (half4, keeping bindless texture2d<float> spec-compliant)
+        fp16_diag = 'skip'
+        fp16_err_sample = ''
 
-        # v20.2: Compiler-grade SPIR-V RelaxedPrecision -> native spirv-cross FP16 (half/half4)
-        # Cascade: Tier-2+ (SPIR-V full ALU FP16 + texture<half>) -> Tier-2 (SPIR-V full ALU FP16)
-        #       -> Tier-1 (SPIR-V tex+out FP16 + texture<half>) -> FP32 (100% zero-failure guarantee)
-        if stage == 'frag' and not override_used and fp16_ps_mode != 'off' and not _FP16_FORBID_PAT.search(msl_s):
+        # v23.8: Compiler-grade SPIR-V RelaxedPrecision -> spirv-opt (--target-env=vulkan1.3) -> native MSL half4
+        # Bindless spvDescriptorSet0 stays texture2d<float> (Metal requires float for R32Float/RGBA32Float).
+        # Cascade: Tier-2a (spirv-opt --convert-relaxed-to-half) -> Tier-2b (direct spirv-cross RP) -> FP32
+        if stage == 'frag' and not override_used and fp16_ps_mode != 'off' and not _FP16_FORBID_PAT.search(msl_s) and not _SCALAR_COLOR_OUT_PAT.search(msl_s):
             f4_c = msl_s.count('float4 ')
             smp_c = msl_s.count('.sample(') + msl_s.count('.read(')
-            want_full = (fp16_ps_mode == 'all') or (fp16_ps_mode == 'heavy' and f4_c >= 40 and smp_c >= 3) or (fp16_ps_mode == 'medium' and f4_c >= 16 and smp_c >= 1)
+            want_full = (
+                (fp16_ps_mode == 'all')
+                or (fp16_ps_mode == 'heavy' and f4_c >= 40 and smp_c >= 3)
+                or (fp16_ps_mode == 'medium' and f4_c >= 16 and smp_c >= 1)
+            )
 
-            has_ssa, has_r2h, has_simp, has_dce = fp16_opt_flags
+            has_sroa, has_ssa, has_r2h, has_simp, has_dce, spv_opt_env = fp16_opt_flags
             if want_full and spirv_opt_bin and has_r2h:
-                # Pre-promote local r0..r31 registers to SSA so UV reuse never taints downstream color/lighting ALU!
                 base_spv_for_fp16 = src_spv.read_bytes()
                 if has_ssa:
                     ssa_spv = work_dir / f'{fn_name}_ssa.spv'
+                    ssa_passes = (['--scalar-replacement=100'] if has_sroa else []) + ['--ssa-rewrite']
                     r_ssa = subprocess.run(
-                        [spirv_opt_bin, '--ssa-rewrite', str(src_spv), '-o', str(ssa_spv)],
+                        [spirv_opt_bin, *spv_opt_env, *ssa_passes, str(src_spv), '-o', str(ssa_spv)],
                         capture_output=True, text=True,
                     )
+                    if (r_ssa.returncode != 0 or not ssa_spv.is_file()) and has_sroa:
+                        r_ssa = subprocess.run(
+                            [spirv_opt_bin, *spv_opt_env, '--ssa-rewrite', str(src_spv), '-o', str(ssa_spv)],
+                            capture_output=True, text=True,
+                        )
                     if r_ssa.returncode == 0 and ssa_spv.is_file():
                         base_spv_for_fp16 = ssa_spv.read_bytes()
+                    else:
+                        fp16_diag = 'ssa_fail'
+                        fp16_err_sample = (r_ssa.stderr or '').strip()[:160]
                     ssa_spv.unlink(missing_ok=True)
 
                 dec_spv_b, dec_n = inject_spirv_relaxed_precision(base_spv_for_fp16, tier='full', decorate_vars=False)
-                if dec_n >= 4:
+                if dec_n < 4:
+                    if fp16_diag == 'skip':
+                        fp16_diag = f'dec_low({dec_n})'
+                else:
                     tmp_spv = work_dir / f'{fn_name}_full.spv'
                     f16_spv = work_dir / f'{fn_name}_full_f16.spv'
                     tmp_spv.write_bytes(dec_spv_b)
-                    opt_cmd = [spirv_opt_bin, '--convert-relaxed-to-half']
+                    opt_cmd = [spirv_opt_bin, *spv_opt_env, '--convert-relaxed-to-half']
                     if has_simp:
                         opt_cmd.append('--simplify-instructions')
                     if has_dce:
                         opt_cmd.append('--eliminate-dead-code-aggressive')
                     opt_cmd.extend([str(tmp_spv), '-o', str(f16_spv)])
                     r_f16 = subprocess.run(opt_cmd, capture_output=True, text=True)
-                    if (r_f16.returncode != 0 or not f16_spv.is_file()) and (has_simp or has_dce):
+                    if r_f16.returncode != 0 or not f16_spv.is_file():
                         r_f16 = subprocess.run(
-                            [spirv_opt_bin, '--convert-relaxed-to-half', str(tmp_spv), '-o', str(f16_spv)],
+                            [spirv_opt_bin, '--skip-validation', '--convert-relaxed-to-half', str(tmp_spv), '-o', str(f16_spv)],
                             capture_output=True, text=True,
                         )
                     tmp_spv.unlink(missing_ok=True)
-                    if r_f16.returncode == 0 and f16_spv.is_file():
+                    def _try_sc_and_metal_fp16(spv_file: Path, tag_ok: str):
+                        nonlocal fp16_diag, fp16_err_sample
                         sc_cmd = [
-                            spirv_cross, str(f16_spv), '--msl', '--msl-version', msl_ver, '--msl-ios',
+                            spirv_cross, str(spv_file), '--msl', '--msl-version', msl_ver, '--msl-ios',
                             '--msl-argument-buffers', '--msl-argument-buffer-tier', '2',
                             '--msl-device-argument-buffer', '0', '--msl-device-argument-buffer', '1',
                             '--msl-device-argument-buffer', '2', '--msl-device-argument-buffer', '3',
@@ -686,24 +727,48 @@ def compile_one_shader(task):
                         sc_r = subprocess.run(sc_cmd, capture_output=True, text=True)
                         if sc_r.returncode != 0 and extra_sc_flags:
                             sc_r = subprocess.run([c for c in sc_cmd if c not in extra_sc_flags], capture_output=True, text=True)
+                        if sc_r.returncode != 0:
+                            fp16_diag = 'sc_fail'
+                            fp16_err_sample = (sc_r.stderr or '').strip()[:160]
+                            return None
+                        try:
+                            msl_rp, inf_rp = normalize_entry_point_buffers(sc_r.stdout, fn_name)
+                        except Exception:
+                            msl_rp, inf_rp = '', None
+                        half_hits = (
+                            msl_rp.count('half4 ') + msl_rp.count('half3 ')
+                            + msl_rp.count('half2 ') + msl_rp.count('half ')
+                        )
+                        if half_hits < 4 or inf_rp is None:
+                            fp16_diag = f'half_low({half_hits})'
+                            return None
+                        msl_path.write_text(msl_rp, encoding='utf-8')
+                        mr = subprocess.run([*chosen_cmd, '-c', str(msl_path), '-o', str(air_path)], capture_output=True, text=True)
+                        if mr.returncode == 0:
+                            return (msl_rp, inf_rp, None, inv_applied, use_fast, fm_reason, 2, tag_ok, '')
+                        fp16_diag = 'metal_fail'
+                        fp16_err_sample = (mr.stderr or '').strip()[:160]
+                        return None
+
+                    if r_f16.returncode == 0 and f16_spv.is_file():
+                        res_t2a = _try_sc_and_metal_fp16(f16_spv, 'ok_r2h')
                         f16_spv.unlink(missing_ok=True)
-                        if sc_r.returncode == 0:
-                            try:
-                                msl_rp, inf_rp = normalize_entry_point_buffers(sc_r.stdout, fn_name)
-                            except Exception:
-                                msl_rp, inf_rp = '', None
-                            # Accept FP16 only when real half ALU/registers were emitted (skip zero-gain round-trips)
-                            half_hits = (
-                                msl_rp.count('half4 ') + msl_rp.count('half3 ')
-                                + msl_rp.count('half2 ') + msl_rp.count('half ')
-                            )
-                            if half_hits >= 4 and inf_rp is not None:
-                                msl_path.write_text(msl_rp, encoding='utf-8')
-                                mr = subprocess.run([*chosen_cmd, '-c', str(msl_path), '-o', str(air_path)], capture_output=True, text=True)
-                                if mr.returncode == 0:
-                                    return (msl_rp, inf_rp, None, inv_applied, use_fast, 2)
+                        if res_t2a is not None:
+                            return res_t2a
                     else:
+                        fp16_diag = 'r2h_fail'
+                        fp16_err_sample = (r_f16.stderr or '').strip()[:160]
                         f16_spv.unlink(missing_ok=True)
+
+                    # Tier-2b fallback: direct spirv-cross RelaxedPrecision -> MSL half4 (bypasses spirv-opt)
+                    direct_spv = work_dir / f'{fn_name}_direct_rp.spv'
+                    direct_spv.write_bytes(dec_spv_b)
+                    res_t2b = _try_sc_and_metal_fp16(direct_spv, 'ok_direct_rp')
+                    direct_spv.unlink(missing_ok=True)
+                    if res_t2b is not None:
+                        return res_t2b
+
+            # No Tier-1 texture2d<half> rewrite: bindless heap carries R32Float/RG32Float/RGBA32Float textures.
 
         msl_path.write_text(msl_s, encoding='utf-8')
         mres = subprocess.run(
@@ -721,26 +786,31 @@ def compile_one_shader(task):
                 text=True,
             )
         if mres.returncode != 0:
-            return None, inf, f'metal compile failed: {mres.stderr.strip()}', inv_applied, use_fast, 0
-        return msl_s, inf, None, inv_applied, use_fast, fp16_tier
+            return None, inf, f'metal compile failed: {mres.stderr.strip()}', inv_applied, use_fast, fm_reason, 0, fp16_diag, fp16_err_sample
+        return msl_s, inf, None, inv_applied, use_fast, fm_reason, fp16_tier, fp16_diag, fp16_err_sample
 
     spv_optimized = False
     msl_src = info = err_msg = None
     inv_applied = used_fast = False
+    fm_reason = ''
     fp16_tier = 0
+    fp16_diag = 'skip'
+    fp16_err_sample = ''
     if run_spirv_opt_o and spirv_opt_bin and stage == 'frag' and not override_used:
         opt_spv = work_dir / f'{fn_name}.opt.spv'
+        spv_opt_env = fp16_opt_flags[5]
         r_opt = subprocess.run(
-            [spirv_opt_bin, '-O', str(spv_path), '-o', str(opt_spv)],
+            [spirv_opt_bin, *spv_opt_env, '-O', str(spv_path), '-o', str(opt_spv)],
             capture_output=True, text=True,
         )
         if r_opt.returncode == 0 and opt_spv.is_file():
-            msl_src, info, err_msg, inv_applied, used_fast, fp16_tier = translate_and_compile(opt_spv, allow_fast_math=True)
+            msl_src, info, err_msg, inv_applied, used_fast, fm_reason, fp16_tier, fp16_diag, fp16_err_sample = translate_and_compile(opt_spv, allow_fast_math=True)
             if err_msg is None:
                 spv_optimized = True
+        opt_spv.unlink(missing_ok=True)
 
     if not spv_optimized:
-        msl_src, info, err_msg, inv_applied, used_fast, fp16_tier = translate_and_compile(spv_path, allow_fast_math=True)
+        msl_src, info, err_msg, inv_applied, used_fast, fm_reason, fp16_tier, fp16_diag, fp16_err_sample = translate_and_compile(spv_path, allow_fast_math=True)
         if err_msg is not None:
             return (stem, stage, None, err_msg, info)
 
@@ -759,7 +829,7 @@ def compile_one_shader(task):
         {
             'info': info, 'sig': sig_line, 'structs': set_structs,
             'opt': spv_optimized, 'inv': inv_applied, 'fast': used_fast, 'ovr': override_used,
-            'fp16': fp16_tier, 'samples': samples_cnt, 'disc': has_disc, 'f4': f4_cnt, 'h4': h4_cnt,
+            'fp16': fp16_tier, 'fm_reason': fm_reason, 'fp16_diag': fp16_diag, 'fp16_err': fp16_err_sample, 'samples': samples_cnt, 'disc': has_disc, 'f4': f4_cnt, 'h4': h4_cnt,
         },
     )
 
@@ -781,35 +851,47 @@ def ensure_spirv_cross() -> str:
     raise RuntimeError('spirv-cross not found and could not be installed via Homebrew!')
 
 
-def pack_metalar(air_files: list[str], ar_path: Path):
+def pack_metalar(air_files: list[str], ar_path: Path, metal_ar_bin: list[str]):
+    """Packs all .air files into a .metalar in a SINGLE O(N) metal-ar invocation (fixes O(N^2) 20min bottleneck)."""
+    t0 = time.monotonic()
     if ar_path.exists():
         ar_path.unlink()
-    chunk_size = 200
-    for idx in range(0, len(air_files), chunk_size):
-        subprocess.run(
-            ['xcrun', '-sdk', 'iphoneos', 'metal-ar', 'rcs', str(ar_path), *air_files[idx:idx + chunk_size]],
-            check=True,
-        )
+    if not air_files:
+        return
+    ar_abs = ar_path.resolve()
+    common_dir = Path(air_files[0]).resolve().parent
+    all_same_dir = all(Path(f).resolve().parent == common_dir for f in air_files)
+    names = [Path(f).name for f in air_files] if all_same_dir else air_files
+    run_cwd = str(common_dir) if all_same_dir else None
+    total_arg_bytes = sum(len(x) + 1 for x in names)
+    if total_arg_bytes < 200_000:
+        subprocess.run([*metal_ar_bin, 'rcs', str(ar_abs), *names], cwd=run_cwd, check=True)
+    else:
+        chunk_size = 1000
+        for idx in range(0, len(names), chunk_size):
+            subprocess.run(
+                [*metal_ar_bin, 'rcs', str(ar_abs), *names[idx:idx + chunk_size]],
+                cwd=run_cwd,
+                check=True,
+            )
+    print(f'[METAL][TIME] pack_metalar ({len(air_files)} .air, single_shot={int(total_arg_bytes < 200_000)}): {time.monotonic() - t0:.1f}s', flush=True)
 
 
-def link_metallib_from_archive(game_ar: Path, passes_air: Path, work_dir: Path, out_lib: Path):
+def link_metallib_from_archive(game_ar: Path, passes_air: Path, work_dir: Path, out_lib: Path,
+                               metallib_bin: list[str], metal_ar_bin: list[str]):
     """Links precompiled game_shaders.metalar + freshly compiled naruto_passes.air into out_lib."""
+    t0 = time.monotonic()
     out_lib.parent.mkdir(parents=True, exist_ok=True)
     rc = subprocess.run(
-        ['xcrun', '-sdk', 'iphoneos', 'metallib', str(game_ar), str(passes_air), '-o', str(out_lib)],
+        [*metallib_bin, str(game_ar), str(passes_air), '-o', str(out_lib)],
         capture_output=True, text=True,
     ).returncode
     if rc != 0:
         merged_ar = work_dir / 'naruto_merged.metalar'
         shutil.copy2(game_ar, merged_ar)
-        subprocess.run(
-            ['xcrun', '-sdk', 'iphoneos', 'metal-ar', 'rcs', str(merged_ar), str(passes_air)],
-            check=True,
-        )
-        subprocess.run(
-            ['xcrun', '-sdk', 'iphoneos', 'metallib', str(merged_ar), '-o', str(out_lib)],
-            check=True,
-        )
+        subprocess.run([*metal_ar_bin, 'rcs', str(merged_ar), str(passes_air)], check=True)
+        subprocess.run([*metallib_bin, str(merged_ar), '-o', str(out_lib)], check=True)
+    print(f'[METAL][TIME] metallib link: {time.monotonic() - t0:.1f}s', flush=True)
 
 
 def main():
@@ -852,6 +934,7 @@ def main():
         spirv_opt_bin = shutil.which('spirv-opt')
     run_spirv_opt_o = bool(args.enable_spirv_opt and spirv_opt_bin)
     spv_opt_ver = 'none'
+    has_sroa = False
     has_ssa = False
     has_r2h = False
     has_simp = False
@@ -859,31 +942,38 @@ def main():
     if spirv_opt_bin:
         spv_opt_ver = subprocess.run([spirv_opt_bin, '--version'], capture_output=True, text=True).stdout.strip()
         opt_help = subprocess.run([spirv_opt_bin, '--help'], capture_output=True, text=True).stdout
+        has_sroa = '--scalar-replacement' in opt_help
         has_ssa = '--ssa-rewrite' in opt_help
         has_r2h = '--convert-relaxed-to-half' in opt_help
         has_simp = '--simplify-instructions' in opt_help
         has_dce = '--eliminate-dead-code-aggressive' in opt_help
-    fp16_opt_flags = (has_ssa, has_r2h, has_simp, has_dce)
+
+    metal_bin = resolve_metal_tool('metal')
+    metal_ar_bin = resolve_metal_tool('metal-ar')
+    metallib_bin = resolve_metal_tool('metallib')
+
+    spv_files = sorted(args.spv_dir.glob('*.spv')) if args.spv_dir.is_dir() else []
+    sample_spv = spv_files[0] if spv_files else None
+    spv_opt_env = detect_spirv_opt_target_flags(spirv_opt_bin, sample_spv, args.work, has_ssa)
+    fp16_opt_flags = (has_sroa, has_ssa, has_r2h, has_simp, has_dce, spv_opt_env)
     fast_mask = os.environ.get('NARUTO_FAST_MASK', '').strip()
     overrides_dir = args.overrides_dir if (args.overrides_dir and args.overrides_dir.is_dir()) else None
     print(
-        f'[METAL] v23.0 MAX-60FPS spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_bin or "NONE"} '
-        f'(optO={int(run_spirv_opt_o)}, ssa={int(has_ssa)}, r2h={int(has_r2h)}, simp={int(has_simp)}, dce={int(has_dce)}) '
+        f'[METAL] v23.8 FINAL A19-MAX-CPU+GPU spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_bin or "NONE"} '
+        f'(optO={int(run_spirv_opt_o)}, sroa={int(has_sroa)}, ssa={int(has_ssa)}, r2h={int(has_r2h)}, simp={int(has_simp)}, dce={int(has_dce)}, env={spv_opt_env}) '
         f'| fast_math_ps={args.fast_math_ps} fp16_ps={args.fp16_ps} mask={fast_mask or "none"} overrides={overrides_dir or "none"}',
         flush=True,
     )
 
-    spv_files = sorted(args.spv_dir.glob('*.spv')) if args.spv_dir.is_dir() else []
-    sample_spv = spv_files[0] if spv_files else None
     (
         metal_cmd_strict, metal_cmd_fast, msl_ver, extra_sc_flags, metal_ver, supports_invariant,
-    ) = detect_metal_toolchain_flags(args.work, spirv_cross, sample_spv)
+    ) = detect_metal_toolchain_flags(args.work, spirv_cross, metal_bin, sample_spv)
 
     script_bytes = Path(__file__).read_bytes()
     passes_bytes = args.passes_metal.read_bytes()
 
     h_tc = hashlib.sha256()
-    h_tc.update(b'v23_0_max60_split_shadow_fm_fp16_r2h_simp_dce_cas')
+    h_tc.update(b'v23_8_a19_final_fm_fp16_no_t1_half_tex_vk13_fastar')
     h_tc.update(f'optO={int(run_spirv_opt_o)}|ssa={int(has_ssa)}|r2h={int(has_r2h)}|simp={int(has_simp)}|dce={int(has_dce)}'.encode())
     h_tc.update(script_bytes)
     h_tc.update(metal_ver.encode())
@@ -915,7 +1005,7 @@ def main():
             print(f'[METAL][FAST-RELINK] Recompiling {args.passes_metal.name} (-ffast-math) against exact {game_ar_cache.name}...', flush=True)
             passes_air = args.work / 'naruto_passes.air'
             subprocess.run([*metal_cmd_fast, '-c', str(args.passes_metal), '-o', str(passes_air)], check=True)
-            link_metallib_from_archive(game_ar_cache, passes_air, args.work, args.out)
+            link_metallib_from_archive(game_ar_cache, passes_air, args.work, args.out, metallib_bin, metal_ar_bin)
             shutil.copy2(args.out, fast_cached_lib)
             print(f'[METAL][OK] Fast-relinked {args.out} ({args.out.stat().st_size / 1024:.1f} KB)', flush=True)
             return
@@ -973,6 +1063,10 @@ def main():
         vs_samples = []
         ps_samples = []
         heavy_ps = []
+        fm_reasons = Counter()
+        fp16_diags = Counter()
+        fp16_err_samples: list[str] = []
+        t_compile_start = time.monotonic()
 
         with ProcessPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             futs = [pool.submit(compile_one_shader, t) for t in tasks]
@@ -1000,6 +1094,12 @@ def main():
                             inv_hits += 1
                         if meta.get('fast'):
                             fast_hits += 1
+                        if stage == 'frag':
+                            fm_reasons[meta.get('fm_reason', 'unk')] += 1
+                            fp16_diags[meta.get('fp16_diag', 'skip')] += 1
+                            fe = meta.get('fp16_err', '')
+                            if fe and len(fp16_err_samples) < 3 and fe not in fp16_err_samples:
+                                fp16_err_samples.append(f'{stem}: {fe}')
                         if meta.get('fp16') == 2:
                             fp16_full_hits += 1
                         elif meta.get('fp16') == 1:
@@ -1038,25 +1138,29 @@ def main():
 
         game_count = len(game_airs)
         print(
-            f'[METAL][V22] Compiled {game_count} shaders (VS={vs_count} invariant={inv_hits}, '
+            f'[METAL][V23.8] Compiled {game_count} shaders in {time.monotonic() - t_compile_start:.1f}s '
+            f'(VS={vs_count} invariant={inv_hits}, '
             f'PS={ps_count} fastMath={fast_hits} strict={ps_count - fast_hits}, '
-            f'fp16Full={fp16_full_hits} fp16TexOut={fp16_tex_hits}, '
+            f'fp16Full={fp16_full_hits} fp16Tex={fp16_tex_hits}, '
             f'spirvOpt={opt_hits}, overrides={ovr_hits})',
             flush=True,
         )
+        print(f'[METAL][DIAG] fastMath_reasons={dict(fm_reasons)} | fp16_diag={dict(fp16_diags)}', flush=True)
+        for es in fp16_err_samples:
+            print(f'[METAL][FP16_SAMPLE_ERR] {es}', flush=True)
         if heavy_ps:
             heavy_ps.sort(reverse=True)
             print('[METAL][HEAVY_PS] Top 12 heaviest fragment shaders:', flush=True)
             for sc, st, smp, dsc, f4, h4, fm, fp in heavy_ps[:12]:
                 print(f'  score={sc:3d} {st} samples={smp} discard={int(dsc)} float4={f4} half4={h4} fast={int(fm)} fp16Tier={fp}', flush=True)
-        pack_metalar(sorted(game_airs), game_ar_work)
+        pack_metalar(sorted(game_airs), game_ar_work, metal_ar_bin)
         if game_ar_cache:
             game_ar_cache.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(game_ar_work, game_ar_cache)
             if game_ar_sig_file:
                 game_ar_sig_file.write_text(game_sig)
 
-    link_metallib_from_archive(game_ar_work, passes_air, args.work, args.out)
+    link_metallib_from_archive(game_ar_work, passes_air, args.work, args.out, metallib_bin, metal_ar_bin)
     label = f'{game_count} game + 1 pass' if game_count >= 0 else 'cached game + fresh pass'
     print(f'[METAL][OK] Built {args.out} ({label}, {args.out.stat().st_size / 1024:.1f} KB)', flush=True)
 

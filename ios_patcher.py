@@ -3,6 +3,7 @@
 from pathlib import Path
 import re
 import shutil
+import struct
 
 MACH_VM_IOS_SHIM = r'''#include <TargetConditionals.h>
 #if TARGET_OS_IPHONE
@@ -2054,11 +2055,21 @@ def patch_app_cmake(pc: Path):
         updated = _transform_cmake_blocks(text, ('find_package',), handle_find_pkg)
         updated = _transform_cmake_blocks(updated, ('target_link_libraries',), handle_link_libs)
         updated = manifest_re.sub('narutorise_manifest.ios.toml', updated)
+        recomp_flags_snippet = (
+            '\nif(IOS)\n'
+            '    file(GLOB_RECURSE _naruto_ios_recomp_srcs "${CMAKE_CURRENT_SOURCE_DIR}/generated/*_recomp.*.cpp")\n'
+            '    if(_naruto_ios_recomp_srcs)\n'
+            '        set_source_files_properties(${_naruto_ios_recomp_srcs} PROPERTIES COMPILE_OPTIONS "-fno-strict-aliasing;-ffp-contract=off")\n'
+            '    endif()\n'
+            'endif()\n'
+        )
         if not inserted[0]:
             updated = updated + snippet
+        if "_naruto_ios_recomp_srcs" not in updated:
+            updated = updated + recomp_flags_snippet
         return updated
 
-    patch_file(cmakelists, transform, tag='APP_CMAKE_IOS_V3', is_cmake=True)
+    patch_file(cmakelists, transform, tag='APP_CMAKE_IOS_V4', is_cmake=True)
 
     cmake_dir = pc / 'app/cmake'
     if cmake_dir.is_dir():
@@ -5892,8 +5903,2774 @@ def patch_ios_native_settings(pc: Path):
     patch_file(target, transform, tag='IOS_NATIVE_SETTINGS_V2')
 
 
+
+
+# ============================================================================
+# v23.3 Apple A19 ARM64 FULL CPU Optimizations
+# (Perm FZ/DN + 64-bit Heap Bitmap + 16MB Phys Pool + NEON Math Hooks +
+#  16-slot Indirect Cache + APFS Case-Insensitive Saves + 12 Post-Codegen Passes)
+# ============================================================================
+
+IOS_MATH_HOOKS_CPP = r"""// Native Apple A19 ARM64 NEON & C++ hot-path hooks for Naruto: Rise of a Ninja (v23.3).
+// Covers #1 hottest main-thread function (sub_8254EF68 4x4 BE matrix multiply) and
+// open-world Konoha octree traversal loops (sub_825E2838, sub_825E2298).
+// Runtime opt-out: set NARUTO_IOS_MATH_HOOKS=0 in ios_env.txt.
+#include <TargetConditionals.h>
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+
+#include <arm_neon.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include <rex/hook.h>
+#include <rex/ppc/context.h>
+#include <rex/ppc/func.h>
+
+namespace {
+
+[[gnu::always_inline]] static inline bool NarutoIosMathHooksEnabled() noexcept {
+  static int s_enabled = -1;
+  if (__builtin_expect(s_enabled < 0, 0)) {
+    const char* v = std::getenv("NARUTO_IOS_MATH_HOOKS");
+    s_enabled = (v && v[0] == '0') ? 0 : 1;
+    std::fprintf(stderr, "[ios_math_hooks] v23.3 ARM64 NEON matrix/octree hooks: %s\n",
+                 s_enabled ? "ENABLED" : "DISABLED (NARUTO_IOS_MATH_HOOKS=0)");
+  }
+  return s_enabled != 0;
+}
+
+[[gnu::always_inline]] static inline uint32_t LoadBEU32(const void* ptr) noexcept {
+  uint32_t v = 0;
+  std::memcpy(&v, ptr, sizeof(v));
+  return __builtin_bswap32(v);
+}
+
+[[gnu::always_inline]] static inline void StoreBEU32(void* ptr, uint32_t val) noexcept {
+  const uint32_t be = __builtin_bswap32(val);
+  std::memcpy(ptr, &be, sizeof(be));
+}
+
+[[gnu::always_inline]] static inline float32x4_t LoadBEVector(const void* ptr) noexcept {
+  const uint8x16_t raw = vld1q_u8(reinterpret_cast<const uint8_t*>(ptr));
+  return vreinterpretq_f32_u8(vrev32q_u8(raw));
+}
+
+[[gnu::always_inline]] static inline void StoreBEVector(void* ptr, float32x4_t vec) noexcept {
+  const uint8x16_t rev = vrev32q_u8(vreinterpretq_u8_f32(vec));
+  vst1q_u8(reinterpret_cast<uint8_t*>(ptr), rev);
+}
+
+}  // namespace
+
+REX_EXTERN(__imp__sub_8254EF68);
+REX_EXTERN(__imp__sub_825E2838);
+REX_EXTERN(__imp__sub_825E24C0);
+REX_EXTERN(__imp__sub_825E2298);
+REX_EXTERN(__imp__sub_825E1EF0);
+
+// sub_8254EF68: 4x4 big-endian matrix multiply (affine fastpath in ARM64 NEON; projective falls back).
+REX_HOOK_RAW(sub_8254EF68) {
+  if (__builtin_expect(!NarutoIosMathHooksEnabled(), 0)) {
+    __imp__sub_8254EF68(ctx, base);
+    return;
+  }
+
+  const uint8_t* const p1 = base + ctx.r4.u32;
+  const uint8_t* const p2 = base + ctx.r5.u32;
+  uint8_t* const pd = base + ctx.r3.u32;
+
+  const uint32_t flags1 = LoadBEU32(p1 + 64);
+  const uint32_t flags2 = LoadBEU32(p2 + 64);
+  if (__builtin_expect(((flags1 | flags2) & 8u) != 0u, 0)) {
+    __imp__sub_8254EF68(ctx, base);
+    return;
+  }
+
+  float32x4_t b0 = vsetq_lane_f32(0.0f, LoadBEVector(p2 + 0), 3);
+  float32x4_t b1 = vsetq_lane_f32(0.0f, LoadBEVector(p2 + 16), 3);
+  float32x4_t b2 = vsetq_lane_f32(0.0f, LoadBEVector(p2 + 32), 3);
+  float32x4_t b3 = vsetq_lane_f32(1.0f, LoadBEVector(p2 + 48), 3);
+
+  const float32x4_t a0 = LoadBEVector(p1 + 0);
+  float32x4_t r0 = vmulq_laneq_f32(b1, a0, 1);
+  r0 = vfmaq_laneq_f32(r0, b0, a0, 0);
+  r0 = vfmaq_laneq_f32(r0, b2, a0, 2);
+
+  const float32x4_t a1 = LoadBEVector(p1 + 16);
+  float32x4_t r1 = vmulq_laneq_f32(b1, a1, 1);
+  r1 = vfmaq_laneq_f32(r1, b0, a1, 0);
+  r1 = vfmaq_laneq_f32(r1, b2, a1, 2);
+
+  const float32x4_t a2 = LoadBEVector(p1 + 32);
+  float32x4_t r2 = vmulq_laneq_f32(b1, a2, 1);
+  r2 = vfmaq_laneq_f32(r2, b0, a2, 0);
+  r2 = vfmaq_laneq_f32(r2, b2, a2, 2);
+
+  const float32x4_t a3 = LoadBEVector(p1 + 48);
+  float32x4_t r3 = vmulq_laneq_f32(b1, a3, 1);
+  r3 = vfmaq_laneq_f32(r3, b0, a3, 0);
+  r3 = vfmaq_laneq_f32(r3, b2, a3, 2);
+  r3 = vaddq_f32(r3, b3);
+
+  uint32_t dst_flags = ((flags1 | flags2) & 4u) ? 4u : 0u;
+  const uint32_t tx = vgetq_lane_u32(vreinterpretq_u32_f32(r3), 0);
+  const uint32_t ty = vgetq_lane_u32(vreinterpretq_u32_f32(r3), 1);
+  const uint32_t tz = vgetq_lane_u32(vreinterpretq_u32_f32(r3), 2);
+  if (((tx | ty | tz) & 0x7FFFFFFFu) != 0u) {
+    dst_flags |= 2u;
+  }
+
+  StoreBEVector(pd + 0, r0);
+  StoreBEVector(pd + 16, r1);
+  StoreBEVector(pd + 32, r2);
+  StoreBEVector(pd + 48, r3);
+  StoreBEU32(pd + 64, dst_flags);
+}
+
+// sub_825E2838: Octree active element flag update & conditional dispatch to sub_825E24C0.
+REX_HOOK_RAW(sub_825E2838) {
+  if (__builtin_expect(!NarutoIosMathHooksEnabled(), 0)) {
+    __imp__sub_825E2838(ctx, base);
+    return;
+  }
+
+  const uint8_t* const node_ptr = base + ctx.r3.u32;
+  const uint32_t count = LoadBEU32(node_ptr + 8);
+  if (count == 0u) return;
+
+  const uint64_t arg1 = ctx.r4.u64;
+  const uint64_t arg2 = ctx.r5.u64;
+  const uint8_t* const items = base + LoadBEU32(node_ptr + 4);
+
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t item_va = LoadBEU32(items + i * 4u);
+    uint8_t* const flags_ptr = base + item_va + 4u;
+    const uint32_t flags = LoadBEU32(flags_ptr) | 4u;
+    StoreBEU32(flags_ptr, flags);
+    if (flags & 0x40000u) {
+      ctx.r3.u64 = arg1;
+      ctx.r4.u64 = arg2;
+      ctx.r5.u64 = item_va;
+      __imp__sub_825E24C0(ctx, base);
+    }
+  }
+}
+
+// sub_825E2298: Octree element traversal forwarding unflagged items to sub_825E1EF0.
+REX_HOOK_RAW(sub_825E2298) {
+  if (__builtin_expect(!NarutoIosMathHooksEnabled(), 0)) {
+    __imp__sub_825E2298(ctx, base);
+    return;
+  }
+
+  const uint8_t* const node_ptr = base + ctx.r3.u32;
+  const uint32_t count = LoadBEU32(node_ptr + 8);
+  if (count == 0u) return;
+
+  const double f1_val = ctx.f1.f64;
+  const uint8_t* const items = base + LoadBEU32(node_ptr + 4);
+
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t item_va = LoadBEU32(items + i * 4u);
+    const uint32_t flags = LoadBEU32(base + item_va + 4u);
+    if ((flags & 0x10200004u) == 0u) {
+      ctx.r3.u64 = item_va;
+      ctx.f1.f64 = f1_val;
+      __imp__sub_825E1EF0(ctx, base);
+    }
+  }
+}
+
+#endif  // __APPLE__ && TARGET_OS_IPHONE
+"""
+
+
+IOS_HEAP_BITMAP_METHODS_CPP = r"""
+static inline bool NarutoIosHeapBitmapEnabled() noexcept {
+  static int s_en = -1;
+  if (__builtin_expect(s_en < 0, 0)) {
+    const char* v = std::getenv("NARUTO_IOS_HEAP_BITMAP");
+    s_en = (v && v[0] == '0') ? 0 : 1;
+  }
+  return s_en != 0;
+}
+
+void BaseHeap::SetFreeBits(uint32_t start_page, uint32_t count, bool free) {
+  if (free_bits_.empty() || !count) return;
+  uint32_t end_page = start_page + count - 1;
+  uint32_t start_word = start_page / 64;
+  uint32_t end_word = end_page / 64;
+  uint32_t start_bit = start_page % 64;
+  uint32_t end_bit = end_page % 64;
+  if (start_word == end_word) {
+    uint64_t mask = (count >= 64) ? ~0ULL : (((1ULL << count) - 1) << start_bit);
+    if (free) free_bits_[start_word] |= mask;
+    else free_bits_[start_word] &= ~mask;
+    return;
+  }
+  uint64_t first_mask = (~0ULL) << start_bit;
+  if (free) free_bits_[start_word] |= first_mask;
+  else free_bits_[start_word] &= ~first_mask;
+  for (uint32_t w = start_word + 1; w < end_word; ++w) {
+    free_bits_[w] = free ? (~0ULL) : 0ULL;
+  }
+  uint64_t last_mask = (end_bit == 63) ? (~0ULL) : ((1ULL << (end_bit + 1)) - 1);
+  if (free) free_bits_[end_word] |= last_mask;
+  else free_bits_[end_word] &= ~last_mask;
+}
+
+bool BaseHeap::IsRangeFreeBitmap(uint32_t start_page, uint32_t count) const {
+  if (free_bits_.empty() || !count) return false;
+  uint32_t end_page = start_page + count - 1;
+  uint32_t start_word = start_page / 64;
+  uint32_t end_word = end_page / 64;
+  uint32_t start_bit = start_page % 64;
+  uint32_t end_bit = end_page % 64;
+  if (start_word == end_word) {
+    uint64_t mask = (count >= 64) ? ~0ULL : (((1ULL << count) - 1) << start_bit);
+    return (free_bits_[start_word] & mask) == mask;
+  }
+  uint64_t first_mask = (~0ULL) << start_bit;
+  if ((free_bits_[start_word] & first_mask) != first_mask) return false;
+  for (uint32_t w = start_word + 1; w < end_word; ++w) {
+    if (free_bits_[w] != ~0ULL) return false;
+  }
+  uint64_t last_mask = (end_bit == 63) ? (~0ULL) : ((1ULL << (end_bit + 1)) - 1);
+  return (free_bits_[end_word] & last_mask) == last_mask;
+}
+
+uint32_t BaseHeap::FindFreeRangeBitmap(uint32_t low_page_number, uint32_t high_page_number,
+                                       uint32_t page_count, uint32_t page_scan_stride,
+                                       bool top_down) const {
+  if (page_count > high_page_number + 1 - low_page_number) return UINT_MAX;
+  uint32_t max_base_page_number = high_page_number + 1 - page_count;
+  if (top_down) {
+    max_base_page_number -= max_base_page_number % page_scan_stride;
+    for (int64_t base_page_number = max_base_page_number; base_page_number >= (int64_t)low_page_number;
+         base_page_number -= page_scan_stride) {
+      uint32_t word_idx = uint32_t(base_page_number) / 64;
+      uint64_t w = free_bits_[word_idx];
+      if (w == 0ULL) {
+        int64_t skip_to = int64_t(word_idx) * 64 - 1;
+        if (skip_to < (int64_t)low_page_number) break;
+        skip_to -= skip_to % page_scan_stride;
+        base_page_number = skip_to + page_scan_stride;
+        continue;
+      }
+      uint32_t bit_idx = uint32_t(base_page_number) % 64;
+      if ((w & (1ULL << bit_idx)) == 0ULL) continue;
+      if (IsRangeFreeBitmap(uint32_t(base_page_number), page_count)) return uint32_t(base_page_number);
+      uint64_t remaining_in_word = (w >> bit_idx);
+      uint32_t bits_to_check = std::min(page_count, 64u - bit_idx);
+      uint64_t expected_mask = (bits_to_check >= 64) ? ~0ULL : ((1ULL << bits_to_check) - 1);
+      if ((remaining_in_word & expected_mask) != expected_mask) {
+        uint64_t zero_bits = ~remaining_in_word & expected_mask;
+        uint32_t first_zero = __builtin_ctzll(zero_bits);
+        uint32_t taken_page = uint32_t(base_page_number) + first_zero;
+        if (page_count > taken_page) break;
+        int64_t skip_to = int64_t(taken_page) - page_count;
+        skip_to -= skip_to % page_scan_stride;
+        base_page_number = skip_to + page_scan_stride;
+      }
+    }
+  } else {
+    const uint32_t phase = low_page_number % page_scan_stride;
+    auto align_up_phase = [page_scan_stride, phase](int64_t p) -> int64_t {
+      int64_t rem = p % page_scan_stride;
+      int64_t diff = int64_t(phase) - rem;
+      if (diff < 0) diff += page_scan_stride;
+      return p + diff;
+    };
+    for (int64_t base_page_number = low_page_number; base_page_number <= int64_t(max_base_page_number);
+         base_page_number += page_scan_stride) {
+      uint32_t word_idx = uint32_t(base_page_number) / 64;
+      uint64_t w = free_bits_[word_idx];
+      if (w == 0ULL) {
+        int64_t next = align_up_phase(int64_t(word_idx + 1) * 64);
+        base_page_number = next - page_scan_stride;
+        continue;
+      }
+      uint32_t bit_idx = uint32_t(base_page_number) % 64;
+      if ((w & (1ULL << bit_idx)) == 0ULL) continue;
+      if (IsRangeFreeBitmap(uint32_t(base_page_number), page_count)) return uint32_t(base_page_number);
+      uint64_t remaining_in_word = (w >> bit_idx);
+      uint32_t bits_to_check = std::min(page_count, 64u - bit_idx);
+      uint64_t expected_mask = (bits_to_check >= 64) ? ~0ULL : ((1ULL << bits_to_check) - 1);
+      if ((remaining_in_word & expected_mask) != expected_mask) {
+        uint64_t zero_bits = ~remaining_in_word & expected_mask;
+        uint32_t first_zero = __builtin_ctzll(zero_bits);
+        int64_t taken_page = base_page_number + first_zero;
+        int64_t next = align_up_phase(taken_page + 1);
+        base_page_number = next - page_scan_stride;
+      }
+    }
+  }
+  return UINT_MAX;
+}
+"""
+
+
+IOS_PHYS_POOL_CPP = r"""
+namespace {
+struct NarutoPhysicalPoolBlock {
+  uint32_t addr = 0;
+  uint32_t size = 0;
+  uint32_t protect_bits = 0;
+  uint32_t alignment = 0;
+};
+
+class NarutoPhysicalMemoryPool {
+ public:
+  static inline bool Enabled() noexcept {
+    static int s_en = -1;
+    if (__builtin_expect(s_en < 0, 0)) {
+      const char* v = std::getenv("NARUTO_IOS_PHYS_POOL");
+      s_en = (v && v[0] == '0') ? 0 : 1;
+    }
+    return s_en != 0;
+  }
+
+  static inline size_t MaxBytes() noexcept {
+    static size_t s_max = 0;
+    if (__builtin_expect(s_max == 0, 0)) {
+      long mb = 16;
+      if (const char* v = std::getenv("NARUTO_IOS_PHYS_POOL_MB"); v && v[0]) {
+        mb = std::clamp<long>(std::strtol(v, nullptr, 10), 1L, 64L);
+      }
+      s_max = static_cast<size_t>(mb) * 1024u * 1024u;
+    }
+    return s_max;
+  }
+
+  bool TryAlloc(uint32_t size, uint32_t protect_bits, uint32_t alignment, uint32_t* out_addr) {
+    if (!Enabled()) return false;
+    std::lock_guard lock(mutex_);
+    for (size_t i = 0; i < free_blocks_.size(); ++i) {
+      const auto& b = free_blocks_[i];
+      if (b.size == size && b.protect_bits == protect_bits &&
+          (alignment == 0u || (b.addr % alignment) == 0u)) {
+        *out_addr = b.addr;
+        allocated_blocks_[b.addr] = b;
+        total_pooled_bytes_ -= b.size;
+        free_blocks_.erase(free_blocks_.begin() + i);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void RecordAlloc(uint32_t addr, uint32_t size, uint32_t protect_bits, uint32_t alignment) {
+    if (!Enabled()) return;
+    std::lock_guard lock(mutex_);
+    allocated_blocks_[addr] = {addr, size, protect_bits, alignment};
+  }
+
+  bool TryFree(uint32_t addr) {
+    if (!Enabled()) return false;
+    std::lock_guard lock(mutex_);
+    auto it = allocated_blocks_.find(addr);
+    if (it == allocated_blocks_.end()) return false;
+    NarutoPhysicalPoolBlock b = it->second;
+    allocated_blocks_.erase(it);
+    if (total_pooled_bytes_ + b.size <= MaxBytes()) {
+      free_blocks_.push_back(b);
+      total_pooled_bytes_ += b.size;
+      return true;
+    }
+    return false;
+  }
+
+  bool DrainAll(std::vector<uint32_t>& out_addrs) {
+    std::lock_guard lock(mutex_);
+    if (free_blocks_.empty()) return false;
+    out_addrs.reserve(free_blocks_.size());
+    for (const auto& b : free_blocks_) out_addrs.push_back(b.addr);
+    free_blocks_.clear();
+    total_pooled_bytes_ = 0;
+    return true;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::vector<NarutoPhysicalPoolBlock> free_blocks_;
+  std::unordered_map<uint32_t, NarutoPhysicalPoolBlock> allocated_blocks_;
+  size_t total_pooled_bytes_ = 0;
+};
+
+static NarutoPhysicalMemoryPool g_naruto_physical_pool;
+}  // namespace
+"""
+
+def patch_sdk_perm_fz_dn(sdk: Path):
+    """Permanently enables ARM64 FZ/FZ16 + DN in FPSCR on iOS so pipeline-flushing msr fpcr instructions
+    never fire during gameplay (compile-time opt-out: -DNARUTO_IOS_PERM_FZ_OFF=1)."""
+    fpscr_h = sdk / 'include/rex/platform/fpscr.h'
+    ctx_h = sdk / 'include/rex/ppc/context.h'
+    if not fpscr_h.is_file() or not ctx_h.is_file():
+        print('[PATCH][FZ][SKIP] fpscr.h or ppc/context.h missing', flush=True)
+        return
+
+    marker = make_marker('SDK_PERM_FZ_DN_V1')
+    f_raw = fpscr_h.read_text(encoding='utf-8', errors='replace')
+    c_raw = ctx_h.read_text(encoding='utf-8', errors='replace')
+    if marker in f_raw and marker in c_raw:
+        return
+
+    arm_idx = f_raw.find('defined(__aarch64__)')
+    if arm_idx < 0:
+        print('[PATCH][FZ][SKIP] ARM64 block not found in fpscr.h', flush=True)
+        return
+    init_re = re.compile(
+        r'(static\s+inline\s+void\s+InitHostExceptions\s*\(\s*u32&\s+csr\s*\)\s*(?:noexcept\s*)?\{[\s\S]*?csr\s*&=\s*~ExceptionMask\s*;)'
+    )
+    m_init = init_re.search(f_raw, arm_idx)
+    if not m_init:
+        print('[PATCH][FZ][SKIP] InitHostExceptions anchor not matched in fpscr.h', flush=True)
+        return
+    f_new = (
+        f_raw[:m_init.end()]
+        + '\n#if defined(__APPLE__) && TARGET_OS_IPHONE && !defined(NARUTO_IOS_PERM_FZ_OFF)\n'
+          '    csr |= FlushMask | (1u << 25);  // Permanent FZ/FZ16 + DN on Apple Silicon\n'
+          '#endif'
+        + f_raw[m_init.end():]
+    )
+    if 'TargetConditionals.h' not in f_new:
+        f_new = '#if defined(__APPLE__)\n#include <TargetConditionals.h>\n#endif\n' + f_new
+
+    dis_re = re.compile(r'(inline\s+void\s+disableFlushMode(?:Unconditional)?\s*\(\s*\)\s*(?:noexcept\s*)?\{)')
+    hits = list(dis_re.finditer(c_raw))
+    if not hits:
+        print('[PATCH][FZ][SKIP] disableFlushMode anchor not matched in ppc/context.h', flush=True)
+        return
+    c_new = dis_re.sub(
+        r'\1\n'
+        '#if defined(__APPLE__) && TARGET_OS_IPHONE && defined(__aarch64__) && !defined(NARUTO_IOS_PERM_FZ_OFF)\n'
+        '    return;\n'
+        '#endif',
+        c_raw,
+    )
+    en_unc_re = re.compile(r'(inline\s+void\s+enableFlushModeUnconditional\s*\(\s*\)\s*(?:noexcept\s*)?\{)')
+    c_new = en_unc_re.sub(
+        r'\1\n'
+        '#if defined(__APPLE__) && TARGET_OS_IPHONE && defined(__aarch64__) && !defined(NARUTO_IOS_PERM_FZ_OFF)\n'
+        '    if ((csr & FlushMask) == FlushMask) return;\n'
+        '#endif',
+        c_new,
+    )
+    if 'TargetConditionals.h' not in c_new:
+        c_new = '#if defined(__APPLE__)\n#include <TargetConditionals.h>\n#endif\n' + c_new
+
+    fpscr_h.write_text(f'{marker}\n{f_new}', encoding='utf-8')
+    ctx_h.write_text(f'{marker}\n{c_new}', encoding='utf-8')
+    print(f'[PATCH][OK] Permanent ARM64 FZ/DN applied to fpscr.h + ppc/context.h ({len(hits)} disableFlushMode hooks)', flush=True)
+
+
+def patch_sdk_heap_bitmap(sdk: Path):
+    """Atomic 64-bit L1-resident free-page bitmap (BaseHeap::free_bits_) for xmemory.h + xmemory.cpp.
+    Replaces linear 131,072-page scans in BaseHeap::AllocRange with __builtin_ctzll word scans.
+    Runtime opt-out: NARUTO_IOS_HEAP_BITMAP=0 in ios_env.txt."""
+    xh = sdk / 'include/rex/system/xmemory.h'
+    xc = sdk / 'src/system/xmemory.cpp'
+    if not xh.is_file() or not xc.is_file():
+        print('[PATCH][HEAP_BMP][SKIP] xmemory.h or xmemory.cpp missing', flush=True)
+        return
+    marker = make_marker('SDK_HEAP_BITMAP_V1')
+    h_raw = xh.read_text(encoding='utf-8', errors='replace')
+    c_raw = xc.read_text(encoding='utf-8', errors='replace')
+    if marker in h_raw and marker in c_raw:
+        return
+    if 'free_bits_' in h_raw or 'free_bits_' in c_raw:
+        print('[PATCH][HEAP_BMP][SKIP] free_bits_ already present in SDK', flush=True)
+        return
+
+    h_anchor = '  std::vector<PageEntry> page_table_;'
+    if h_raw.count(h_anchor) != 1:
+        print('[PATCH][HEAP_BMP][SKIP] page_table_ anchor miss in xmemory.h', flush=True)
+        return
+    h_new = h_raw.replace(
+        h_anchor,
+        '  void SetFreeBits(uint32_t start_page, uint32_t page_count, bool free);\n'
+        '  bool IsRangeFreeBitmap(uint32_t start_page, uint32_t page_count) const;\n'
+        '  uint32_t FindFreeRangeBitmap(uint32_t low_page, uint32_t high_page, uint32_t page_count,\n'
+        '                               uint32_t page_scan_stride, bool top_down) const;\n'
+        '  std::vector<PageEntry> page_table_;\n'
+        '  std::vector<uint64_t> free_bits_;',
+        1,
+    )
+
+    c_new = c_raw
+    if '<cstdlib>' not in c_new:
+        c_new = '#include <cstdlib>\n' + c_new
+    if '<climits>' not in c_new:
+        c_new = '#include <climits>\n' + c_new
+
+    init_old = (
+        '  page_table_.resize(heap_size / page_size);\n'
+        '  unreserved_page_count_ = uint32_t(page_table_.size());\n'
+        '}'
+    )
+    init_new = (
+        '  page_table_.resize(heap_size / page_size);\n'
+        '  unreserved_page_count_ = uint32_t(page_table_.size());\n'
+        '  free_bits_.assign((page_table_.size() + 63) / 64, ~0ULL);\n'
+        '  uint32_t excess = uint32_t(((page_table_.size() + 63) / 64) * 64 - page_table_.size());\n'
+        '  if (excess > 0 && !free_bits_.empty()) {\n'
+        '    free_bits_.back() &= (~0ULL >> excess);\n'
+        '  }\n'
+        '}'
+    )
+    if c_new.count(init_old) != 1:
+        print('[PATCH][HEAP_BMP][SKIP] Initialize anchor miss in xmemory.cpp', flush=True)
+        return
+    c_new = c_new.replace(init_old, init_new, 1)
+
+    dispose_re = re.compile(r'(void\s+BaseHeap::Dispose\s*\(\s*\)\s*\{[\s\S]*?\n\})')
+    m_disp = dispose_re.search(c_new)
+    if not m_disp:
+        print('[PATCH][HEAP_BMP][SKIP] Dispose anchor miss in xmemory.cpp', flush=True)
+        return
+    disp_body = m_disp.group(1)
+    disp_patched = disp_body[:-1] + '  free_bits_.clear();\n}' + IOS_HEAP_BITMAP_METHODS_CPP
+    c_new = c_new[:m_disp.start()] + disp_patched + c_new[m_disp.end():]
+
+    reset_old = '  std::memset(page_table_.data(), 0, sizeof(PageEntry) * page_table_.size());'
+    reset_new = (
+        '  std::memset(page_table_.data(), 0, sizeof(PageEntry) * page_table_.size());\n'
+        '  free_bits_.assign((page_table_.size() + 63) / 64, ~0ULL);\n'
+        '  uint32_t excess = uint32_t(((page_table_.size() + 63) / 64) * 64 - page_table_.size());\n'
+        '  if (excess > 0 && !free_bits_.empty()) {\n'
+        '    free_bits_.back() &= (~0ULL >> excess);\n'
+        '  }'
+    )
+    if c_new.count(reset_old) != 1:
+        print('[PATCH][HEAP_BMP][SKIP] Reset anchor miss in xmemory.cpp', flush=True)
+        return
+    c_new = c_new.replace(reset_old, reset_new, 1)
+
+    restore_re = re.compile(r'(bool\s+BaseHeap::Restore\s*\([^)]*\)\s*\{[\s\S]*?)(\n  return true;\n\})')
+    m_rest = restore_re.search(c_new)
+    if m_rest:
+        rest_rebuild = (
+            '\n  free_bits_.assign((page_table_.size() + 63) / 64, 0ULL);\n'
+            '  for (size_t i = 0; i < page_table_.size(); ++i) {\n'
+            '    if (!page_table_[i].state) free_bits_[i / 64] |= (1ULL << (i % 64));\n'
+            '  }'
+        )
+        c_new = c_new[:m_rest.start(2)] + rest_rebuild + c_new[m_rest.start(2):]
+
+    state_set_pat = re.compile(
+        r'(    page_entry\.state = memory::kMemoryAllocationReserve \| allocation_type;\n  \}\n)'
+    )
+    n_sets = len(state_set_pat.findall(c_new))
+    if n_sets < 2:
+        print(f'[PATCH][HEAP_BMP][SKIP] Expected >=2 Alloc page_entry.state loops, found {n_sets}', flush=True)
+        return
+    c_new = state_set_pat.sub(r'\1  SetFreeBits(start_page_number, page_count, false);\n', c_new)
+
+    rel_old = (
+        '    page_entry.qword = 0;\n'
+        '    unreserved_page_count_++;\n'
+        '  }\n'
+    )
+    if c_new.count(rel_old) != 1:
+        print('[PATCH][HEAP_BMP][SKIP] Release anchor miss in xmemory.cpp', flush=True)
+        return
+    c_new = c_new.replace(
+        rel_old,
+        rel_old + '  SetFreeBits(base_page_number, base_page_entry.region_page_count, true);\n',
+        1,
+    )
+
+    ar_start = (
+        '  uint32_t page_scan_stride = alignment >> page_size_shift_;\n'
+        '  uint32_t max_base_page_number = high_page_number + 1 - page_count;\n'
+        '  if (top_down) {'
+    )
+    ar_end = '  if (start_page_number == UINT_MAX || end_page_number == UINT_MAX) {'
+    if c_new.count(ar_start) != 1 or c_new.count(ar_end) != 1:
+        print('[PATCH][HEAP_BMP][SKIP] AllocRange scan anchors not matched in xmemory.cpp', flush=True)
+        return
+    p0 = c_new.index(ar_start)
+    p1 = c_new.index(ar_end, p0)
+    ar_head = (
+        '  uint32_t page_scan_stride = alignment >> page_size_shift_;\n'
+        '  uint32_t max_base_page_number = high_page_number + 1 - page_count;\n'
+        '  if (NarutoIosHeapBitmapEnabled() && !free_bits_.empty()) {\n'
+        '    start_page_number = FindFreeRangeBitmap(low_page_number, high_page_number, page_count,\n'
+        '                                            page_scan_stride, top_down);\n'
+        '    if (start_page_number != UINT_MAX) end_page_number = start_page_number + page_count - 1;\n'
+        '  } else {\n'
+        '  if (top_down) {'
+    )
+    mid_scan = c_new[p0 + len(ar_start):p1]
+    c_new = c_new[:p0] + ar_head + mid_scan + '  }\n' + c_new[p1:]
+
+    xh.write_text(f'{marker}\n{h_new}', encoding='utf-8')
+    xc.write_text(f'{marker}\n{c_new}', encoding='utf-8')
+    print(f'[PATCH][OK] 64-bit BaseHeap::free_bits_ bitmap applied to xmemory.h + xmemory.cpp (alloc_sites={n_sets})', flush=True)
+
+
+def patch_sdk_physical_pool(sdk: Path):
+    """Adds a 16 MB lock-protected reuse pool in xboxkrnl_memory.cpp for frequent 4KB physical allocs
+    (MmAllocatePhysicalMemoryEx / MmFreePhysicalMemory). Runtime opt-out: NARUTO_IOS_PHYS_POOL=0."""
+    target = sdk / 'src/kernel/xboxkrnl/xboxkrnl_memory.cpp'
+    if not target.is_file():
+        print('[PATCH][PHYS_POOL][SKIP] xboxkrnl_memory.cpp missing', flush=True)
+        return
+    marker = make_marker('SDK_PHYS_POOL_V1')
+    raw = target.read_text(encoding='utf-8', errors='replace')
+    if marker in raw or 'NarutoPhysicalMemoryPool' in raw:
+        return
+
+    ns_anchor = 'namespace rex::kernel::xboxkrnl {'
+    alloc_adj_old = (
+        '  uint32_t adjusted_size = rex::round_up(region_size, page_size);\n'
+        '  uint32_t adjusted_alignment = rex::round_up(alignment, page_size);'
+    )
+    alloc_ret_old = (
+        '  if (!heap->AllocRange(heap_min_addr, heap_max_addr, adjusted_size, adjusted_alignment,\n'
+        '                        allocation_type, protect, top_down, &base_address)) {\n'
+        '    // Failed - assume no memory available.\n'
+        '    return 0;\n'
+        '  }'
+    )
+    free_old = (
+        '  assert_true((base_address & 0x1F) == 0);\n\n'
+        '  auto heap = REX_KERNEL_MEMORY()->LookupHeap(base_address);'
+    )
+    if (
+        raw.count(ns_anchor) != 1
+        or raw.count(alloc_adj_old) != 1
+        or raw.count(alloc_ret_old) != 1
+        or raw.count(free_old) != 1
+    ):
+        print('[PATCH][PHYS_POOL][SKIP] Anchor mismatch in xboxkrnl_memory.cpp (leaving upstream untouched)', flush=True)
+        return
+
+    updated = raw
+    extra_hdrs = ''
+    for inc in ('<algorithm>', '<cstdlib>', '<cstring>', '<mutex>', '<unordered_map>', '<vector>'):
+        if inc not in updated:
+            extra_hdrs += f'#include {inc}\n'
+
+    updated = updated.replace(ns_anchor, ns_anchor + '\n' + IOS_PHYS_POOL_CPP, 1)
+    updated = updated.replace(
+        alloc_adj_old,
+        alloc_adj_old + '\n'
+        '  const bool naruto_can_pool = (flags == 0 && min_addr_range == 0 && max_addr_range == 0xFFFFFFFFu &&\n'
+        '                                page_size == 4096 && NarutoPhysicalMemoryPool::Enabled());\n'
+        '  if (naruto_can_pool) {\n'
+        '    uint32_t pooled_addr = 0;\n'
+        '    const uint32_t eff_align = std::max<uint32_t>(page_size, adjusted_alignment);\n'
+        '    if (g_naruto_physical_pool.TryAlloc(adjusted_size, protect_bits, eff_align, &pooled_addr)) {\n'
+        '      if (void* host_ptr = REX_KERNEL_MEMORY()->TranslateVirtual(pooled_addr)) {\n'
+        '        std::memset(host_ptr, 0, adjusted_size);\n'
+        '      }\n'
+        '      return pooled_addr;\n'
+        '    }\n'
+        '  }',
+        1,
+    )
+    alloc_ret_new = (
+        '  if (!heap->AllocRange(heap_min_addr, heap_max_addr, adjusted_size, adjusted_alignment,\n'
+        '                        allocation_type, protect, top_down, &base_address)) {\n'
+        '    std::vector<uint32_t> drained;\n'
+        '    if (g_naruto_physical_pool.DrainAll(drained)) {\n'
+        '      for (uint32_t da : drained) {\n'
+        '        if (auto dh = REX_KERNEL_MEMORY()->LookupHeap(da)) dh->Release(da);\n'
+        '      }\n'
+        '      if (!heap->AllocRange(heap_min_addr, heap_max_addr, adjusted_size, adjusted_alignment,\n'
+        '                            allocation_type, protect, top_down, &base_address)) {\n'
+        '        return 0;\n'
+        '      }\n'
+        '    } else {\n'
+        '      return 0;\n'
+        '    }\n'
+        '  }\n'
+        '  if (naruto_can_pool) {\n'
+        '    g_naruto_physical_pool.RecordAlloc(base_address, adjusted_size, protect_bits,\n'
+        '                                       std::max<uint32_t>(page_size, adjusted_alignment));\n'
+        '  }'
+    )
+    updated = updated.replace(alloc_ret_old, alloc_ret_new, 1)
+    updated = updated.replace(
+        free_old,
+        '  assert_true((base_address & 0x1F) == 0);\n\n'
+        '  if (g_naruto_physical_pool.TryFree(base_address)) {\n'
+        '    return;\n'
+        '  }\n\n'
+        '  auto heap = REX_KERNEL_MEMORY()->LookupHeap(base_address);',
+        1,
+    )
+    target.write_text(f'{marker}\n{extra_hdrs}{updated}', encoding='utf-8')
+    print('[PATCH][OK] 16MB NarutoPhysicalMemoryPool applied to xboxkrnl_memory.cpp', flush=True)
+
+
+def patch_sdk_indirect_cache(sdk: Path):
+    """Adds a 16-entry thread-local direct-mapped cache in ResolveIndirectFunction (function_dispatcher.cpp)."""
+    target = sdk / 'src/system/function_dispatcher.cpp'
+    if not target.is_file():
+        return
+
+    def transform(text: str) -> str:
+        if 'tl_cache[slot]' in text:
+            return text
+        fn_re = re.compile(
+            r'(PPCFunc\*\s+ResolveIndirectFunction\s*\(\s*uint32_t\s+(\w+)\s*\)\s*\{)'
+            r'([\s\S]*?)'
+            r'(if\s*\(\s*PPCFunc\*\s+(\w+)\s*=\s*(\w+)->GetFunction\s*\(\s*\2\s*\)\s*\)\s*(?:\[\[likely\]\]\s*)?\{[\s\S]*?return\s+\5\s*;[\s\S]*?\})',
+            re.MULTILINE,
+        )
+        m = fn_re.search(text)
+        if not m:
+            return text
+        hdr, arg, mid, get_block, fvar, dvar = m.groups()
+        cache_decl = (
+            '\n  struct NarutoIndirectCacheEntry {\n'
+            '    uint32_t target;\n'
+            '    PPCFunc* func;\n'
+            '  };\n'
+            '  thread_local NarutoIndirectCacheEntry tl_cache[16]{};\n'
+            f'  const uint32_t slot = ({arg} >> 2) & 15u;\n'
+            f'  if (tl_cache[slot].target == {arg} && tl_cache[slot].func) [[likely]] {{\n'
+            '    return tl_cache[slot].func;\n'
+            '  }\n'
+        )
+        new_get = (
+            f'if (PPCFunc* {fvar} = {dvar}->GetFunction({arg})) [[likely]] {{\n'
+            f'    tl_cache[slot].target = {arg};\n'
+            f'    tl_cache[slot].func = {fvar};\n'
+            f'    return {fvar};\n'
+            '  }'
+        )
+        return text[:m.start()] + hdr + cache_decl + mid + new_get + text[m.end():]
+
+    patch_file(target, transform, tag='SDK_INDIRECT_CACHE_V1', quiet_miss=True)
+
+
+def patch_sdk_case_insensitive_saves(sdk: Path):
+    """Case-insensitive save lookup in ContentManager for APFS (Autosave.ninjasave vs autosave.ninjasave)."""
+    target = sdk / 'src/system/xam/content_manager.cpp'
+    if not target.is_file():
+        return
+
+    helper = (
+        '\nstd::filesystem::path NarutoChildIgnoringCase(\n'
+        '    const std::filesystem::path& dir, const std::filesystem::path& name) {\n'
+        '  std::filesystem::path exact = dir / name;\n'
+        '  std::error_code ec;\n'
+        '  if (std::filesystem::exists(exact, ec)) {\n'
+        '    return exact;\n'
+        '  }\n'
+        '  const std::string wanted = name.string();\n'
+        '  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {\n'
+        '    const std::string have = entry.path().filename().string();\n'
+        '    if (have.size() == wanted.size() &&\n'
+        '        std::equal(have.begin(), have.end(), wanted.begin(), [](char a, char b) {\n'
+        '          return std::tolower(static_cast<unsigned char>(a)) ==\n'
+        '                 std::tolower(static_cast<unsigned char>(b));\n'
+        '        })) {\n'
+        '      return entry.path();\n'
+        '    }\n'
+        '  }\n'
+        '  return exact;\n'
+        '}\n'
+    )
+
+    def transform(text: str) -> str:
+        if 'NarutoChildIgnoringCase' in text:
+            return text
+        old_pkg = 'return package_root / rex::to_path(data.file_name());'
+        old_hdr = (
+            'return root_path_ / xuid_str / title_id_str / kGameContentHeaderDirName / content_type_str /\n'
+            '         final_name;'
+        )
+        if old_pkg not in text:
+            return text
+        ns_close = '\n}  // namespace\n'
+        if ns_close not in text:
+            return text
+        hdr_inc = ''
+        if '<algorithm>' not in text:
+            hdr_inc += '#include <algorithm>\n'
+        if '<cctype>' not in text:
+            hdr_inc += '#include <cctype>\n'
+        updated = text.replace(ns_close, helper + ns_close, 1)
+        updated = updated.replace(
+            old_pkg,
+            'return NarutoChildIgnoringCase(package_root, rex::to_path(data.file_name()));',
+            1,
+        )
+        if old_hdr in updated:
+            updated = updated.replace(
+                old_hdr,
+                'return NarutoChildIgnoringCase(\n'
+                '      root_path_ / xuid_str / title_id_str / kGameContentHeaderDirName / content_type_str,\n'
+                '      final_name);',
+                1,
+            )
+        return hdr_inc + updated
+
+    patch_file(target, transform, tag='SDK_CASE_INSENSITIVE_SAVES_V1', quiet_miss=True)
+
+
+def hook_ios_math_hooks(pc: Path, sdk: Path) -> bool:
+    """Installs ARM64 NEON matrix-multiply and C++ octree traversal hooks for Naruto default.xex."""
+    hook_h = sdk / 'include/rex/hook.h'
+    if not hook_h.is_file():
+        print('[PATCH][MATH][SKIP] sdk/include/rex/hook.h not found', flush=True)
+        return False
+    hook_txt = hook_h.read_text(encoding='utf-8', errors='replace')
+    if 'REX_HOOK_RAW' not in hook_txt:
+        print('[PATCH][MATH][SKIP] REX_HOOK_RAW macro not present in rex/hook.h', flush=True)
+        return False
+
+    gen_default = pc / 'app/generated/default'
+    if not gen_default.is_dir():
+        print('[PATCH][MATH][SKIP] app/generated/default missing', flush=True)
+        return False
+
+    required_syms = ('sub_8254EF68', 'sub_825E2838', 'sub_825E24C0', 'sub_825E2298', 'sub_825E1EF0')
+    found_syms: set[str] = set()
+    for f in sorted(gen_default.glob('*_recomp.*.cpp')):
+        txt = f.read_text(encoding='utf-8', errors='replace')
+        for sym in required_syms:
+            if sym not in found_syms and f'DEFINE_REX_FUNC({sym})' in txt:
+                found_syms.add(sym)
+        if len(found_syms) == len(required_syms):
+            break
+    if len(found_syms) != len(required_syms):
+        missing = sorted(set(required_syms) - found_syms)
+        print(f'[PATCH][MATH][SKIP] Missing expected guest symbols in default.xex: {missing}', flush=True)
+        return False
+
+    hooked_targets = ('sub_8254EF68', 'sub_825E2838', 'sub_825E2298')
+    for src in iter_source_files(pc / 'app/src'):
+        if src.name == 'ios_math_hooks.cpp':
+            continue
+        raw = src.read_text(encoding='utf-8', errors='replace')
+        for sym in hooked_targets:
+            if re.search(rf'\bREX_HOOK(?:_RAW)?\s*\(\s*{sym}\b', raw):
+                print(f'[PATCH][MATH][SKIP] {sym} already hooked in {src.name}', flush=True)
+                return False
+
+    dst = pc / 'app/src/ios_math_hooks.cpp'
+    dst.write_text(IOS_MATH_HOOKS_CPP, encoding='utf-8')
+    cmakelists = pc / 'app/CMakeLists.txt'
+
+    def transform(text: str) -> str:
+        if 'src/ios_math_hooks.cpp' in text:
+            return text
+        return (
+            text + '\n'
+            'if(IOS)\n'
+            '    target_sources(narutorise PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ios_math_hooks.cpp")\n'
+            'endif()\n'
+        )
+
+    patch_file(cmakelists, transform, tag='IOS_MATH_HOOKS_V1', is_cmake=True)
+    print('[PATCH][MATH][OK] Installed ARM64 NEON ios_math_hooks.cpp (sub_8254EF68, sub_825E2838, sub_825E2298)', flush=True)
+    return True
+
+
+def _post_codegen_loop_barriers_and_no_volatile(gen_dir: Path, recomp_files: list[Path], pch_path: Path):
+    """Paired Apple-Clang-safe loop barriers + non-volatile guest loads/stores."""
+    pch_txt = pch_path.read_text(encoding='utf-8', errors='replace')
+    if '#define REX_LOAD_U8(x)' not in pch_txt:
+        print(f'[POST-CODEGEN][SKIP] {gen_dir.name}: REX_LOAD_U8 anchor missing in {pch_path.name}', flush=True)
+        return
+
+    lbl_re = re.compile(r'^(loc_[0-9A-Fa-f]{8}):\s*$')
+    goto_re = re.compile(r'goto (loc_[0-9A-Fa-f]{8});')
+    only_goto_re = re.compile(r'^\tgoto (loc_[0-9A-Fa-f]{8});$')
+    if_goto_re = re.compile(r'^\tif \(.*\) goto (loc_[0-9A-Fa-f]{8});$')
+    ret_re = re.compile(r'^\t(?:\{ (?:REX_LEAF_STORE\(\w+, \w+\); )+)?return\b[^;]*;(?: \})?$')
+    guest_re = re.compile(r'REX_LOAD|REX_RO_|REX_RAW_ADDR|REX_ADDR|REX_GUEST_CAS|\bbase\b|REX_CALL_INDIRECT_|ppc_trap\(')
+    indirect_re = re.compile(r'REX_CALL_INDIRECT_')
+    other_call_re = re.compile(r'\b\w+\(ctx, base[,)]')
+    barrier_line = '\tREX_LOOP_BARRIER();'
+
+    def needed_headers(body: list[str], headers: dict[str, int]) -> set[str]:
+        label_at = {}
+        for idx, line in enumerate(body):
+            m = lbl_re.match(line)
+            if m:
+                label_at[m.group(1)] = idx
+        last_back = {}
+        for idx, line in enumerate(body):
+            for tgt in goto_re.findall(line):
+                if tgt in headers and label_at.get(tgt, idx + 1) <= idx:
+                    last_back[tgt] = idx
+        n = len(body)
+        succ = [None] * n
+        readable = True
+        for idx, line in enumerate(body):
+            m = only_goto_re.match(line)
+            mi = if_goto_re.match(line) if not m else None
+            if 'goto' in line and not m and not mi and not line.lstrip().startswith('//'):
+                readable = False
+                break
+            if m:
+                succ[idx] = [label_at[m.group(1)]] if m.group(1) in label_at else None
+            elif mi:
+                succ[idx] = [idx + 1, label_at[mi.group(1)]] if mi.group(1) in label_at else None
+            elif ret_re.match(line):
+                succ[idx] = []
+            else:
+                succ[idx] = [idx + 1]
+            if succ[idx] is None:
+                readable = False
+                break
+        need = set()
+        for header, at in headers.items():
+            end = last_back.get(header, at)
+            lines_in = [l for l in body[at + 1:end + 1] if not l.lstrip().startswith('//') and l != barrier_line]
+            if not any(guest_re.search(l) or other_call_re.search(l) for l in lines_in):
+                continue
+            if not readable:
+                need.add(header)
+                continue
+            seen = set()
+            stack = [at]
+            found = False
+            while stack and not found:
+                cur = stack.pop()
+                if cur in seen or cur >= n:
+                    continue
+                seen.add(cur)
+                ln = body[cur]
+                if indirect_re.search(ln) and not other_call_re.search(ln) and not ln.lstrip().startswith('//'):
+                    continue
+                for nxt in succ[cur]:
+                    if nxt == at:
+                        found = True
+                        break
+                    stack.append(nxt)
+            if found:
+                need.add(header)
+        return need
+
+    headers_total = barriers_total = changed_files = 0
+    for fpath in recomp_files:
+        lines = fpath.read_text(encoding='utf-8', errors='replace').split('\n')
+        plain = [l for l in lines if l != barrier_line]
+        out_lines = []
+        i = 0
+        n = len(plain)
+        while i < n:
+            if not plain[i].startswith('DEFINE_REX_FUNC('):
+                out_lines.append(plain[i])
+                i += 1
+                continue
+            j = i + 1
+            while j < n and plain[j] != '}':
+                j += 1
+            body = plain[i + 1:j]
+            headers, seen = {}, {}
+            for k, ln in enumerate(body):
+                m = lbl_re.match(ln)
+                if m:
+                    seen[m.group(1)] = k
+                    continue
+                for tgt in goto_re.findall(ln):
+                    if tgt in seen:
+                        headers[tgt] = seen[tgt]
+            need = needed_headers(body, headers)
+            headers_total += len(headers)
+            barriers_total += len(need)
+            out_lines.append(plain[i])
+            for ln in body:
+                out_lines.append(ln)
+                m = lbl_re.match(ln)
+                if m and m.group(1) in need:
+                    out_lines.append(barrier_line)
+            i = j
+        if out_lines != lines:
+            fpath.write_text('\n'.join(out_lines), encoding='utf-8')
+            changed_files += 1
+
+    lb_marker = '// NARUTO_IOS_A19_LOOP_BARRIER_V1'
+    lb_macro = (
+        f'{lb_marker}\n'
+        '#ifndef REX_LOOP_BARRIER\n'
+        '#define REX_LOOP_BARRIER() __asm__ __volatile__("" ::: "memory")\n'
+        '#endif\n'
+    )
+    if lb_marker not in pch_txt:
+        pch_txt = pch_txt.replace('#define REX_LOAD_U8(x)', lb_macro + '#define REX_LOAD_U8(x)', 1)
+
+    nv_changed = 0
+    if 'REX_GUEST_VOLATILE' not in pch_txt:
+        prefixes = ('#define REX_LOAD_U', '#define REX_STORE_U', '#define REX_LOAD_D_U', '#define REX_STORE_D_U')
+        plines = pch_txt.split('\n')
+        for idx, ln in enumerate(plines):
+            if ln.startswith(prefixes):
+                nln = ln.replace('(volatile u', '(REX_GUEST_VOLATILE u')
+                if nln != ln:
+                    nv_changed += 1
+                    plines[idx] = nln
+        if nv_changed > 0:
+            nv_hdr = (
+                '// NARUTO_IOS_A19_NO_VOLATILE_V1\n'
+                '#ifndef REX_GUEST_VOLATILE\n'
+                '#define REX_GUEST_VOLATILE\n'
+                '#endif\n'
+            )
+            pch_txt = '\n'.join(plines).replace('#define REX_LOAD_U8(x)', nv_hdr + '#define REX_LOAD_U8(x)', 1)
+
+    pch_path.write_text(pch_txt, encoding='utf-8')
+    print(
+        f'[POST-CODEGEN] {gen_dir.name}: loop_barriers={barriers_total}/{headers_total} '
+        f'(files={changed_files}), no_volatile_macros={nv_changed}',
+        flush=True,
+    )
+
+
+def _post_codegen_pch_cold_traps_and_neon_shuffles(gen_dir: Path, pch_path: Path):
+    txt = pch_path.read_text(encoding='utf-8', errors='replace')
+    changed = False
+
+    old_trap = 'inline void ppc_trap(PPCContext& ctx, u8* base, u16 trap_type) {'
+    trap_marker = '// NARUTO_IOS_A19_COLD_TRAPS_V1'
+    if trap_marker not in txt and txt.count(old_trap) == 1:
+        trap_new = (
+            f'{trap_marker}\n'
+            '#ifndef REX_TRAP_ATTR\n'
+            '#define REX_TRAP_ATTR [[gnu::cold, gnu::noinline]]\n'
+            '#endif\n'
+            'REX_TRAP_ATTR ' + old_trap
+        )
+        txt = txt.replace(old_trap, trap_new, 1)
+        changed = True
+
+    shuf_marker = '// NARUTO_IOS_A19_NEON_SHUFFLES_V1'
+    shuf_block = (
+        f'{shuf_marker}\n'
+        '#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(SIMDE_SHUFFLE_VECTOR_) && !defined(REX_SIMDE_SHUFFLES)\n'
+        '#undef simde_mm_shuffle_epi32\n'
+        '#define simde_mm_shuffle_epi32(a, imm8)                                                        \\\n'
+        '  (__extension__({                                                                             \\\n'
+        '    const simde__m128i_private rex_shuffle_a_ = simde__m128i_to_private(a);                    \\\n'
+        '    simde__m128i_from_private((simde__m128i_private){                                          \\\n'
+        '        .i32 = SIMDE_SHUFFLE_VECTOR_(32, 16, (rex_shuffle_a_).i32, (rex_shuffle_a_).i32,       \\\n'
+        '                                     ((imm8)) & 3, ((imm8) >> 2) & 3, ((imm8) >> 4) & 3,       \\\n'
+        '                                     ((imm8) >> 6) & 3)});                                     \\\n'
+        '  }))\n'
+        '#undef simde_mm_permute_ps\n'
+        '#define simde_mm_permute_ps(a, imm8)                                                           \\\n'
+        '  (__extension__({                                                                             \\\n'
+        '    const simde__m128_private rex_permute_a_ = simde__m128_to_private(a);                      \\\n'
+        '    simde__m128_from_private((simde__m128_private){                                            \\\n'
+        '        .f32 = SIMDE_SHUFFLE_VECTOR_(32, 16, (rex_permute_a_).f32, (rex_permute_a_).f32,       \\\n'
+        '                                     ((imm8)) & 3, ((imm8) >> 2) & 3, ((imm8) >> 4) & 3,       \\\n'
+        '                                     ((imm8) >> 6) & 3)});                                     \\\n'
+        '  }))\n'
+        '#endif\n'
+    )
+    if shuf_marker not in txt and '#define REX_LOAD_U8(x)' in txt:
+        txt = txt.replace('#define REX_LOAD_U8(x)', shuf_block + '#define REX_LOAD_U8(x)', 1)
+        changed = True
+
+    if changed:
+        pch_path.write_text(txt, encoding='utf-8')
+        print(f'[POST-CODEGEN] {gen_dir.name}: cold_traps + neon_shuffles applied to {pch_path.name}', flush=True)
+
+
+def _post_codegen_direct_calls(pc: Path, sdk: Path, gen_dir: Path, recomp_files: list[Path]):
+    """Rewrites intra-module unhooked sub_XXXXXXXX(ctx, base); -> __imp__sub_XXXXXXXX(ctx, base);
+    so Apple Clang + Full LTO can inline past Darwin's weak musttail thunk."""
+    addr_re = re.compile(r'(?<![0-9A-Fa-f])(8[28][0-9A-Fa-f]{6})(?![0-9A-Fa-f])')
+    imp_re = re.compile(r'__imp__sub_[0-9A-Fa-f]{8}')
+    hooked: set[str] = {'sub_8254EF68', 'sub_825E2838', 'sub_825E2298'}
+
+    scan_roots = [
+        pc / 'app/src',
+        sdk / 'src',
+        sdk / 'include',
+        pc / 'app/CMakeLists.txt',
+        pc / 'app/cmake',
+    ]
+    for toml in (pc / 'app').glob('*.toml'):
+        if not toml.name.endswith('-seeds.toml'):
+            scan_roots.append(toml)
+
+    for root_item in scan_roots:
+        if root_item.is_file():
+            files_to_scan = [root_item]
+        elif root_item.is_dir():
+            files_to_scan = [
+                p for p in root_item.rglob('*')
+                if p.is_file() and p.suffix.lower() in ('.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.inc', '.mm', '.toml', '.cmake', '.txt')
+            ]
+        else:
+            continue
+        for sp in files_to_scan:
+            raw = sp.read_text(encoding='utf-8', errors='ignore')
+            cleaned = imp_re.sub(' ', raw)
+            for m in addr_re.findall(cleaned):
+                hooked.add('sub_' + m.upper())
+
+    def_re = re.compile(r'^DEFINE_REX_FUNC\((sub_[0-9A-F]{8})\)', re.MULTILINE)
+    defined_local: set[str] = set()
+    file_texts: dict[Path, str] = {}
+    for fpath in recomp_files:
+        txt = fpath.read_text(encoding='utf-8', errors='replace')
+        file_texts[fpath] = txt
+        defined_local.update(def_re.findall(txt))
+
+    call_re = re.compile(r'(?<![\w])sub_([0-9A-F]{8})\(ctx, base\);')
+    converted = changed_files = 0
+    for fpath, txt in file_texts.items():
+        def repl(m: re.Match) -> str:
+            nonlocal converted
+            sym = 'sub_' + m.group(1)
+            if sym in hooked or sym not in defined_local:
+                return m.group(0)
+            converted += 1
+            return f'__imp__{sym}(ctx, base);'
+
+        new_txt = call_re.sub(repl, txt)
+        if new_txt != txt:
+            fpath.write_text(new_txt, encoding='utf-8')
+            changed_files += 1
+
+    print(
+        f'[POST-CODEGEN] {gen_dir.name}: direct_calls={converted} in {changed_files} files '
+        f'(local_defs={len(defined_local)}, hooked_excluded={len(hooked)})',
+        flush=True,
+    )
+
+
+def _post_codegen_guest_cas(gen_dir: Path, recomp_files: list[Path], pch_path: Path):
+    """Replaces legacy __sync_bool_compare_and_swap with clean __atomic_compare_exchange_n (ARM64 LSE casal)."""
+    old = '__sync_bool_compare_and_swap('
+    new = 'REX_GUEST_CAS('
+    sites = changed = 0
+    for fpath in recomp_files:
+        txt = fpath.read_text(encoding='utf-8', errors='replace')
+        n = txt.count(old)
+        if n:
+            fpath.write_text(txt.replace(old, new), encoding='utf-8')
+            sites += n
+            changed += 1
+    pch_txt = pch_path.read_text(encoding='utf-8', errors='replace')
+    marker = '// NARUTO_IOS_A19_GUEST_CAS_V1'
+    if marker not in pch_txt and '#define REX_LOAD_U8(x)' in pch_txt:
+        macro = (
+            f'{marker}\n'
+            '#ifndef REX_GUEST_CAS\n'
+            '#if defined(REX_GUEST_CAS_LEGACY)\n'
+            '#define REX_GUEST_CAS(p, e, d) __sync_bool_compare_and_swap((p), (e), (d))\n'
+            '#else\n'
+            'template <typename T, typename E, typename D>\n'
+            '[[gnu::always_inline]] static inline bool RexGuestCas(T* p, E e, D d) noexcept {\n'
+            '  T expected = static_cast<T>(e);\n'
+            '  return __atomic_compare_exchange_n(p, &expected, static_cast<T>(d), false,\n'
+            '                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);\n'
+            '}\n'
+            '#define REX_GUEST_CAS(p, e, d) RexGuestCas((p), (e), (d))\n'
+            '#endif\n'
+            '#endif\n'
+        )
+        pch_path.write_text(pch_txt.replace('#define REX_LOAD_U8(x)', macro + '#define REX_LOAD_U8(x)', 1), encoding='utf-8')
+    print(f'[POST-CODEGEN] {gen_dir.name}: guest_cas={sites} in {changed} files', flush=True)
+
+
+def _post_codegen_vec_byteswap(gen_dir: Path, recomp_files: list[Path], pch_path: Path):
+    """Replaces SIMDe pshufb table-lookup byte reversals with native ARM64 NEON vrev64q_u8 + vextq_u8 / vqtbl1q_u8."""
+    head = 'simde_mm_shuffle_epi8('
+    tail = ', simde_mm_load_si128((simde__m128i*)VectorMaskL))'
+    new_bswap = 'REX_BSWAP128('
+    new_tbl = 'REX_SHUFFLE_TABLE('
+    table_row_re = re.compile(r'^ simde_mm_load_si128\(\(simde__m128i\*\)(&VectorMask[LR]\[.*\])\)$')
+
+    def rewrite_bswap(line: str) -> tuple[str, int]:
+        count = start = 0
+        while True:
+            i = line.find(head, start)
+            if i < 0:
+                return line, count
+            depth = 0
+            j = i + len(head) - 1
+            while j < len(line):
+                c = line[j]
+                if c == '(':
+                    depth += 1
+                elif c == ')':
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if j >= len(line):
+                return line, count
+            inner = line[i + len(head):j + 1]
+            if inner.endswith(tail):
+                line = line[:i] + new_bswap + inner[:-len(tail)] + ')' + line[j + 1:]
+                count += 1
+                start = i + len(new_bswap)
+            else:
+                start = i + len(head)
+
+    def rewrite_table(line: str) -> tuple[str, int]:
+        count = start = 0
+        while True:
+            i = line.find(head, start)
+            if i < 0:
+                return line, count
+            depth = 0
+            j = i + len(head) - 1
+            comma = -1
+            while j < len(line):
+                c = line[j]
+                if c == '(':
+                    depth += 1
+                elif c == ')':
+                    depth -= 1
+                    if depth == 0:
+                        break
+                elif c == ',' and depth == 1:
+                    comma = j
+                j += 1
+            if j >= len(line) or comma < 0:
+                return line, count
+            m = table_row_re.match(line[comma + 1:j])
+            if m:
+                line = line[:i] + new_tbl + line[i + len(head):comma] + ', ' + m.group(1) + line[j:]
+                count += 1
+                start = i + len(new_tbl)
+            else:
+                start = i + len(head)
+
+    bswaps = tables = changed = 0
+    for fpath in recomp_files:
+        lines = fpath.read_text(encoding='utf-8', errors='replace').split('\n')
+        n = 0
+        for k, ln in enumerate(lines):
+            if tail in ln:
+                lines[k], c = rewrite_bswap(ln)
+                bswaps += c
+                n += c
+            if '&VectorMask' in lines[k] and head in lines[k]:
+                lines[k], c = rewrite_table(lines[k])
+                tables += c
+                n += c
+        if n:
+            fpath.write_text('\n'.join(lines), encoding='utf-8')
+            changed += 1
+
+    pch_txt = pch_path.read_text(encoding='utf-8', errors='replace')
+    marker = '// NARUTO_IOS_A19_VEC_BYTESWAP_V1'
+    if marker not in pch_txt and '#define REX_LOAD_U8(x)' in pch_txt:
+        macro = (
+            f'{marker}\n'
+            '#ifndef REX_BSWAP128\n'
+            '#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(SIMDE_ARM_NEON_A64V8_NATIVE) && !defined(REX_BSWAP128_TABLE)\n'
+            '[[gnu::always_inline]] static inline simde__m128i RexByteReverse128(simde__m128i v) noexcept {\n'
+            '  const uint8x16_t r = vrev64q_u8(simde__m128i_to_neon_u8(v));\n'
+            '  return simde__m128i_from_neon_u8(vextq_u8(r, r, 8));\n'
+            '}\n'
+            '#define REX_BSWAP128(v) RexByteReverse128(v)\n'
+            '#else\n'
+            '#define REX_BSWAP128(v) simde_mm_shuffle_epi8((v), simde_mm_load_si128((simde__m128i*)VectorMaskL))\n'
+            '#endif\n'
+            '#endif\n'
+            '#ifndef REX_SHUFFLE_TABLE\n'
+            '#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(SIMDE_ARM_NEON_A64V8_NATIVE) && !defined(REX_BSWAP128_TABLE)\n'
+            '[[gnu::always_inline]] static inline simde__m128i RexShuffleTable(simde__m128i v, const uint8_t* row) noexcept {\n'
+            '  return simde__m128i_from_neon_u8(vqtbl1q_u8(simde__m128i_to_neon_u8(v), vld1q_u8(row)));\n'
+            '}\n'
+            '#define REX_SHUFFLE_TABLE(v, row) RexShuffleTable((v), (row))\n'
+            '#else\n'
+            '#define REX_SHUFFLE_TABLE(v, row) simde_mm_shuffle_epi8((v), simde_mm_load_si128((simde__m128i*)(row)))\n'
+            '#endif\n'
+            '#endif\n'
+        )
+        pch_path.write_text(pch_txt.replace('#define REX_LOAD_U8(x)', macro + '#define REX_LOAD_U8(x)', 1), encoding='utf-8')
+    print(f'[POST-CODEGEN] {gen_dir.name}: vec_byteswap={bswaps}, table_shuf={tables} in {changed} files', flush=True)
+
+
+def _post_codegen_flush_mode_flow(gen_dir: Path, recomp_files: list[Path], pch_path: Path):
+    """Eliminates redundant ctx.fpscr.enable/disableFlushMode() checks via control-flow dataflow."""
+    ENABLE = 'ctx.fpscr.enableFlushMode();'
+    DISABLE = 'ctx.fpscr.disableFlushMode();'
+    KNOWN_ON = 'REX_FLUSH_KNOWN_ON();'
+    KNOWN_OFF = 'REX_FLUSH_KNOWN_OFF();'
+    SET_ON = ('ctx.fpscr.enableFlushModeUnconditional();', KNOWN_ON)
+    SET_OFF = ('ctx.fpscr.disableFlushModeUnconditional();', KNOWN_OFF)
+    FUNC_RE = re.compile(r'^DEFINE_REX_FUNC\((\w+)\) \{$')
+    LABEL_RE = re.compile(r'^(loc_[0-9A-Fa-f]+):$')
+    GOTO_RE = re.compile(r'^goto (loc_[0-9A-Fa-f]+);$')
+    IFGOTO_RE = re.compile(r'^if \(.*\) goto (loc_[0-9A-Fa-f]+);$')
+    RET_RE = re.compile(r'^(?:\{ (?:REX_LEAF_STORE\(\w+, \w+\); )+)?return\b[^;]*;(?: \})?$')
+    DIRECT_CALL_RE = re.compile(r'^__imp__(sub_[0-9A-F]{8})\(ctx, base\);$')
+    TRAIL_RE = re.compile(r'^(.*?[;{}:])\s*//.*$')
+    RESET_RE = re.compile(r'\bctx\s*[,)]|REX_CALL_INDIRECT_FUNC|fpscr|setjmp|longjmp|FlushMode|REX_FLUSH_')
+    MODE_RE = re.compile(r'fpscr|FlushMode|REX_FLUSH_')
+    STRUCT_RE = re.compile(r'^(?:switch|for|while|do|else|case|default|break|continue|try|catch)\b')
+    UNKNOWN, ON, OFF, TOP, ENTRY, KEEP = 0, 1, 2, 3, 4, 5
+
+    def meet(a: int, b: int) -> int:
+        if a == TOP:
+            return b
+        if b == TOP:
+            return a
+        return a if a == b else UNKNOWN
+
+    class Flow:
+        __slots__ = ('idx', 'code', 'ok', 'kind', 'succ', 'preds', 'exits')
+        def __init__(self, body: list[str]):
+            idx_l, code_l = [], []
+            for ii, ln in enumerate(body):
+                s = ln.strip()
+                if not s or s.startswith('//'):
+                    continue
+                tm = TRAIL_RE.match(s)
+                if tm:
+                    s = tm.group(1).rstrip()
+                idx_l.append(ii)
+                code_l.append(s)
+            self.idx = idx_l
+            self.code = code_l
+            n = len(code_l)
+            self.ok = True
+            labels = {}
+            for k, s in enumerate(code_l):
+                lm = LABEL_RE.match(s)
+                if lm:
+                    if lm.group(1) in labels:
+                        self.ok = False
+                        return
+                    labels[lm.group(1)] = k
+            self.kind = [KEEP] * n
+            self.succ = [None] * n
+            self.exits = []
+            forced = False
+            for k, s in enumerate(code_l):
+                nxt = [k + 1] if k + 1 < n else []
+                incomplete = s[-1] not in ';{}:'
+                gm = GOTO_RE.match(s)
+                igm = IFGOTO_RE.match(s) if not gm else None
+                if 'goto' in s and not gm and not igm:
+                    self.ok = False
+                    return
+                if (gm or igm) and (gm or igm).group(1) not in labels:
+                    self.ok = False
+                    return
+                if gm:
+                    self.succ[k] = [labels[gm.group(1)]]
+                elif igm:
+                    self.succ[k] = nxt + [labels[igm.group(1)]]
+                elif RET_RE.match(s):
+                    self.succ[k] = []
+                    self.exits.append(k)
+                else:
+                    self.succ[k] = nxt
+                    if 'return' in s or not nxt:
+                        self.exits.append(k)
+                cm = DIRECT_CALL_RE.match(s)
+                if forced or incomplete:
+                    self.kind[k] = UNKNOWN
+                elif s == ENABLE or s in SET_ON:
+                    self.kind[k] = ON
+                elif s == DISABLE or s in SET_OFF:
+                    self.kind[k] = OFF
+                elif cm:
+                    self.kind[k] = ('call', cm.group(1))
+                elif RESET_RE.search(s) or STRUCT_RE.match(s) or s[0] == '}' or s[-1] == '{' or (s[-1] == ':' and not LABEL_RE.match(s)):
+                    self.kind[k] = UNKNOWN
+                forced = incomplete
+            self.preds = [[] for _ in range(n)]
+            for k in range(n):
+                for j in self.succ[k]:
+                    self.preds[j].append(k)
+
+        def run(self, entry: int, summaries: dict):
+            n = len(self.code)
+            kind = [summaries.get(k[1], UNKNOWN) if isinstance(k, tuple) else k for k in self.kind]
+            out = [TOP] * n
+            inn = [TOP] * n
+            changed = True
+            while changed:
+                changed = False
+                for k in range(n):
+                    st = entry if k == 0 else TOP
+                    for p in self.preds[k]:
+                        st = meet(st, out[p])
+                    inn[k] = st
+                    kk = kind[k]
+                    o = st if kk in (KEEP, ENTRY) else kk
+                    if o != out[k]:
+                        out[k] = o
+                        changed = True
+            exit_state = TOP
+            for k in self.exits:
+                exit_state = meet(exit_state, out[k] if kind[k] not in (KEEP, ENTRY) else inn[k])
+            return inn, (UNKNOWN if exit_state == TOP else exit_state)
+
+        def proven(self, summaries: dict):
+            inn, _ = self.run(UNKNOWN, summaries)
+            res = {}
+            for k, s in enumerate(self.code):
+                if self.kind[k] == UNKNOWN:
+                    continue
+                if s == ENABLE and inn[k] == ON:
+                    res[self.idx[k]] = KNOWN_ON
+                elif s == DISABLE and inn[k] == OFF:
+                    res[self.idx[k]] = KNOWN_OFF
+            return res
+
+    texts: dict[Path, list[str]] = {}
+    originals: dict[Path, str] = {}
+    with_mode = {}
+    plain = {}
+    for fpath in recomp_files:
+        orig = fpath.read_text(encoding='utf-8', errors='replace')
+        originals[fpath] = orig
+        lines = orig.split('\n')
+        texts[fpath] = lines
+        i = 0
+        n = len(lines)
+        while i < n:
+            fm = FUNC_RE.match(lines[i])
+            if not fm:
+                i += 1
+                continue
+            name = fm.group(1)
+            j = i + 1
+            has_mode = False
+            other_reset = False
+            callees = set()
+            while j < n and lines[j] != '}':
+                s = lines[j].strip()
+                if s and not s.startswith('//'):
+                    cm = DIRECT_CALL_RE.match(s)
+                    if cm:
+                        callees.add(cm.group(1))
+                    elif MODE_RE.search(s):
+                        has_mode = True
+                    elif RESET_RE.search(s):
+                        other_reset = True
+                j += 1
+            if has_mode:
+                with_mode[name] = (fpath, i + 1, Flow(lines[i + 1:j]))
+            elif not other_reset:
+                plain[name] = callees
+            i = j + 1
+
+    keeps = set(plain)
+    changed = True
+    while changed:
+        changed = False
+        for name in list(keeps):
+            if not plain[name] <= keeps:
+                keeps.discard(name)
+                changed = True
+    summaries = {name: KEEP for name in keeps}
+    for _ in range(12):
+        changed = False
+        for name, (_, _, flow) in with_mode.items():
+            if not flow.ok:
+                continue
+            _, ex = flow.run(ENTRY, summaries)
+            if ex != summaries.get(name, UNKNOWN):
+                summaries[name] = ex
+                changed = True
+        if not changed:
+            break
+
+    proven_total = 0
+    written_files = 0
+    for name, (fpath, first, flow) in with_mode.items():
+        if not flow.ok:
+            continue
+        prov = flow.proven(summaries)
+        if not prov:
+            continue
+        lines = texts[fpath]
+        for k, macro in prov.items():
+            ln = lines[first + k]
+            lines[first + k] = ln[:len(ln) - len(ln.lstrip())] + macro
+        proven_total += len(prov)
+
+    for fpath in recomp_files:
+        final_txt = '\n'.join(texts[fpath])
+        if final_txt != originals[fpath]:
+            fpath.write_text(final_txt, encoding='utf-8')
+            written_files += 1
+
+    pch_txt = pch_path.read_text(encoding='utf-8', errors='replace')
+    marker = '// NARUTO_IOS_A19_FLUSH_FLOW_V1'
+    if marker not in pch_txt and '#define REX_LOAD_U8(x)' in pch_txt:
+        macro = (
+            f'{marker}\n'
+            '#ifndef REX_FLUSH_KNOWN_ON\n'
+            '#if defined(REX_FLUSH_FLOW_OFF)\n'
+            '#define REX_FLUSH_KNOWN_ON() ctx.fpscr.enableFlushMode()\n'
+            '#define REX_FLUSH_KNOWN_OFF() ctx.fpscr.disableFlushMode()\n'
+            '#else\n'
+            '#define REX_FLUSH_KNOWN_ON() ((void)0)\n'
+            '#define REX_FLUSH_KNOWN_OFF() ((void)0)\n'
+            '#endif\n'
+            '#endif\n'
+        )
+        pch_path.write_text(pch_txt.replace('#define REX_LOAD_U8(x)', macro + '#define REX_LOAD_U8(x)', 1), encoding='utf-8')
+    print(f'[POST-CODEGEN] {gen_dir.name}: flush_mode_flow proven={proven_total} (files_written={written_files})', flush=True)
+
+
+def _post_codegen_float_loads(gen_dir: Path, recomp_files: list[Path], pch_path: Path):
+    """Loads big-endian single-precision floats directly into the ARM64 vector unit (ldr s + rev32)."""
+    store_re = re.compile(r'^\tREX_STORE(?:_D)?_U32\((.*), (?:ctx\.)?temp\.u32\);$')
+    fence_re = re.compile(r'^loc_|\(ctx, base[,)]|REX_CALL_INDIRECT_|REX_LOOP_BARRIER|^DEFINE_REX_FUNC|^\}')
+    load_re = re.compile(r'^\t((?:ctx\.)?temp)\.u32 = (REX_LOAD(?:_D)?)_U32\((.*)\);$')
+    use_re = re.compile(r'^\t((?:ctx\.)?[fl_]+\d+)\.f64 = double\(((?:ctx\.)?temp)\.f32\);$')
+
+    sites = changed = forwarded = 0
+    for fpath in recomp_files:
+        lines = fpath.read_text(encoding='utf-8', errors='replace').split('\n')
+        out_lines = []
+        i = 0
+        n = 0
+        stored: set[str] = set()
+        total = len(lines)
+        while i < total:
+            ln = lines[i]
+            if fence_re.search(ln):
+                stored.clear()
+            else:
+                st = store_re.match(ln)
+                if st:
+                    stored.add(st.group(1))
+            m = load_re.match(ln)
+            u = use_re.match(lines[i + 1]) if m and i + 1 < total else None
+            if m and u and u.group(2) == m.group(1):
+                if m.group(3) in stored:
+                    forwarded += 1
+                else:
+                    out_lines.append(f'\t{u.group(1)}.f64 = double({m.group(2)}_F32({m.group(3)}));')
+                    n += 1
+                    i += 2
+                    continue
+            out_lines.append(ln)
+            i += 1
+        if n:
+            fpath.write_text('\n'.join(out_lines), encoding='utf-8')
+            sites += n
+            changed += 1
+
+    pch_txt = pch_path.read_text(encoding='utf-8', errors='replace')
+    marker = '// NARUTO_IOS_A19_FLOAT_LOADS_V1'
+    if marker not in pch_txt:
+        has_phys_off = 'REX_PHYS_HOST_OFFSET' in pch_txt
+        addr_expr = '(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x))' if has_phys_off else '(base + (u32)(x))'
+        macro = (
+            f'{marker}\n'
+            '#ifndef REX_LOAD_F32\n'
+            '#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(REX_FLOAT_LOADS_INTEGER)\n'
+            '#include <arm_neon.h>\n'
+            '[[gnu::always_inline]] static inline float RexFloatFromBigEndian(const void* p) noexcept {\n'
+            '  float f;\n'
+            '  __builtin_memcpy(&f, p, 4);\n'
+            '  const float32x2_t v = vset_lane_f32(f, vdup_n_f32(0.0f), 0);\n'
+            '  return vget_lane_f32(vreinterpret_f32_u8(vrev32_u8(vreinterpret_u8_f32(v))), 0);\n'
+            '}\n'
+            f'#define REX_LOAD_F32(x) RexFloatFromBigEndian({addr_expr})\n'
+            '#ifdef REX_ADDR_D\n'
+            '#define REX_LOAD_D_F32(r, d) RexFloatFromBigEndian(REX_ADDR_D(r, d))\n'
+            '#else\n'
+            '#define REX_LOAD_D_F32(r, d) REX_LOAD_F32((u32)(r) + (d))\n'
+            '#endif\n'
+            '#else\n'
+            '#include <bit>\n'
+            '#define REX_LOAD_F32(x) std::bit_cast<float>(u32(REX_LOAD_U32(x)))\n'
+            '#ifdef REX_LOAD_D_U32\n'
+            '#define REX_LOAD_D_F32(r, d) std::bit_cast<float>(u32(REX_LOAD_D_U32(r, d)))\n'
+            '#else\n'
+            '#define REX_LOAD_D_F32(r, d) REX_LOAD_F32((u32)(r) + (d))\n'
+            '#endif\n'
+            '#endif\n'
+            '#endif\n'
+        )
+        if '#define REX_MEMORY_SIZE' in pch_txt:
+            pch_path.write_text(pch_txt.replace('#define REX_MEMORY_SIZE', macro + '#define REX_MEMORY_SIZE', 1), encoding='utf-8')
+        elif '#define REX_LOAD_U8(x)' in pch_txt:
+            pch_path.write_text(pch_txt.replace('#define REX_LOAD_U8(x)', macro + '#define REX_LOAD_U8(x)', 1), encoding='utf-8')
+    print(f'[POST-CODEGEN] {gen_dir.name}: float_loads={sites} in {changed} files (store_fwd_kept={forwarded})', flush=True)
+
+
+def _post_codegen_loop_locals(gen_dir: Path, recomp_files: list[Path], pch_path: Path):
+    """Keeps ctx.<reg> in C++ locals across call-free loops that carry REX_LOOP_BARRIER()."""
+    FUNC_RE = re.compile(r'^DEFINE_REX_FUNC\((\w+)\) \{$')
+    LABEL_RE = re.compile(r'^(loc_[0-9A-F]{8}):\s*$')
+    GOTO_RE = re.compile(r'\bgoto (loc_[0-9A-F]{8});')
+    ONLY_GOTO_RE = re.compile(r'^\tgoto loc_[0-9A-F]{8};$')
+    RET_RE = re.compile(r'\breturn;')
+    REG_RE = re.compile(r'\bctx\.(r\d+|f\d+|v\d+|cr\d|ctr|xer|reserved)\b')
+    BARRIER = '\tREX_LOOP_BARRIER();'
+    CALL_RE = re.compile(r'\(ctx, base[,)]|REX_CALL_INDIRECT_|ppc_trap\(|\bctx\s*[,)]|ppc_setjmp|ppc_longjmp')
+    LEAF_CALL_RE = re.compile(r'\(ctx, base[,)]|REX_CALL_INDIRECT_|ppc_trap\(|\bctx\s*[,)]')
+    NAME_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_:]*(?:<[A-Za-z0-9_ ]+>)?)\s*\(')
+    KNOWN_RE = re.compile(
+        r'^(?:REX_\w+|simde_\w+|__builtin_\w+|rex::ppc::\w+|std::fma|std::atomic_thread_fence|'
+        r'std::bit_cast<\w+>|double|float|sqrt|log2f|memset|if|for|switch|sizeof|'
+        r'u?int(?:8|16|32|64)_t|u(?:8|16|32|64)|int|short|char|static_cast<[A-Za-z0-9_ ]+>|'
+        r'compare(?:<\w+>)?|setFromMask|(?:en|dis)ableFlushMode(?:Unconditional)?|'
+        r'flushModeIs(?:On|Off))$'
+    )
+    DONE_RE = re.compile(r'\bll_(?:r\d|f\d|v\d|cr\d|ctr\b|xer\b|reserved\b)')
+
+    def type_of(reg: str) -> str:
+        if reg.startswith('cr'):
+            return 'PPCCRRegister'
+        if reg == 'xer':
+            return 'PPCXERRegister'
+        if reg.startswith('v'):
+            return 'PPCVRegister'
+        return 'PPCRegister'
+
+    def reg_order(reg: str):
+        return (re.sub(r'\d', '', reg), int(re.sub(r'\D', '', reg) or 0))
+
+    def is_code(ln: str) -> bool:
+        return not ln.lstrip().startswith('//')
+
+    regions_done = funcs_done = regs_done = stubs_done = changed_files = 0
+
+    def convert(body: list[str]) -> list[str] | None:
+        nonlocal regions_done, funcs_done, regs_done, stubs_done
+        label_at = {}
+        for k, ln in enumerate(body):
+            lm = LABEL_RE.match(ln)
+            if lm:
+                label_at[lm.group(1)] = k
+        jumps = []
+        last_back = {}
+        for k, ln in enumerate(body):
+            if not is_code(ln):
+                continue
+            for tgt in GOTO_RE.findall(ln):
+                if tgt in label_at:
+                    jumps.append((k, label_at[tgt]))
+                    if label_at[tgt] <= k:
+                        last_back[tgt] = k
+        spans = []
+        for header, end in last_back.items():
+            first = label_at[header]
+            if first + 1 >= len(body) or body[first + 1] != BARRIER:
+                continue
+            code = [l for l in body[first:end + 1] if is_code(l)]
+            if any(DONE_RE.search(l) for l in code):
+                continue
+            if any(CALL_RE.search(l) for l in code):
+                continue
+            if any(not KNOWN_RE.match(nm) for l in code for nm in NAME_RE.findall(l)):
+                continue
+            spans.append((first, end))
+        spans.sort()
+        merged = []
+        for first, end in spans:
+            if merged and first <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([first, end])
+        taken = []
+        for first, last in merged:
+            if any(first <= t <= last and s > last for s, t in jumps):
+                continue
+            text = '\n'.join(l for l in body[first:last + 1] if is_code(l))
+            regs = sorted({m.group(1) for m in REG_RE.finditer(text)}, key=reg_order)
+            if not regs:
+                continue
+            stored = []
+            for r in regs:
+                if r[0] in 'rf' and r[1:].isdigit():
+                    mentions = re.findall(r'\bctx\.' + r + r'\b(\.\w+)?(\s*(?:[-+*/|&^%]|<<|>>)?=(?!=))?', text)
+                    if all(field and not assign for field, assign in mentions) and not re.search(r'&\s*ctx\.' + r + r'\b', text):
+                        continue
+                stored.append(r)
+            taken.append((first, last, regs, stored))
+        if not taken:
+            return None
+        region_of = {}
+        for idx_r, (first, last, _, _) in enumerate(taken):
+            for k in range(first, last + 1):
+                region_of[k] = idx_r
+
+        def sync_in(idx_r):
+            return [f'\tREX_LOOP_IN(ll_{r}, ctx.{r});' for r in taken[idx_r][2]] if idx_r is not None else []
+
+        def sync_out(idx_r):
+            return [f'\tREX_LOOP_OUT(ll_{r}, ctx.{r});' for r in taken[idx_r][3]] if idx_r is not None else []
+
+        counter = [0]
+        def new_label():
+            counter[0] += 1
+            return f'loc_F{counter[0]:07X}'
+
+        entry_stubs = {idx_r: [] for idx_r in range(len(taken))}
+        exit_stubs = {idx_r: [] for idx_r in range(len(taken))}
+        made = {}
+        lines = list(body)
+        for k, l in enumerate(body):
+            if not is_code(l):
+                continue
+            here = region_of.get(k)
+            if here is not None:
+                l = REG_RE.sub(lambda m: 'll_' + m.group(1), l)
+
+            def jump(m, here=here):
+                there = region_of.get(label_at.get(m.group(1), -1))
+                if there == here:
+                    return m.group(0)
+                sync = sync_out(here) + sync_in(there)
+                if not sync:
+                    return m.group(0)
+                key = (here, there, m.group(1))
+                if key not in made:
+                    made[key] = new_label()
+                    (exit_stubs[here] if here is not None else entry_stubs[there]).append(
+                        (made[key], sync + [f'\tgoto {m.group(1)};'])
+                    )
+                return f'goto {made[key]};'
+
+            l = GOTO_RE.sub(jump, l)
+            if here is not None and taken[here][3] and RET_RE.search(l):
+                key = (here, 'return')
+                if key not in made:
+                    made[key] = new_label()
+                    exit_stubs[here].append((made[key], sync_out(here) + ['\treturn;']))
+                l = RET_RE.sub(f'goto {made[key]};', l)
+            lines[k] = l
+
+        stubs_done += len(made)
+        new_body = []
+        for k, l in enumerate(lines):
+            here = region_of.get(k)
+            if here is not None and k == taken[here][0]:
+                if entry_stubs[here]:
+                    skip = new_label()
+                    new_body.append(f'\tgoto {skip};')
+                    for lab, text in entry_stubs[here]:
+                        new_body.append(lab + ':')
+                        new_body.extend(text)
+                    new_body.append(skip + ':')
+                new_body.extend(sync_in(here))
+            new_body.append(l)
+            if here is not None and k == taken[here][1]:
+                falls = not ONLY_GOTO_RE.match(body[k])
+                if falls:
+                    new_body.extend(sync_out(here))
+                if exit_stubs[here]:
+                    over = new_label() if falls else None
+                    if falls:
+                        new_body.append(f'\tgoto {over};')
+                    for lab, text in exit_stubs[here]:
+                        new_body.append(lab + ':')
+                        new_body.extend(text)
+                    if falls:
+                        new_body.append(over + ':')
+            if l.strip() == 'REX_FUNC_PROLOGUE();':
+                for r in sorted({r for t in taken for r in t[2]}, key=reg_order):
+                    new_body.append(f'\tREX_LOOP_LOCAL({type_of(r)}, ll_{r}, ctx.{r});')
+        regions_done += len(taken)
+        funcs_done += 1
+        regs_done += sum(len(t[2]) for t in taken)
+        return new_body
+
+    for fpath in recomp_files:
+        lines = fpath.read_text(encoding='utf-8', errors='replace').split('\n')
+        out_lines = []
+        touched = False
+        i = 0
+        n = len(lines)
+        while i < n:
+            out_lines.append(lines[i])
+            if not FUNC_RE.match(lines[i]):
+                i += 1
+                continue
+            j = i + 1
+            while j < n and lines[j] != '}':
+                j += 1
+            body = lines[i + 1:j]
+            i = j
+            code_text = '\n'.join(l for l in body if is_code(l))
+            nb = None
+            if (
+                LEAF_CALL_RE.search(code_text)
+                and 'setjmp' not in code_text
+                and 'longjmp' not in code_text
+                and any(l.strip() == 'REX_FUNC_PROLOGUE();' for l in body)
+            ):
+                nb = convert(body)
+            if nb is None:
+                out_lines.extend(body)
+            else:
+                out_lines.extend(nb)
+                touched = True
+        if touched:
+            fpath.write_text('\n'.join(out_lines), encoding='utf-8')
+            changed_files += 1
+
+    pch_txt = pch_path.read_text(encoding='utf-8', errors='replace')
+    marker = '// NARUTO_IOS_A19_LOOP_LOCALS_V1'
+    if marker not in pch_txt and '#define REX_LOAD_U8(x)' in pch_txt:
+        macro = (
+            f'{marker}\n'
+            '#ifndef REX_LOOP_LOCAL\n'
+            '#if defined(REX_LOOP_LOCALS_OFF)\n'
+            '#define REX_LOOP_LOCAL(type, name, reg) type& name = reg\n'
+            '#define REX_LOOP_IN(name, reg) ((void)0)\n'
+            '#define REX_LOOP_OUT(name, reg) ((void)0)\n'
+            '#else\n'
+            '#define REX_LOOP_LOCAL(type, name, reg) type name{}\n'
+            '#define REX_LOOP_IN(name, reg) name = reg\n'
+            '#define REX_LOOP_OUT(name, reg) reg = name\n'
+            '#endif\n'
+            '#endif\n'
+        )
+        pch_path.write_text(pch_txt.replace('#define REX_LOAD_U8(x)', macro + '#define REX_LOAD_U8(x)', 1), encoding='utf-8')
+    print(
+        f'[POST-CODEGEN] {gen_dir.name}: loop_locals regions={regions_done} funcs={funcs_done} '
+        f'regs={regs_done} stubs={stubs_done} (files={changed_files})',
+        flush=True,
+    )
+
+
+def _post_codegen_leaf_locals(gen_dir: Path, recomp_files: list[Path], pch_path: Path):
+    """Keeps ctx.<reg> in C++ locals for entire leaf functions that contain a REX_LOOP_BARRIER()."""
+    FUNC_RE = re.compile(r'^DEFINE_REX_FUNC\((\w+)\) \{$')
+    REG_RE = re.compile(r'\bctx\.(r\d+|f\d+|v\d+|cr\d|ctr|xer|reserved)\b')
+    CALL_RE = re.compile(r'\(ctx, base[,)]|REX_CALL_INDIRECT_|ppc_trap\(|\bctx\s*[,)]')
+    RET_RE = re.compile(r'\breturn;')
+
+    def type_of(reg: str) -> str:
+        if reg.startswith('cr'):
+            return 'PPCCRRegister'
+        if reg == 'xer':
+            return 'PPCXERRegister'
+        if reg.startswith('v'):
+            return 'PPCVRegister'
+        return 'PPCRegister'
+
+    def reg_order(reg: str):
+        return (re.sub(r'\d', '', reg), int(re.sub(r'\D', '', reg) or 0))
+
+    done = regs_total = ro_total = changed_files = 0
+    for fpath in recomp_files:
+        lines = fpath.read_text(encoding='utf-8', errors='replace').split('\n')
+        out_lines = []
+        touched = False
+        i = 0
+        n = len(lines)
+        while i < n:
+            ln = lines[i]
+            out_lines.append(ln)
+            if not FUNC_RE.match(ln):
+                i += 1
+                continue
+            j = i + 1
+            while j < n and lines[j] != '}':
+                j += 1
+            body = lines[i + 1:j]
+            code = [l for l in body if not l.lstrip().startswith('//')]
+            text = '\n'.join(code)
+            i = j
+            if 'REX_LEAF_LOCAL(' in text:
+                out_lines.extend(body)
+                continue
+            regs = sorted({m.group(1) for m in REG_RE.finditer(text)}, key=reg_order)
+            if (
+                not regs
+                or CALL_RE.search(text)
+                or 'REX_LOOP_BARRIER()' not in text
+                or 'setjmp' in text
+                or 'longjmp' in text
+                or re.search(r'\bl_(?:r|f|v|cr)\d', text)
+                or not any(l.strip() == 'REX_FUNC_PROLOGUE();' for l in code)
+            ):
+                out_lines.extend(body)
+                continue
+            stored = []
+            for r in regs:
+                if r[0] in 'rf' and r[1:].isdigit():
+                    mentions = re.findall(r'\bctx\.' + r + r'\b(\.\w+)?(\s*(?:[-+*/|&^%]|<<|>>)?=(?!=))?', text)
+                    if all(field and not assign for field, assign in mentions) and not re.search(r'&\s*ctx\.' + r + r'\b', text):
+                        ro_total += 1
+                        continue
+                stored.append(r)
+            sync = ''.join(f' REX_LEAF_STORE(l_{r}, {r});' for r in stored).strip()
+            new_body = []
+            for l in body:
+                if l.lstrip().startswith('//'):
+                    new_body.append(l)
+                    continue
+                l = REG_RE.sub(lambda m: 'l_' + m.group(1), l)
+                if sync:
+                    l = RET_RE.sub('{ ' + sync + ' return; }', l)
+                new_body.append(l)
+                if l.strip() == 'REX_FUNC_PROLOGUE();':
+                    for r in regs:
+                        new_body.append(f'\tREX_LEAF_LOCAL({type_of(r)}, l_{r}, {r});')
+            if sync:
+                new_body.append('\t' + sync)
+            out_lines.extend(new_body)
+            done += 1
+            regs_total += len(regs)
+            touched = True
+        if touched:
+            fpath.write_text('\n'.join(out_lines), encoding='utf-8')
+            changed_files += 1
+
+    pch_txt = pch_path.read_text(encoding='utf-8', errors='replace')
+    marker = '// NARUTO_IOS_A19_LEAF_LOCALS_V1'
+    if marker not in pch_txt and '#define REX_LOAD_U8(x)' in pch_txt:
+        macro = (
+            f'{marker}\n'
+            '#ifndef REX_LEAF_LOCAL\n'
+            '#if defined(REX_LEAF_LOCALS_OFF)\n'
+            '#define REX_LEAF_LOCAL(type, name, reg) type& name = ctx.reg\n'
+            '#define REX_LEAF_STORE(name, reg) ((void)0)\n'
+            '#else\n'
+            '#define REX_LEAF_LOCAL(type, name, reg) type name = ctx.reg\n'
+            '#define REX_LEAF_STORE(name, reg) ctx.reg = name\n'
+            '#endif\n'
+            '#endif\n'
+        )
+        pch_path.write_text(pch_txt.replace('#define REX_LOAD_U8(x)', macro + '#define REX_LOAD_U8(x)', 1), encoding='utf-8')
+    print(
+        f'[POST-CODEGEN] {gen_dir.name}: leaf_locals funcs={done} regs={regs_total} '
+        f'(ro_skip={ro_total}, files={changed_files})',
+        flush=True,
+    )
+
+
+def _post_codegen_fp_sign_ops(gen_dir: Path, recomp_files: list[Path], pch_path: Path):
+    """Rewrites integer sign-bit flips under fneg/fabs/fnabs comments to native ARM64 FP instructions."""
+    stmt_re = re.compile(r'^\t([A-Za-z_][\w.]*)\.u64 = ([A-Za-z_][\w.]*)\.u64 (\^|&|\|) (~?)0x8000000000000000;$')
+    op_map = {('^', ''): ('REX_FNEG', 'fneg'), ('&', '~'): ('REX_FABS', 'fabs'), ('|', ''): ('REX_FNABS', 'fnabs')}
+    total = changed = 0
+    for fpath in recomp_files:
+        lines = fpath.read_text(encoding='utf-8', errors='replace').split('\n')
+        out_lines = []
+        n = 0
+        for i, ln in enumerate(lines):
+            m = stmt_re.match(ln)
+            if m:
+                entry = op_map.get((m.group(3), m.group(4)))
+                if entry and i > 0 and lines[i - 1].strip().split(' ')[:2][-1:] == [entry[1]]:
+                    out_lines.append(f'\t{entry[0]}({m.group(1)}, {m.group(2)});')
+                    n += 1
+                    continue
+            out_lines.append(ln)
+        if n:
+            fpath.write_text('\n'.join(out_lines), encoding='utf-8')
+            total += n
+            changed += 1
+
+    pch_txt = pch_path.read_text(encoding='utf-8', errors='replace')
+    marker = '// NARUTO_IOS_A19_FP_SIGN_OPS_V1'
+    if marker not in pch_txt and '#define REX_LOAD_U8(x)' in pch_txt:
+        macro = (
+            f'{marker}\n'
+            '#ifndef REX_FNEG\n'
+            '#if defined(REX_FP_SIGN_INTEGER)\n'
+            '#define REX_FNEG(d, s) ((d).u64 = (s).u64 ^ 0x8000000000000000ull)\n'
+            '#define REX_FABS(d, s) ((d).u64 = (s).u64 & ~0x8000000000000000ull)\n'
+            '#define REX_FNABS(d, s) ((d).u64 = (s).u64 | 0x8000000000000000ull)\n'
+            '#else\n'
+            '#define REX_FNEG(d, s) ((d).f64 = -(s).f64)\n'
+            '#define REX_FABS(d, s) ((d).f64 = __builtin_fabs((s).f64))\n'
+            '#define REX_FNABS(d, s) ((d).f64 = -__builtin_fabs((s).f64))\n'
+            '#endif\n'
+            '#endif\n'
+        )
+        pch_path.write_text(pch_txt.replace('#define REX_LOAD_U8(x)', macro + '#define REX_LOAD_U8(x)', 1), encoding='utf-8')
+    print(f'[POST-CODEGEN] {gen_dir.name}: fp_sign_ops={total} in {changed} files', flush=True)
+
+
+def _post_codegen_single_floats(gen_dir: Path, recomp_files: list[Path], pch_path: Path):
+    """Computes fadds/fsubs/fmuls/fdivs/fsqrts/frsp directly in float when inputs are proven single-precision."""
+    SINGLE_RESULT = {
+        'lfs', 'lfsx', 'lfsu', 'lfsux', 'fadds', 'fsubs', 'fmuls', 'fdivs',
+        'fsqrts', 'fres', 'fmadds', 'fmsubs', 'fnmadds', 'fnmsubs', 'frsp',
+    }
+    COPIES = {'fmr', 'fneg', 'fabs', 'fnabs'}
+    FWRITE_OTHER = {
+        'fadd', 'fsub', 'fmul', 'fdiv', 'fsqrt', 'fmadd', 'fmsub', 'fnmadd', 'fnmsub',
+        'fcfid', 'fctid', 'fctidz', 'fctiw', 'fctiwz', 'mffs', 'lfd', 'lfdu', 'lfdux', 'lfdx', 'fsel',
+    }
+    FALL = (1 << 32) - 1
+    FREG_RE = re.compile(r'^f(\d+)$')
+    HEAD_RE = re.compile(r'^DEFINE_REX_FUNC\((?:__imp__)?sub_([0-9A-F]{8})\) \{$')
+    COMMENT_RE = re.compile(r'^\t// (\S+)[ \t]*(.*)$')
+    LABEL_RE = re.compile(r'^loc_([0-9A-F]{8}):')
+    STUB_GOTO_RE = re.compile(r'^\s*goto (loc_[0-9A-F]{8});\s*$')
+    ANY_GOTO_RE = re.compile(r'\bgoto (loc_[0-9A-F]{8});')
+    GOTO_RE = re.compile(r'\bgoto loc_([0-9A-F]{8});')
+    CALL_RE = re.compile(r'\b(?:__imp__)?sub_[0-9A-F]{8}\(ctx, base\)|\b\w+\(ctx, base\)|REX_CALL_INDIRECT|REX_PROMOTED|ppc_trap')
+    BINARY_RE = re.compile(r'^\t(\S+)\.f64 = double\(float\((\S+)\.f64 ([-+*/]) (\S+)\.f64\)\);$')
+    SQRT_RE = re.compile(r'^\t(\S+)\.f64 = double\(float\(sqrt\((\S+)\.f64\)\)\);$')
+    FRSP_RE = re.compile(r'^\t(\S+)\.f64 = double\(float\((\S+)\.f64\)\);$')
+    MACRO = {'+': 'REX_FADDS', '-': 'REX_FSUBS', '*': 'REX_FMULS', '/': 'REX_FDIVS'}
+    OPS = {'fadds': '+', 'fsubs': '-', 'fmuls': '*', 'fdivs': '/'}
+    WANTED = tuple(f'\t// {mn} ' for mn in ('fadds', 'fsubs', 'fmuls', 'fdivs', 'fsqrts', 'frsp'))
+    HOOK_DECL_RE = re.compile(r'^extern (?:void|bool) (\w+)\(', re.M)
+    HOOK_CALL_RE = re.compile(r'^(?:if \()?!?(\w+)\(')
+
+    mid_hooks: set[str] = set()
+    for fp in recomp_files:
+        mid_hooks.update(HOOK_DECL_RE.findall(fp.read_text(encoding='utf-8', errors='replace')))
+
+    def freg(op: str):
+        m = FREG_RE.match(op.strip())
+        if not m:
+            return None
+        v = int(m.group(1))
+        return v if v < 32 else None
+
+    def resolve_stubs(lines: list[str]) -> list[str]:
+        target = {}
+        n = len(lines)
+        for i, ln in enumerate(lines):
+            lm = LABEL_RE.match(ln)
+            if not lm:
+                continue
+            lab = 'loc_' + lm.group(1)
+            for j in range(i + 1, n):
+                txt = lines[j]
+                if COMMENT_RE.match(txt) or LABEL_RE.match(txt):
+                    break
+                gm = STUB_GOTO_RE.match(txt)
+                if gm:
+                    target[lab] = gm.group(1)
+                    break
+                st = txt.strip()
+                if st and not st.startswith(('REX_LOOP_IN(', 'REX_LOOP_OUT(')):
+                    break
+        if not target:
+            return lines
+
+        def final(lab: str) -> str:
+            seen = set()
+            while lab in target and lab not in seen:
+                seen.add(lab)
+                lab = target[lab]
+            return lab
+
+        return [
+            ANY_GOTO_RE.sub(lambda m: f'goto {final(m.group(1))};', ln) if ('goto loc_' in ln and not COMMENT_RE.match(ln)) else ln
+            for ln in lines
+        ]
+
+    def analyse(body: list[str]):
+        lines = resolve_stubs(body)
+        guest: list[tuple[str, str]] = []
+        chunk_lines: list[list[int]] = []
+        chunks: list[list[str]] = []
+        labels: dict[str, int] = {}
+        pending: list[str] = []
+        for k, ln in enumerate(lines):
+            lm = LABEL_RE.match(ln)
+            if lm:
+                pending.append(lm.group(1))
+                continue
+            cm = COMMENT_RE.match(ln)
+            if cm:
+                idx = len(guest)
+                guest.append((cm.group(1), cm.group(2)))
+                chunk_lines.append([])
+                chunks.append([])
+                for lab in pending:
+                    labels[lab] = idx
+                pending.clear()
+                continue
+            if guest:
+                chunk_lines[-1].append(k)
+                st = ln.strip()
+                if st:
+                    chunks[-1].append(st)
+        n = len(guest)
+        for lab in pending:
+            labels[lab] = n
+
+        succ: list[list[int]] = [[] for _ in range(n)]
+        clobber = [False] * n
+        for i, chunk in enumerate(chunks):
+            falls = True
+            targets: list[str] = []
+            joined = ' '.join(chunk)
+            if 'switch (' in joined:
+                targets.extend(GOTO_RE.findall(joined))
+                falls = False
+                if CALL_RE.search(joined):
+                    clobber[i] = True
+            else:
+                for ln in chunk:
+                    hm = HOOK_CALL_RE.match(ln)
+                    if hm and hm.group(1) in mid_hooks:
+                        clobber[i] = True
+                    if CALL_RE.search(ln):
+                        clobber[i] = True
+                    gm = GOTO_RE.search(ln)
+                    if ln.startswith(('if', '--')):
+                        if gm:
+                            targets.append(gm.group(1))
+                        continue
+                    if gm:
+                        targets.append(gm.group(1))
+                        falls = False
+                        break
+                    if re.match(r'^(\{.*)?return;( \})?$', ln):
+                        falls = False
+                        break
+            raw = [labels.get(t, n) for t in targets] + ([i + 1] if falls else [])
+            succ[i] = sorted(set(s for s in raw if s < n))
+
+        state = [FALL] * n
+        if n:
+            state[0] = 0
+        work = list(range(n))
+        queued = [True] * n
+        while work:
+            i = work.pop()
+            queued[i] = False
+            st = state[i]
+            if clobber[i]:
+                out_st = 0
+            else:
+                mn, ops = guest[i]
+                base = mn.rstrip('.')
+                parts = [o.strip() for o in ops.split(',')] if ops.strip() else []
+                dest = freg(parts[0]) if parts else None
+                if dest is None:
+                    out_st = st
+                else:
+                    bit = 1 << dest
+                    if base in SINGLE_RESULT:
+                        out_st = st | bit
+                    elif base in COPIES and len(parts) >= 2 and freg(parts[1]) is not None:
+                        out_st = (st | bit) if ((st >> freg(parts[1])) & 1) else (st & ~bit)
+                    elif base == 'fsel' and len(parts) == 4 and freg(parts[2]) is not None and freg(parts[3]) is not None:
+                        both = ((st >> freg(parts[2])) & 1) and ((st >> freg(parts[3])) & 1)
+                        out_st = (st | bit) if both else (st & ~bit)
+                    elif base in FWRITE_OTHER:
+                        out_st = st & ~bit
+                    else:
+                        out_st = st & ~bit
+            for s in succ[i]:
+                if s == 0:
+                    continue
+                nv = state[s] & out_st
+                if nv != state[s]:
+                    state[s] = nv
+                    if not queued[s]:
+                        queued[s] = True
+                        work.append(s)
+        return guest, chunk_lines, state
+
+    rewritten = changed_files = 0
+    for fpath in recomp_files:
+        orig = fpath.read_text(encoding='utf-8', errors='replace')
+        lines = orig.split('\n')
+        edits: dict[int, str] = {}
+        i = 0
+        n = len(lines)
+        while i < n:
+            if not HEAD_RE.match(lines[i]):
+                i += 1
+                continue
+            j = i + 1
+            while j < n and lines[j] != '}':
+                j += 1
+            body = lines[i + 1:j]
+            if not any(l.startswith(WANTED) for l in body):
+                i = j + 1
+                continue
+            guest, chunk_lines, state = analyse(body)
+            for k, (mn, ops) in enumerate(guest):
+                base = mn.rstrip('.')
+                if base not in OPS and base not in ('fsqrts', 'frsp'):
+                    continue
+                parts = [o.strip() for o in ops.split(',')]
+                sources = [freg(p) for p in parts[1:]]
+                if None in sources or not all((state[k] >> s) & 1 for s in sources):
+                    continue
+                for line_no in chunk_lines[k]:
+                    ln = body[line_no]
+                    if base in OPS:
+                        bm = BINARY_RE.match(ln)
+                        if bm and bm.group(3) == OPS[base]:
+                            edits[i + 1 + line_no] = f'\t{bm.group(1)}.f64 = {MACRO[bm.group(3)]}({bm.group(2)}.f64, {bm.group(4)}.f64);'
+                            rewritten += 1
+                    elif base == 'fsqrts':
+                        sm = SQRT_RE.match(ln)
+                        if sm:
+                            edits[i + 1 + line_no] = f'\t{sm.group(1)}.f64 = REX_FSQRTS({sm.group(2)}.f64);'
+                            rewritten += 1
+                    else:
+                        rm = FRSP_RE.match(ln)
+                        if rm:
+                            edits[i + 1 + line_no] = f'\t{rm.group(1)}.f64 = REX_FRSP_SINGLE({rm.group(2)}.f64);'
+                            rewritten += 1
+            i = j + 1
+        if edits:
+            for k, new_ln in edits.items():
+                lines[k] = new_ln
+            fpath.write_text('\n'.join(lines), encoding='utf-8')
+            changed_files += 1
+
+    pch_txt = pch_path.read_text(encoding='utf-8', errors='replace')
+    marker = '// NARUTO_IOS_A19_SINGLE_FLOATS_V1'
+    if marker not in pch_txt and '#define REX_LOAD_U8(x)' in pch_txt:
+        macro = (
+            f'{marker}\n'
+            '#ifndef REX_FADDS\n'
+            '#if defined(REX_SINGLE_FLOATS_OFF)\n'
+            '#define REX_FADDS(a, b) double(float((a) + (b)))\n'
+            '#define REX_FSUBS(a, b) double(float((a) - (b)))\n'
+            '#define REX_FMULS(a, b) double(float((a) * (b)))\n'
+            '#define REX_FDIVS(a, b) double(float((a) / (b)))\n'
+            '#define REX_FSQRTS(a) double(float(sqrt(a)))\n'
+            '#define REX_FRSP_SINGLE(a) double(float(a))\n'
+            '#else\n'
+            '#define REX_FADDS(a, b) double(float(a) + float(b))\n'
+            '#define REX_FSUBS(a, b) double(float(a) - float(b))\n'
+            '#define REX_FMULS(a, b) double(float(a) * float(b))\n'
+            '#define REX_FDIVS(a, b) double(float(a) / float(b))\n'
+            '#define REX_FSQRTS(a) double(__builtin_sqrtf(float(a)))\n'
+            '#define REX_FRSP_SINGLE(a) (a)\n'
+            '#endif\n'
+            '#endif\n'
+        )
+        pch_path.write_text(pch_txt.replace('#define REX_LOAD_U8(x)', macro + '#define REX_LOAD_U8(x)', 1), encoding='utf-8')
+    print(f'[POST-CODEGEN] {gen_dir.name}: single_floats={rewritten} in {changed_files} files', flush=True)
+
+
+def _post_codegen_flush_hoist(gen_dir: Path, recomp_files: list[Path], pch_path: Path):
+    """Hoists single-direction loop-header flush-mode checks in front of clean loops (including loop_locals stubs)."""
+    ENABLE = 'ctx.fpscr.enableFlushMode();'
+    DISABLE = 'ctx.fpscr.disableFlushMode();'
+    KNOWN_ON = 'REX_FLUSH_KNOWN_ON();'
+    KNOWN_OFF = 'REX_FLUSH_KNOWN_OFF();'
+    FUNC_RE = re.compile(r'^DEFINE_REX_FUNC\((\w+)\) \{$')
+    LABEL_RE = re.compile(r'^(loc_[0-9A-Fa-f]+):$')
+    GOTO_ANY_RE = re.compile(r'\bgoto (loc_[0-9A-Fa-f]+);')
+    UNSAFE_RE = re.compile(
+        r'\(ctx, base|REX_CALL_INDIRECT|REX_PROMOTED|ppc_trap|\breturn\b|switch \(|setjmp|longjmp|'
+        r'Unconditional|storeFromGuest|loadFromHost|restoreGuestBits|mtfsf|mffs|\(ctx\)|\(ctx,|, ctx\)'
+    )
+    FLOATY_RE = re.compile(r'\.f64|\.f32|simde|_mm_|REX_F[A-Z]|AnyMode|double\(|float\(|f32\[|f64\[')
+    STRAIGHT_OK_RE = re.compile(
+        r'^(//|REX_LOOP_BARRIER\(\);|REX_LOOP_IN\(|[\w.\[\]]+ = [^;{}?]*;$|REX_FLUSH_KNOWN_(ON|OFF)\(\);)'
+    )
+    HOIST_TAG = '// ios_flush_hoist'
+    hoisted_total = written_files = 0
+
+    def hoist_once(body: list[str]) -> list[str] | None:
+        nonlocal hoisted_total
+        lines = list(body)
+        label_at = {}
+        for k, ln in enumerate(lines):
+            lm = LABEL_RE.match(ln.strip())
+            if lm:
+                label_at[lm.group(1)] = k
+        gotos: dict[str, list[int]] = {}
+        for k, ln in enumerate(lines):
+            for t in GOTO_ANY_RE.findall(ln):
+                gotos.setdefault(t, []).append(k)
+        for lab, h in sorted(label_at.items(), key=lambda x: x[1]):
+            back = [k for k in gotos.get(lab, ()) if k > h]
+            if not back:
+                continue
+            end = max(back)
+            run = range(h + 1, end + 1)
+            run_txt = [lines[k].strip().replace(' ' + HOIST_TAG, '') for k in run]
+            if any(UNSAFE_RE.search(t) for t in run_txt if not t.startswith('//')):
+                continue
+            dirs = set()
+            for t in run_txt:
+                if t in (DISABLE, KNOWN_OFF, 'REX_FLUSH_HOIST_KNOWN_OFF();'):
+                    dirs.add('off')
+                elif t in (ENABLE, KNOWN_ON, 'REX_FLUSH_HOIST_KNOWN_ON();'):
+                    dirs.add('on')
+                elif 'fpscr' in t:
+                    dirs.add('other')
+            if len(dirs) != 1 or 'other' in dirs:
+                continue
+            d = dirs.pop()
+            check = DISABLE if d == 'off' else ENABLE
+            c = None
+            for k in run:
+                t = lines[k].strip().replace(' ' + HOIST_TAG, '')
+                if t == check:
+                    c = k
+                    break
+                if not t or t.startswith('//'):
+                    continue
+                if not STRAIGHT_OK_RE.match(t) or LABEL_RE.match(t) or 'goto' in t or t.startswith('if') or '{' in t or '}' in t:
+                    break
+                if FLOATY_RE.search(t):
+                    break
+            if c is None:
+                continue
+            inside = set(run) | {h}
+            if any(any(g not in inside for g in gotos.get(l2, ())) for l2, k2 in label_at.items() if h < k2 <= end):
+                continue
+            outside_gotos_to_h = [g for g in gotos.get(lab, ()) if g not in inside]
+            stubs = []
+            ok = True
+            for g in outside_gotos_to_h:
+                gl = lines[g].strip()
+                if not re.match(r'^goto loc_[0-9A-Fa-f]+;$', gl):
+                    ok = False
+                    break
+                j = g - 1
+                while j >= 0 and lines[j].strip().startswith('REX_LOOP_IN('):
+                    j -= 1
+                if j < 0 or not LABEL_RE.match(lines[j].strip()):
+                    ok = False
+                    break
+                stubs.append(g)
+            if not ok:
+                continue
+            prev = h - 1
+            while prev >= 0 and (not lines[prev].strip() or lines[prev].strip().startswith('//')):
+                prev -= 1
+            falls = prev >= 0 and not re.match(r'^(goto loc_[0-9A-Fa-f]+;|return;|\}.*)$', lines[prev].strip())
+            if not falls and not stubs:
+                continue
+            lines[c] = lines[c].replace(check, f'REX_FLUSH_HOIST_KNOWN_{d.upper()}();')
+            ins = []
+            if falls:
+                j = h
+                while j - 1 >= 0 and lines[j - 1].strip().startswith('REX_LOOP_IN('):
+                    j -= 1
+                ins.append(j)
+            ins.extend(stubs)
+            for k in sorted(ins, reverse=True):
+                lines.insert(k, '\t' + check + ' ' + HOIST_TAG)
+            hoisted_total += 1
+            return lines
+        return None
+
+    for fpath in recomp_files:
+        orig = fpath.read_text(encoding='utf-8', errors='replace')
+        lines = orig.split('\n')
+        out_lines = []
+        i = 0
+        n = len(lines)
+        while i < n:
+            fm = FUNC_RE.match(lines[i])
+            if not fm:
+                out_lines.append(lines[i])
+                i += 1
+                continue
+            j = i + 1
+            while j < n and lines[j] != '}':
+                j += 1
+            body = lines[i + 1:j]
+            for _ in range(32):
+                nb = hoist_once(body)
+                if nb is None:
+                    break
+                body = nb
+            out_lines.append(lines[i])
+            out_lines.extend(body)
+            i = j
+        final_txt = '\n'.join(out_lines)
+        if final_txt != orig:
+            fpath.write_text(final_txt, encoding='utf-8')
+            written_files += 1
+
+    pch_txt = pch_path.read_text(encoding='utf-8', errors='replace')
+    marker = '// NARUTO_IOS_A19_FLUSH_HOIST_V1'
+    if marker not in pch_txt and '#define REX_LOAD_U8(x)' in pch_txt:
+        macro = (
+            f'{marker}\n'
+            '#ifndef REX_FLUSH_HOIST_KNOWN_ON\n'
+            '#if defined(REX_FLUSH_HOIST_OFF)\n'
+            '#define REX_FLUSH_HOIST_KNOWN_ON() ctx.fpscr.enableFlushMode()\n'
+            '#define REX_FLUSH_HOIST_KNOWN_OFF() ctx.fpscr.disableFlushMode()\n'
+            '#else\n'
+            '#define REX_FLUSH_HOIST_KNOWN_ON() REX_FLUSH_KNOWN_ON()\n'
+            '#define REX_FLUSH_HOIST_KNOWN_OFF() REX_FLUSH_KNOWN_OFF()\n'
+            '#endif\n'
+            '#endif\n'
+        )
+        pch_path.write_text(pch_txt.replace('#define REX_LOAD_U8(x)', macro + '#define REX_LOAD_U8(x)', 1), encoding='utf-8')
+    print(f'[POST-CODEGEN] {gen_dir.name}: flush_hoist hoisted={hoisted_total} (files_written={written_files})', flush=True)
+
+
+
+def patch_host_sdk_dump_image(sdk: Path) -> bool:
+    """Adds REXGLUE_DUMP_IMAGE support to sdk/src/codegen/project_recompiler.cpp BEFORE building host rexglue.
+    When REXGLUE_DUMP_IMAGE=<path> is set during `rexglue codegen`, writes the decrypted/decompressed
+    entrypoint PE image to <path> and each DLL module to <stem>.<dll_stem><ext> for ro_constants folding."""
+    target = sdk / 'src/codegen/project_recompiler.cpp'
+    if not target.is_file():
+        print('[PATCH][DUMP_IMAGE][SKIP] project_recompiler.cpp not found', flush=True)
+        return False
+    marker = make_marker('HOST_SDK_DUMP_IMAGE_V1')
+    raw = target.read_text(encoding='utf-8', errors='replace')
+    if marker in raw or 'REXGLUE_DUMP_IMAGE' in raw:
+        return True
+
+    entry_re = re.compile(
+        r'(ReportBinaryInfo\s*\(\s*opts\.reporter\s*,\s*entry_display_name\s*,\s*'
+        r'\*runtime->kernel_state\(\)->GetExecutableModule\(\)->xex_module\(\)\s*\)\s*;)'
+    )
+    dll_re = re.compile(
+        r'(ReportBinaryInfo\s*\(\s*opts\.reporter\s*,\s*dll_display_name\s*,\s*'
+        r'\*userMod->xex_module\(\)\s*\)\s*;)'
+    )
+    m_entry = entry_re.search(raw)
+    if not m_entry:
+        print('[PATCH][DUMP_IMAGE][SKIP] Entrypoint ReportBinaryInfo anchor not matched', flush=True)
+        return False
+
+    entry_snippet = (
+        '\n  if (const char* dump_path = std::getenv("REXGLUE_DUMP_IMAGE"); dump_path && *dump_path) {\n'
+        '    const auto* xex = runtime->kernel_state()->GetExecutableModule()->xex_module();\n'
+        '    const auto* image = runtime->memory()->TranslateVirtual<const uint8_t*>(xex->base_address());\n'
+        '    if (std::FILE* f = std::fopen(dump_path, "wb")) {\n'
+        '      std::fwrite(image, 1, xex->image_size(), f);\n'
+        '      std::fclose(f);\n'
+        '      std::fprintf(stderr, "[rexglue] REXGLUE_DUMP_IMAGE entrypoint %08X+%X -> %s\\n",\n'
+        '                   xex->base_address(), xex->image_size(), dump_path);\n'
+        '    }\n'
+        '  }'
+    )
+    updated = raw[:m_entry.end()] + entry_snippet + raw[m_entry.end():]
+
+    m_dll = dll_re.search(updated)
+    if m_dll:
+        dll_snippet = (
+            '\n    if (const char* dump_path = std::getenv("REXGLUE_DUMP_IMAGE"); dump_path && *dump_path) {\n'
+            '      const auto* xex = userMod->xex_module();\n'
+            '      const auto* image = runtime->memory()->TranslateVirtual<const uint8_t*>(xex->base_address());\n'
+            '      std::filesystem::path p(dump_path);\n'
+            '      p.replace_filename(p.stem().string() + "." +\n'
+            '                         std::filesystem::path(dll_display_name).stem().string() +\n'
+            '                         p.extension().string());\n'
+            '      if (std::FILE* f = std::fopen(p.string().c_str(), "wb")) {\n'
+            '        std::fwrite(image, 1, xex->image_size(), f);\n'
+            '        std::fclose(f);\n'
+            '        std::fprintf(stderr, "[rexglue] REXGLUE_DUMP_IMAGE dll %08X+%X -> %s\\n",\n'
+            '                     xex->base_address(), xex->image_size(), p.string().c_str());\n'
+            '      }\n'
+            '    }'
+        )
+        updated = updated[:m_dll.end()] + dll_snippet + updated[m_dll.end():]
+
+    hdrs = ''
+    for inc in ('<cstdio>', '<cstdlib>', '<filesystem>'):
+        if inc not in updated:
+            hdrs += f'#include {inc}\n'
+    target.write_text(f'{marker}\n{hdrs}{updated}', encoding='utf-8')
+    print(f'[PATCH][OK] REXGLUE_DUMP_IMAGE support added to project_recompiler.cpp (dll_hook={bool(m_dll)})', flush=True)
+    return True
+
+
+def _xex_import_records(xex_path: Path) -> set[int]:
+    """Reads XEX2 optional header 0x000103FF import record guest addresses so kernel variables in .rdata are never folded."""
+    data = xex_path.read_bytes()
+    if len(data) < 24 or data[:4] != b'XEX2':
+        return set()
+    out: set[int] = set()
+    hdr_count = struct.unpack_from('>I', data, 20)[0]
+    for i in range(hdr_count):
+        off = 24 + 8 * i
+        if off + 8 > len(data):
+            break
+        key, value = struct.unpack_from('>II', data, off)
+        if key != 0x000103FF or value + 12 > len(data):
+            continue
+        _, strings, libraries = struct.unpack_from('>III', data, value)
+        p = value + 12 + strings
+        for _ in range(libraries):
+            if p + 40 > len(data):
+                break
+            size = struct.unpack_from('>I', data, p)[0]
+            count = struct.unpack_from('>H', data, p + 38)[0]
+            if p + 40 + 4 * count <= len(data):
+                out.update(struct.unpack_from(f'>{count}I', data, p + 40))
+            p += size
+    return out
+
+
+def _pe_rdata_ranges(image: bytes) -> tuple[list[tuple[int, int]], int]:
+    """Returns ([(start_va, end_va)], image_base) for read-only non-code .rdata sections of a PE image dump."""
+    if len(image) < 0x40 or image[:2] != b'MZ':
+        return [], 0
+    pe = struct.unpack_from('<I', image, 0x3C)[0]
+    if pe + 24 > len(image) or image[pe:pe + 4] != b'PE\0\0':
+        return [], 0
+    sections = struct.unpack_from('<H', image, pe + 6)[0]
+    opt_size = struct.unpack_from('<H', image, pe + 20)[0]
+    base = struct.unpack_from('<I', image, pe + 24 + 28)[0]
+    table = pe + 24 + opt_size
+    ranges: list[tuple[int, int]] = []
+    for i in range(sections):
+        off = table + 40 * i
+        if off + 40 > len(image):
+            break
+        name_b, vsize, va, _, _, _, _, _, _, flags = struct.unpack_from('<8sIIIIIIHHI', image, off)
+        name = name_b.rstrip(b'\0').decode('latin-1')
+        if name == '.rdata' and (flags & 0x40000000) and not (flags & 0x80000000) and not (flags & 0x20000020):
+            ranges.append((base + va, base + va + vsize))
+    return ranges, base
+
+
+def _find_case_insensitive(folder: Path, candidates: list[str]) -> Path | None:
+    if not folder or not folder.is_dir():
+        return None
+    by_low = {p.name.lower(): p for p in folder.iterdir() if p.is_file()}
+    for cand in candidates:
+        hit = by_low.get(cand.lower())
+        if hit is not None:
+            return hit
+    return None
+
+
+def _post_codegen_ro_constants(gen_dir: Path, recomp_files: list[Path], pch_path: Path,
+                               image_path: Path | None, xex_path: Path | None):
+    """Folds compile-time .rdata float, double, integer, and 128-bit vector loads into constants on iOS.
+    Supports both dform_disp_split (REX_LOAD_D_U32(r.u32, disp)) and standard (REX_LOAD_U32(r.u32 + disp)).
+    Excludes XEX2 import records (0x000103FF) so kernel variable addresses stay live memory loads."""
+    if not image_path or not image_path.is_file():
+        print(f'[POST-CODEGEN] {gen_dir.name}: ro_constants skipped (image dump not found)', flush=True)
+        return
+    if not xex_path or not xex_path.is_file():
+        print(f'[POST-CODEGEN] {gen_dir.name}: ro_constants skipped (XEX missing for import-record filter)', flush=True)
+        return
+
+    image = image_path.read_bytes()
+    ranges, base = _pe_rdata_ranges(image)
+    pch_txt = pch_path.read_text(encoding='utf-8', errors='replace')
+    m_base = re.search(r'#define REX_IMAGE_BASE (0x[0-9A-Fa-f]+)', pch_txt)
+    m_size = re.search(r'#define REX_IMAGE_SIZE (0x[0-9A-Fa-f]+)', pch_txt)
+    if not m_base or not m_size or int(m_base.group(1), 16) != base or int(m_size.group(1), 16) != len(image) or not ranges:
+        print(
+            f'[POST-CODEGEN] {gen_dir.name}: ro_constants skipped '
+            f'(image mismatch: dump_base=0x{base:X} len=0x{len(image):X})',
+            flush=True,
+        )
+        return
+
+    records = _xex_import_records(xex_path)
+
+    def on_record(addr: int, size: int) -> bool:
+        return any(((addr + k) & ~3) in records for k in range(size))
+
+    def lookup_const(addr: int, size: int) -> tuple[int, int] | None:
+        addr &= 0xFFFFFFFF
+        if on_record(addr, size):
+            return None
+        for start, end in ranges:
+            if start <= addr and addr + size <= end:
+                off = addr - base
+                return addr, int.from_bytes(image[off:off + size], 'big')
+        return None
+
+    REGNAME = r'(?:ctx\.)?r\d+'
+    CONST_RE = re.compile(r'^\t(' + REGNAME + r')\.s64 = (-?\d+);$')
+    ADDI_RE = re.compile(r'^\t(' + REGNAME + r')\.s64 = (' + REGNAME + r')\.s64 \+ (-?\d+);$')
+    ORI_RE = re.compile(r'^\t(' + REGNAME + r')\.u64 = (' + REGNAME + r')\.u64 \| (\d+);$')
+    # Match both REX_LOAD_D_U32(r.u32, disp) and REX_LOAD_U32(r.u32 + disp) / REX_LOAD_U32(r.u32 - disp)
+    ADDR_EXPR = r'(' + REGNAME + r')\.u32(?:,\s*(-?\d+)|\s*\+\s*(-?\d+)|\s*-\s*(\d+))'
+    FLOAT_RE = re.compile(r'^\t((?:ctx\.)?temp)\.u32 = REX_LOAD(?:_D)?_U32\(' + ADDR_EXPR + r'\);$')
+    FLOAT_USE_RE = re.compile(r'\.f64 = (?:double\((?:ctx\.)?temp\.f32\)|rex::ppc::SingleToDoubleAnyMode\((?:ctx\.)?temp\.u32\));$')
+    DOUBLE_RE = re.compile(r'^\t((?:ctx\.)?f\d+)\.u64 = REX_LOAD(?:_D)?_U64\(' + ADDR_EXPR + r'\);$')
+    INT_RE = re.compile(r'^\t(' + REGNAME + r')\.u64 = REX_LOAD(?:_D)?_(U8|U16|U32|U64)\(' + ADDR_EXPR + r'\);$')
+    EA_SUM_RE = re.compile(r'^\tea = \((' + REGNAME + r')\.u32 \+ (' + REGNAME + r')\.u32\) & ~0xF;$')
+    EA_ONE_RE = re.compile(r'^\tea = \((' + REGNAME + r')\.u32\) & ~0xF;$')
+    VECTOR_PAT = 'REX_BSWAP128(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(ea)))'
+    MENTION_RE = re.compile(r'(?<![\w.])(' + REGNAME + r')(?!\d)(\.\w+)?(\s*(?:[-+*/|&^%]|<<|>>)?=(?!=))?')
+    CALL_RE = re.compile(r'\(ctx, base[,)]|REX_CALL_INDIRECT_|ppc_trap\(')
+    STRUCT_RE = re.compile(r'^\t+(?:switch|for|while|do|else|case|default|try|catch)\b|[{}]\s*$|^\t*\}')
+    SIZES = {'U8': 1, 'U16': 2, 'U32': 4, 'U64': 8}
+
+    def parse_disp(d_comma: str | None, d_plus: str | None, d_minus: str | None) -> int:
+        if d_comma is not None:
+            return int(d_comma)
+        if d_plus is not None:
+            return int(d_plus)
+        return -int(d_minus) if d_minus is not None else 0
+
+    floats = doubles = ints = vectors = changed_files = 0
+    for fpath in recomp_files:
+        lines = fpath.read_text(encoding='utf-8', errors='replace').split('\n')
+        known: dict[str, int] = {}
+        ea: int | None = None
+        dirty = False
+        n = len(lines)
+        for i, line in enumerate(lines):
+            if not line.startswith('\t'):
+                known.clear()
+                ea = None
+                continue
+            if line.startswith('\t//'):
+                continue
+            if line.startswith('\tea = '):
+                ms = EA_SUM_RE.match(line)
+                if ms and ms.group(1) in known and ms.group(2) in known:
+                    ea = (known[ms.group(1)] + known[ms.group(2)]) & 0xFFFFFFF0
+                else:
+                    mo = EA_ONE_RE.match(line)
+                    ea = (known[mo.group(1)] & 0xFFFFFFF0) if (mo and mo.group(1) in known) else None
+                continue
+            if ea is not None and VECTOR_PAT in line:
+                c = lookup_const(ea, 16)
+                if c:
+                    lines[i] = line.replace(
+                        VECTOR_PAT,
+                        f'REX_RO_V128(0x{c[0]:08X}, 0x{c[1] >> 64:016X}ull, 0x{c[1] & 0xFFFFFFFFFFFFFFFF:016X}ull)',
+                    )
+                    vectors += 1
+                    dirty = True
+                    line = lines[i]
+            mc = CONST_RE.match(line)
+            if mc:
+                known[mc.group(1)] = int(mc.group(2))
+                continue
+            ma = ADDI_RE.match(line)
+            if ma and ma.group(2) in known:
+                known[ma.group(1)] = known[ma.group(2)] + int(ma.group(3))
+                continue
+            mo = ORI_RE.match(line)
+            if mo and mo.group(2) in known:
+                known[mo.group(1)] = known[mo.group(2)] | int(mo.group(3))
+                continue
+            if STRUCT_RE.search(line):
+                known.clear()
+                ea = None
+                continue
+            mf = FLOAT_RE.match(line)
+            if mf and mf.group(2) in known and i + 1 < n and FLOAT_USE_RE.search(lines[i + 1]):
+                disp = parse_disp(mf.group(3), mf.group(4), mf.group(5))
+                c = lookup_const(known[mf.group(2)] + disp, 4)
+                if c:
+                    lines[i] = f'\t{mf.group(1)}.u32 = REX_RO_U32(0x{c[0]:08X}, 0x{c[1]:08X}u);'
+                    floats += 1
+                    dirty = True
+                continue
+            md = DOUBLE_RE.match(line)
+            if md and md.group(2) in known:
+                disp = parse_disp(md.group(3), md.group(4), md.group(5))
+                c = lookup_const(known[md.group(2)] + disp, 8)
+                if c:
+                    lines[i] = f'\t{md.group(1)}.u64 = REX_RO_U64(0x{c[0]:08X}, 0x{c[1]:016X}ull);'
+                    doubles += 1
+                    dirty = True
+                continue
+            mi = INT_RE.match(line)
+            if mi and mi.group(3) in known:
+                disp = parse_disp(mi.group(4), mi.group(5), mi.group(6))
+                c = lookup_const(known[mi.group(3)] + disp, SIZES[mi.group(2)])
+                if c:
+                    suf = 'ull' if mi.group(2) == 'U64' else 'u'
+                    lines[i] = f'\t{mi.group(1)}.u64 = REX_RO_{mi.group(2)}(0x{c[0]:08X}, 0x{c[1]:X}{suf});'
+                    known[mi.group(1)] = c[1]
+                    ints += 1
+                    dirty = True
+                    continue
+            for mm in MENTION_RE.finditer(line):
+                if mm.group(1) in known and (mm.group(3) or not mm.group(2)):
+                    del known[mm.group(1)]
+            if 'REX_LR_READ(' in line:
+                for nm in re.findall(r'REX_LR_READ\((' + REGNAME + r')\)', line):
+                    known.pop(nm, None)
+            if CALL_RE.search(line):
+                for nm in [k for k in known if k.startswith('ctx.')]:
+                    del known[nm]
+        if dirty:
+            fpath.write_text('\n'.join(lines), encoding='utf-8')
+            changed_files += 1
+
+    marker = '// NARUTO_IOS_A19_RO_CONSTANTS_V1'
+    if marker not in pch_txt:
+        macro = (
+            f'{marker}\n'
+            '#ifndef REX_RO_U32\n'
+            '#if defined(REX_RO_CONSTANTS_OFF)\n'
+            '#define REX_RO_U8(a, v) REX_LOAD_U8(a)\n'
+            '#define REX_RO_U16(a, v) REX_LOAD_U16(a)\n'
+            '#define REX_RO_U32(a, v) REX_LOAD_U32(a)\n'
+            '#define REX_RO_U64(a, v) REX_LOAD_U64(a)\n'
+            '#else\n'
+            '#define REX_RO_U8(a, v) ((u8)(v))\n'
+            '#define REX_RO_U16(a, v) ((u16)(v))\n'
+            '#define REX_RO_U32(a, v) ((u32)(v))\n'
+            '#define REX_RO_U64(a, v) ((u64)(v))\n'
+            '#endif\n'
+            '#endif\n'
+            '#ifndef REX_RO_V128\n'
+            '#if defined(REX_RO_CONSTANTS_OFF)\n'
+            '#define REX_RO_V128(a, hi, lo) REX_BSWAP128(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(a)))\n'
+            '#else\n'
+            '#define REX_RO_V128(a, hi, lo) simde_mm_set_epi64x((int64_t)(hi), (int64_t)(lo))\n'
+            '#endif\n'
+            '#endif\n'
+        )
+        if '#define REX_MEMORY_SIZE' in pch_txt:
+            pch_path.write_text(pch_txt.replace('#define REX_MEMORY_SIZE', macro + '#define REX_MEMORY_SIZE', 1), encoding='utf-8')
+        elif '#define REX_LOAD_U8(x)' in pch_txt:
+            pch_path.write_text(pch_txt.replace('#define REX_LOAD_U8(x)', macro + '#define REX_LOAD_U8(x)', 1), encoding='utf-8')
+
+    rng_s = ', '.join(f'{a:08X}-{b:08X}' for a, b in ranges)
+    print(
+        f'[POST-CODEGEN] {gen_dir.name}: ro_constants floats={floats} doubles={doubles} ints={ints} '
+        f'vectors={vectors} (rdata={rng_s}, import_records_guarded={len(records)}, files={changed_files})',
+        flush=True,
+    )
+
+
+def apply_post_codegen_cpu_opts(pc: Path, sdk: Path, image_dir: Path | None = None, game_dir: Path | None = None):
+    """Runs the complete 13-pass Apple A19 / ARM64 post-codegen pipeline across app/generated/* (idempotent, Clang-safe)."""
+    gen_root = pc / 'app/generated'
+    if not gen_root.is_dir():
+        print('[POST-CODEGEN][SKIP] app/generated not found', flush=True)
+        return
+    print('[POST-CODEGEN] Applying Apple A19 ARM64 MAX CPU 13-pass pipeline (v23.3)...', flush=True)
+    for mod_dir in sorted(p for p in gen_root.iterdir() if p.is_dir()):
+        recomp_files = sorted(
+            f for f in mod_dir.iterdir()
+            if f.is_file() and re.match(r'\w+_recomp\.\d+\.cpp$', f.name)
+        )
+        pchs = sorted(mod_dir.glob('*_pch.h'))
+        if not recomp_files or len(pchs) != 1:
+            continue
+        pch_path = pchs[0]
+        if mod_dir.name.lower() == 'default':
+            img_p = _find_case_insensitive(image_dir, ['default_image.bin']) if image_dir else None
+            xex_p = _find_case_insensitive(game_dir, ['default.xex']) if game_dir else None
+        else:
+            img_p = _find_case_insensitive(
+                image_dir,
+                [f'default_image.{mod_dir.name}.bin', f'default_image.{mod_dir.name.upper()}.bin'],
+            ) if image_dir else None
+            xex_p = _find_case_insensitive(
+                game_dir,
+                [f'{mod_dir.name}.dll', f'{mod_dir.name}.xex', f'{mod_dir.name.upper()}.dll'],
+            ) if game_dir else None
+        _post_codegen_loop_barriers_and_no_volatile(mod_dir, recomp_files, pch_path)
+        _post_codegen_pch_cold_traps_and_neon_shuffles(mod_dir, pch_path)
+        _post_codegen_direct_calls(pc, sdk, mod_dir, recomp_files)
+        _post_codegen_guest_cas(mod_dir, recomp_files, pch_path)
+        _post_codegen_vec_byteswap(mod_dir, recomp_files, pch_path)
+        _post_codegen_flush_mode_flow(mod_dir, recomp_files, pch_path)
+        _post_codegen_ro_constants(mod_dir, recomp_files, pch_path, img_p, xex_p)
+        _post_codegen_float_loads(mod_dir, recomp_files, pch_path)
+        _post_codegen_loop_locals(mod_dir, recomp_files, pch_path)
+        _post_codegen_leaf_locals(mod_dir, recomp_files, pch_path)
+        _post_codegen_fp_sign_ops(mod_dir, recomp_files, pch_path)
+        _post_codegen_single_floats(mod_dir, recomp_files, pch_path)
+        _post_codegen_flush_hoist(mod_dir, recomp_files, pch_path)
+
+
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v23.0 MAX-60FPS 1X-MSAA + SHADOW-SAFE + SWIPE-1TO1 + IOS27-SAFE + 1-PASS CAS + 4-STEP DRS + SPIRV-MAXREG-CONST + DEAD-DRAW-CULL + FP16-MED16 + RML-XML-SAFE + AUDIO-48K-1024F)...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v23.8 FINAL A19-CPU-FULL+MAX60: PERM-FZ-DN + 64B-HEAP-BITMAP + 16MB-PHYS-POOL + NEON-MATH-HOOKS + INDIRECT-CACHE + CASE-SAVES + 1X-MSAA + SHADOW-SAFE + SWIPE-1TO1 + IOS27-SAFE + 1-PASS CAS + 4-STEP DRS + SPIRV-MAXREG-CONST + DEAD-DRAW-CULL + FP16-MED16)...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)
@@ -5910,6 +8687,11 @@ def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
     patch_app_vulkan_proxy(pc)
     patch_shader_cache(pc)
     patch_sdk_ios(sdk)
+    patch_sdk_perm_fz_dn(sdk)
+    patch_sdk_heap_bitmap(sdk)
+    patch_sdk_physical_pool(sdk)
+    patch_sdk_indirect_cache(sdk)
+    patch_sdk_case_insensitive_saves(sdk)
     patch_sdk_thread_qos(pc, sdk)
     patch_ios_pacing_and_completion_qos(pc, sdk)
     patch_vulkan_tbdr_and_uma(pc)
@@ -5924,4 +8706,5 @@ def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
     patch_ios_menu_polish(pc)
     patch_ios_skip_sentry_and_clean_advanced(pc)
     patch_ios_native_settings(pc)
-    return {'perf_counters_stubbed': perf_stubbed}
+    math_hooks = hook_ios_math_hooks(pc, sdk)
+    return {'perf_counters_stubbed': perf_stubbed, 'math_hooks_installed': math_hooks}

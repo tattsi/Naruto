@@ -104,6 +104,7 @@ std::mutex g_ios_toggle_mtx;
 std::atomic<int> g_ios_metalfx_mode{-1};  // 0=OFF, 1=MetalFX, 2=CAS (Fast 60 FPS)
 std::atomic<int> g_ios_drs_mode{-1};      // 0=100%, 1=Auto(60FPS), 85=85%, 75=75%
 std::atomic<int> g_ios_msaa_mode{-1};     // 1=1x (Fast 60 FPS), 2=2x, 4=4x Native
+std::atomic<bool> g_ios_msaa_explicit{false};
 std::atomic<int> g_ios_active_drs_pct{100};
 std::atomic<int> g_ios_wide_mode{-1};     // 0=16:9, 1=Stretch, 2=Zoom
 std::atomic<int> g_ios_metal_hud_on{-1};
@@ -241,7 +242,9 @@ void PersistIosTogglesLocked() {
     std::fprintf(f, "MTL_HUD=%d\n", g_ios_metal_hud_on.load(std::memory_order_relaxed) ? 1 : 0);
     std::fprintf(f, "NARUTO_IOS_METALFX=%d\n", g_ios_metalfx_mode.load(std::memory_order_relaxed));
     std::fprintf(f, "DRS=%d\n", g_ios_drs_mode.load(std::memory_order_relaxed));
-    std::fprintf(f, "MSAA=%d\n", g_ios_msaa_mode.load(std::memory_order_relaxed));
+    if (g_ios_msaa_explicit.load(std::memory_order_relaxed)) {
+      std::fprintf(f, "MSAA=%d\n", g_ios_msaa_mode.load(std::memory_order_relaxed));
+    }
     std::fclose(f);
     std::rename(tmp.c_str(), path.c_str());
   }
@@ -385,6 +388,7 @@ extern "C" __attribute__((visibility("default"), used)) void naruto_ios_set_msaa
     std::lock_guard lk(g_ios_toggle_mtx);
     InitIosTogglesLocked();
     g_ios_msaa_mode.store(v, std::memory_order_release);
+    g_ios_msaa_explicit.store(true, std::memory_order_release);
     char buf[8];
     std::snprintf(buf, sizeof(buf), "%d", v);
     setenv("NARUTO_IOS_MSAA", buf, 1);
@@ -3352,9 +3356,9 @@ struct Backend::State {
       archive_save_queue = dispatch_queue_create("local.narutorise.metal.archive", attr);
     }
     if (auto* rt = rex::Runtime::instance(); rt && !rt->cache_root().empty()) {
-      archive_path = rt->cache_root() / "native-metal-pipelines-v23_0.metallib";
+      archive_path = rt->cache_root() / "native-metal-pipelines-v23_8.metallib";
     } else if (const char* home = std::getenv("HOME"); home && home[0]) {
-      archive_path = std::filesystem::path(home) / "Documents/user/cache/native-metal-pipelines-v23_0.metallib";
+      archive_path = std::filesystem::path(home) / "Documents/user/cache/native-metal-pipelines-v23_8.metallib";
     }
     MTLBinaryArchiveDescriptor* desc = [MTLBinaryArchiveDescriptor new];
     if (!archive_path.empty() && std::filesystem::exists(archive_path)) {
@@ -4174,13 +4178,13 @@ struct Backend::State {
       const unsigned long long avail_mb = static_cast<unsigned long long>(os_proc_available_memory() >> 20);
       std::fprintf(stderr,
                    "[ios_mtl_prof] fps=%.1f (p95=%.1fms m16=%.0f%% gpu=%.1fms hz=%d drs=%.2f tier=%d cpu=%.0f%%(%s) mem=%lluMB) | "
-                   "rp=%.1f draws=%.0f(dead=%.0f) res=%.1f(in=%.1f,fp16=%.1f,lazy=%.1f,cow=%.1f) clr=%.1f | "
+                   "rp=%.1f draws=%.0f(dead=%.0f) res=%.1f(in=%.1f,fp16=%.1f,lazy=%.1f,cow=%.1f) clr=%.1f kick=%.1f | "
                    "texUp=%.1f(dedup=%.1f,priv=%.1f,hMB=%.2f) bufUp=%.1f cKB=%.0f | "
                    "prn=%.1f/%.1f stSkip=%.1f reord=%.0f disc=%.1f | cSkip=vs%.0f/ps%.0f/sh%.0f zc=%.0f%% | "
                    "psoNew=%u up=%s(t=%d) wide=%d lat=%d\n",
                    fps, p95_ms, miss16_pct, gpu_ms, pacing_target_hz, active_drs_scale, eff_tier, cpu_pct, top_thr, avail_mb,
                    prof_rp * inv, prof_draws * inv, prof_dead_draws * inv, prof_resolves * inv, prof_inline_res * inv,
-                   prof_fp16_res * inv, prof_lazy_res * inv, prof_cow_mat * inv, prof_clears * inv,
+                   prof_fp16_res * inv, prof_lazy_res * inv, prof_cow_mat * inv, prof_clears * inv, prof_kicks * inv,
                    prof_tex_up * inv, prof_tex_dedup * inv, prof_priv_tex * inv, (double(prof_hash_bytes) / 1048576.0) * inv,
                    prof_buf_up * inv, (double(prof_const_bytes) / 1024.0) * inv,
                    prof_pruned_d * inv, prof_pruned_c * inv, prof_sten_skip * inv, prof_reordered * inv, prof_discard * inv,
@@ -4442,8 +4446,11 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
       state_->gamma[i] = state_->gamma[256 + i] = state_->gamma[512 + i] = uint16_t((i * 1023 + 127) / 255);
     }
     state_->gamma_ramp_dirty = true;
+    const char* env_msaa_raw = std::getenv("NARUTO_IOS_MSAA");
+    const bool has_env_msaa = (env_msaa_raw && env_msaa_raw[0]);
     const int ios_msaa = naruto_ios_get_msaa_mode();
-    const uint32_t eff_msaa_req = (mode.msaa_samples == 0 && ios_msaa > 0) ? uint32_t(ios_msaa) : mode.msaa_samples;
+    const uint32_t eff_msaa_req = ((has_env_msaa || mode.msaa_samples == 0) && ios_msaa > 0)
+        ? uint32_t(ios_msaa) : mode.msaa_samples;
     if (eff_msaa_req == 1u) {
       state_->eff_msaa_cap = 1u;
     } else {
@@ -4481,7 +4488,7 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
 #else
     constexpr int kPgoGenActive = 0;
 #endif
-    std::fprintf(stderr, "[ios_metal] Native Metal 3 v23.0 MAX-60FPS 1X-MSAA+0.5X-SH+64B-CONST+DUALKICK+CAS+DRS+FP16 READY on %s (msaa=%u(cap=%u), shScale=%.2f, bc=%d, rset=%d, drs=%d(%.2f), maxAf=%.0f, defPass=%d, inMsaa=%d, opaqueFirst=%d, dispLink=%d, adapt48=%d, shHalf=%d, auxScale=%d, texDedup=%d, lazyRes=%d, lateDraw=%d, thermMip=%d, pgoGen=%d)\n",
+    std::fprintf(stderr, "[ios_metal] Native Metal 3 v23.8 FINAL A19-MAX-CPU+GPU 1X-MSAA+0.5X-SH+64B-CONST+DUALKICK+CAS+DRS+FP16 READY on %s (msaa=%u(cap=%u), shScale=%.2f, bc=%d, rset=%d, drs=%d(%.2f), maxAf=%.0f, defPass=%d, inMsaa=%d, opaqueFirst=%d, dispLink=%d, adapt48=%d, shHalf=%d, auxScale=%d, texDedup=%d, lazyRes=%d, lateDraw=%d, thermMip=%d, pgoGen=%d)\n",
                  dev_name.c_str(), state_->render_mode.msaa_samples, state_->eff_msaa_cap, state_->shadow_rt_scale,
                  state_->supports_bc ? 1 : 0, has_rset, state_->drs_mode, state_->active_drs_scale,
                  state_->max_af_base, state_->use_deferred_pass ? 1 : 0,
@@ -4641,7 +4648,7 @@ bool Backend::CreateSurface(const SurfaceDesc& guest, std::string& evidence) {
       aux_scale = std::clamp(state_->active_drs_scale, 0.68f, 1.00f);
       tex_w = std::max(64u, uint32_t(std::lround(desc.width * aux_scale)) & ~1u);
       tex_h = std::max(64u, uint32_t(std::lround(desc.height * aux_scale)) & ~1u);
-    } else if (!depth && state_->shadow_rt_scale < 0.99f && IsSquareShadowSize(guest.width, guest.height)) {
+    } else if (state_->shadow_rt_scale < 0.99f && IsSquareShadowSize(guest.width, guest.height)) {
       aux_scale = state_->shadow_rt_scale;
       tex_w = std::max(32u, uint32_t(std::lround(desc.width * aux_scale)) & ~1u);
       tex_h = std::max(32u, uint32_t(std::lround(desc.height * aux_scale)) & ~1u);
@@ -5044,8 +5051,11 @@ bool Backend::Reconfigure(const RenderMode& requested, const PresentMode& presen
     return MetalError(evidence, "native-reconfigure-owner-or-state");
   if (!ValidLiveModes(s.render_mode, render, present)) return MetalError(evidence, "native-reconfigure-mode");
 
+  const char* env_msaa_raw = std::getenv("NARUTO_IOS_MSAA");
+  const bool has_env_msaa = (env_msaa_raw && env_msaa_raw[0]);
   const int ios_msaa = naruto_ios_get_msaa_mode();
-  const uint32_t eff_msaa_req = (requested.msaa_samples == 0 && ios_msaa > 0) ? uint32_t(ios_msaa) : requested.msaa_samples;
+  const uint32_t eff_msaa_req = ((has_env_msaa || requested.msaa_samples == 0) && ios_msaa > 0)
+      ? uint32_t(ios_msaa) : requested.msaa_samples;
   if (eff_msaa_req == 1u) {
     render.msaa_samples = 1u;
   } else {

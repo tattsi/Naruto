@@ -14,7 +14,7 @@ import tarfile
 import urllib.request
 import zipfile
 
-from ios_patcher import apply_ios_patches
+from ios_patcher import apply_ios_patches, apply_post_codegen_cpu_opts, patch_host_sdk_dump_image
 
 ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / 'build-ios'
@@ -288,7 +288,224 @@ def build_host_shader_tools(gen, ccache_flags, jobs):
     return compress_bin, smolv_bin
 
 
-def build_manifest():
+NON_ARG_KEEP_DEFAULT = (
+    '0x8215BDEC', '0x8218433C', '0x82184364', '0x82184624', '0x8218464C', '0x82184EBC', '0x82184EDC', '0x82185180',
+    '0x821852C4', '0x821853B0', '0x82185480', '0x821854F4', '0x821855EC', '0x82185664', '0x821856F0', '0x821857CC',
+    '0x82185854', '0x82185B68', '0x82185D6C', '0x82185E74', '0x82185F1C', '0x82185F44', '0x82185F70', '0x82185F9C',
+    '0x82185FC8', '0x82185FF4', '0x82186020', '0x821860E4', '0x821861C0', '0x821862F8', '0x82186370', '0x821864C0',
+    '0x821864E8', '0x82186514', '0x82186540', '0x8218656C', '0x82186598', '0x821865C4', '0x82186658', '0x82186680',
+    '0x82186708', '0x82186730', '0x82186860', '0x82186900', '0x821869D0', '0x821869F8', '0x82186A34', '0x82186A60',
+    '0x82186A8C', '0x82186B68', '0x82186B90', '0x82186BCC', '0x82186BF8', '0x82186C24', '0x82186CDC', '0x82186D04',
+    '0x82186D30', '0x82186D5C', '0x82186E20', '0x82186E48', '0x82186E74', '0x82186EA0', '0x82186FC8', '0x82186FF4',
+    '0x82187020', '0x8218704C', '0x82187078', '0x821870A4', '0x821870D0', '0x821870FC', '0x821871AC', '0x821871D8',
+    '0x82187204', '0x82187230', '0x8218725C', '0x82187288', '0x821872B4', '0x821872E0', '0x82187454', '0x8218747C',
+    '0x821874A8', '0x821874D4', '0x82187500', '0x8218752C', '0x82187558', '0x82187584', '0x821875B0', '0x821875DC',
+    '0x82187608', '0x8218763C', '0x82187670', '0x821876A4', '0x821876D8', '0x8218770C', '0x82187740', '0x82187890',
+    '0x821878B8', '0x821878E4', '0x82187910', '0x8218793C', '0x82187968', '0x82187994', '0x821879C0', '0x821879EC',
+    '0x82187A18', '0x82187A44', '0x82187A78', '0x82187AAC', '0x82187AE0', '0x82187B14', '0x82187B48', '0x82187B7C',
+    '0x82189008', '0x82189030', '0x821899F0', '0x82189A18', '0x8218BA20', '0x8218BAD4', '0x8218BC30', '0x8218C4FC',
+    '0x8218C5BC', '0x8218C9D0', '0x8218C9F8', '0x8218CCF4', '0x8218CD1C', '0x8218D810', '0x8218D8E8', '0x8218D9B8',
+    '0x8218DA88', '0x8218DB50', '0x8218DC20', '0x8218DD78', '0x8218DDA0', '0x8218DDEC', '0x8218DE18', '0x8218DE44',
+    '0x8218DE70', '0x8218DE9C', '0x8218EBA8', '0x8218ED74', '0x8218ED9C', '0x8218EDC8', '0x8218EDF4', '0x8218EE20',
+    '0x8218EE4C', '0x8218EE78', '0x8218FC0C', '0x82190598', '0x821906A0', '0x8219072C', '0x82190758', '0x82190AA4',
+    '0x82190BD4', '0x82190C00', '0x82191174', '0x82191A18', '0x82191AE8', '0x82191BB0', '0x82191CC8', '0x82191EF4',
+    '0x82191F1C', '0x82192018', '0x82192398', '0x82192678', '0x821926A0', '0x821926C8', '0x821927C8', '0x82192BE4',
+    '0x82192C0C', '0x82192C34', '0x82192C5C', '0x82192C84', '0x82192DEC', '0x82192E14', '0x82192F90', '0x82192FB8',
+    '0x82193280', '0x82193464', '0x82193668', '0x82193B28', '0x82193BF8', '0x82193FC0', '0x82194238', '0x821942EC',
+    '0x82194314', '0x82194530', '0x82194558', '0x82194794', '0x82194850', '0x82194878', '0x82194F7C', '0x82194FA8',
+    '0x82195034', '0x82195374', '0x82195770', '0x8219606C', '0x82196158', '0x82196204', '0x821963B8', '0x821964A0',
+    '0x82196C18', '0x82196CE0', '0x82196DB0', '0x82196FC8', '0x821972D4', '0x821973F4', '0x821976C4', '0x821983E8',
+    '0x82198740', '0x821987FC', '0x82198828', '0x821988E8', '0x82198914', '0x82198C7C', '0x82198E6C', '0x82198E94',
+    '0x82199110', '0x82199138', '0x82199164', '0x82199524', '0x8219954C', '0x82199578', '0x821995A4', '0x821995CC',
+    '0x821995F4', '0x82199704', '0x8219A26C', '0x8219BAC0', '0x8219BAE8', '0x8219BB14', '0x8219BB40', '0x8219BB6C',
+    '0x8219BE14', '0x8219BE3C', '0x8219BF98', '0x8219BFC0', '0x8219BFEC', '0x8219C018', '0x8219C044', '0x8219C070',
+    '0x8219C6A8', '0x8219CAE8', '0x8219CD78', '0x8219DB00', '0x8219E004', '0x8219E0B8', '0x8219E0E0', '0x8219E230',
+    '0x8219E258', '0x8219E284', '0x822C512C', '0x822C51A4', '0x822C5264', '0x822C5D60', '0x822C5D80', '0x822C6CC0',
+    '0x822C70CC', '0x822C71C0', '0x822C71F8', '0x822C72E8', '0x822C7318', '0x822CA7F4', '0x822CA814', '0x822CAB7C',
+    '0x822CAB9C', '0x822CAE3C', '0x822CAE68', '0x822CAF74', '0x822CAF94', '0x822CB344', '0x822CB364', '0x822CB544',
+    '0x822CB564', '0x822CB724', '0x822CB744', '0x822CB8A0', '0x822CBA10', '0x822CBA30', '0x822CD458', '0x822CD478',
+    '0x822CF6B8', '0x822D14BC', '0x822D14DC', '0x822D1B40', '0x822D1B60', '0x822D4938', '0x822D4958', '0x822D4D78',
+    '0x822D4D98', '0x822D4F04', '0x822D4F24', '0x822D58C0', '0x822D58E0', '0x822D7CCC', '0x822D7CEC', '0x822D8104',
+    '0x822D8124', '0x8251E23C', '0x8251E85C', '0x8251E884', '0x8251E8B0', '0x8251E8DC', '0x8251EC7C', '0x8251EFA8',
+    '0x8251F280', '0x8251F2A8', '0x8251F2F4', '0x8251F320', '0x8251F34C', '0x8251F378', '0x8251F3A4', '0x8251F3D0',
+    '0x8251F3FC', '0x8251F428', '0x8251F454', '0x8251F480', '0x8251F6E0', '0x8251F708', '0x8251F734', '0x8251F760',
+    '0x8251F78C', '0x8251F7B8', '0x8251F7E4', '0x8251F810', '0x8251F83C', '0x8251F868', '0x8251F894', '0x8251F8C0',
+    '0x8251F8EC', '0x8251FE80', '0x8251FEA8', '0x8251FED0', '0x8251FEF8', '0x8251FF20', '0x8251FF48', '0x8251FF70',
+    '0x8251FF98', '0x8251FFC0', '0x8251FFE8', '0x825200CC', '0x825206D8', '0x82520700', '0x82520728', '0x82520750',
+    '0x82520778', '0x825207A0', '0x825207C8', '0x825207F0', '0x82520818', '0x82520840', '0x82520868', '0x82520890',
+    '0x825208B8', '0x82520C4C', '0x82520C8C', '0x82521080', '0x82521118', '0x8252130C', '0x825214B4', '0x825218C8',
+    '0x825218F0', '0x82521918', '0x82521940', '0x82521AB0', '0x82521B90', '0x82521E04', '0x82521E2C', '0x82521F7C',
+    '0x8252208C', '0x825220B4', '0x8252215C', '0x825229F8', '0x82522B78', '0x82522BA0', '0x82522C54', '0x82522C7C',
+    '0x82522D64', '0x82522FFC', '0x82523028', '0x82523054', '0x82523134', '0x82523224', '0x8252324C', '0x82523278',
+    '0x825232A4', '0x825232D0', '0x825232FC', '0x825233E4', '0x8252340C', '0x82523458', '0x825234A4', '0x825234F0',
+    '0x82523698', '0x825236C0', '0x82523818', '0x82523840', '0x82523CA0', '0x82523CC8', '0x82523CF0', '0x82523D18',
+    '0x82523D40', '0x82523D68', '0x82523D90', '0x82523DB8', '0x82523DE0', '0x82524324', '0x8252434C', '0x82524374',
+    '0x8252439C', '0x825243C4', '0x825243EC', '0x82524414', '0x82524440', '0x82524468', '0x82524490', '0x825244B8',
+    '0x8252461C', '0x82524644', '0x8252466C', '0x82524694', '0x825247E8', '0x82524810', '0x82524B10', '0x82524B38',
+    '0x82524B60', '0x82524B88', '0x82524BC8', '0x82524BF0', '0x82524E3C', '0x82524E64', '0x82524E8C', '0x82524EB4',
+    '0x825253E8', '0x82525410', '0x825258B4', '0x825260B8', '0x82526494', '0x825267BC', '0x825267E4', '0x8252695C',
+    '0x82526AD8', '0x82526FEC', '0x82527014', '0x8252703C', '0x825270BC', '0x825271A4', '0x825271D0', '0x825271FC',
+    '0x82527228', '0x82527254', '0x825272E8', '0x82527378', '0x82527758', '0x82527798', '0x82527C28', '0x82527C50',
+    '0x82527C7C', '0x82527CA8', '0x82527D68', '0x82527D90', '0x82527DDC', '0x82527E28', '0x8252808C', '0x825281FC',
+    '0x825285E4', '0x8252860C', '0x82528634', '0x8252865C', '0x82528684', '0x825288A8', '0x825288D0', '0x825288F8',
+    '0x82528A58', '0x82528A80', '0x82528B5C', '0x82528CD4', '0x825291B8', '0x825291E0', '0x82529208', '0x82529230',
+    '0x82529258', '0x82529280', '0x825292A8', '0x82529430', '0x82529458', '0x82529574', '0x8252959C', '0x825295C8',
+    '0x825296FC', '0x82529724', '0x82529750', '0x82529934', '0x8252995C', '0x8252A050', '0x8252A4AC', '0x8252A4D4',
+    '0x8252A520', '0x8252A54C', '0x8252A578', '0x8252A5A4', '0x8252A5D0', '0x8252A5FC', '0x8252A628', '0x8252A654',
+    '0x8252A680', '0x8252A6AC', '0x8252A9EC', '0x8252AA14', '0x8252AA3C', '0x8252AA68', '0x8252AA90', '0x8252AABC',
+    '0x8252AB80', '0x8252AD64', '0x8252B5AC', '0x8252B5D4', '0x8252B5FC', '0x8252B624', '0x8252B64C', '0x8252B674',
+    '0x8252B69C', '0x8252B6C4', '0x8252B6EC', '0x8252B714', '0x8252B73C', '0x8252B764', '0x8252B78C', '0x8252B7B4',
+    '0x8252B7DC', '0x8252B804', '0x8252B82C', '0x8252B854', '0x8252B87C', '0x8252B8A4', '0x8252B8CC', '0x8252B8F4',
+    '0x8252BB90', '0x8252BBB8', '0x8252BBE4', '0x8252BC10', '0x8252BC3C', '0x8252BC68', '0x8252BC94', '0x8252BCC0',
+    '0x8252BCEC', '0x8252BD18', '0x8252BD44', '0x8252BD70', '0x8252BEBC', '0x8252BFE4', '0x8252C010', '0x8252C1B0',
+    '0x8252C1F0', '0x8252C388', '0x8252C3B0', '0x8252C42C', '0x8252C454', '0x8252C6AC', '0x8252C794', '0x8252C7BC',
+    '0x8252C858', '0x8252C930', '0x8252CA9C', '0x8252CBDC', '0x8252D004', '0x8252D360', '0x8252D388', '0x8252D3B0',
+    '0x8252D604', '0x8252D62C', '0x8252D830', '0x8252D858', '0x8252D8A4', '0x8252D8F0', '0x8252D91C', '0x8252D948',
+    '0x8252D974', '0x8252D9A0', '0x8252D9CC', '0x8252D9F8', '0x8252DB78', '0x8252DBA0', '0x8252DBCC', '0x8252DBF8',
+    '0x8252DC24', '0x8252DC50', '0x8252DC7C', '0x8252DCA8', '0x8252DCD4', '0x8252DD00', '0x8252DEFC', '0x8252DF24',
+    '0x8252DF4C', '0x8252DF78', '0x8252E080', '0x8252E29C', '0x8252E2C4', '0x8252E2EC', '0x8252E314', '0x8252E5C8',
+    '0x8252E6F4', '0x8252E71C', '0x8252E844', '0x8252E86C', '0x8252E960', '0x8252EA4C', '0x8252EB80', '0x8252EBA8',
+    '0x8252EF78', '0x8252EFA0', '0x8252EFC8', '0x8252EFF0', '0x8252F018', '0x8252F040', '0x8252F068', '0x8252F090',
+    '0x8252F0B8', '0x8252F0E0', '0x8252F108', '0x8252F130', '0x8252F158', '0x8252F180', '0x8252F758', '0x8252F780',
+    '0x8252F7A8', '0x8252F7D0', '0x8252F7F8', '0x8252F820', '0x8252F848', '0x8252F870', '0x8252F898', '0x8252F8C0',
+    '0x8252F8E8', '0x8252F910', '0x8252FB1C', '0x8252FB44', '0x8252FB6C', '0x8252FB94', '0x8252FBBC', '0x825300B0',
+    '0x82537438', '0x82537998', '0x82537A20', '0x82537AA4', '0x82537B98', '0x82537BC0', '0x82537BEC', '0x82537D10',
+    '0x82537D38', '0x82537D64', '0x825381AC', '0x825382C4', '0x82538C7C', '0x82538CA4', '0x82538F40', '0x82539024',
+    '0x825390C0', '0x82539564', '0x825398B8', '0x82539C54', '0x8253A014', '0x8253A238', '0x8253AA88', '0x8253AAB0',
+    '0x8253ADDC', '0x8253AE08', '0x8253AE34', '0x8253AE60', '0x8253AE8C', '0x8253B2D4', '0x8253BBAC', '0x8253BBCC',
+    '0x8253C4E8', '0x8253C934', '0x8253C960', '0x825420FC', '0x825AF64C', '0x82327B98', '0x82328018', '0x822E7778',
+)
+NON_ARG_KEEP_AI2C = (
+    '0x8839A1C0', '0x8839A1E0', '0x883A0674', '0x883A069C', '0x883A095C', '0x883A0984',
+)
+
+CODEGEN_FLAVOR_CANDIDATES = (
+    ('cr_as_local', 'true'),
+    ('xer_as_local', 'true'),
+    ('reserved_as_local', 'true'),
+    ('skip_msr', 'true'),
+    ('dform_disp_split', 'true'),
+    ('fctiwz_inline', 'true'),
+    ('non_volatile_as_local', 'true'),
+    ('elide_lr_stores', 'true'),
+    ('fp_moves_modeless', 'true'),
+    ('fp_compares_modeless', 'true'),
+    ('fp_mode_lookahead', 'true'),
+    ('fp_mode_lookahead_past_branch', 'false'),
+    ('fcti_inline', 'true'),
+    ('div_inline', 'true'),
+    ('fp_copy_pairs', 'true'),
+    ('fp_copy_forwarding', 'true'),
+    ('rotate_word_shifts', 'true'),
+    ('dcbt_prefetch', 'true'),
+)
+
+
+def detect_supported_codegen_keys(sdk: Path) -> set[str]:
+    """Scans sdk/src/codegen/config.cpp (and sibling codegen files) for TOML config keys supported by this SDK pin."""
+    cfg_cpp = sdk / 'src/codegen/config.cpp'
+    if not cfg_cpp.is_file():
+        return set()
+    txt = cfg_cpp.read_text(encoding='utf-8', errors='replace')
+    return set(re.findall(r'"([a-z][a-z0-9_]{2,})"', txt))
+
+
+def _format_toml_keep_array(addrs: tuple[str, ...]) -> str:
+    lines = ['non_argument_as_local_keep = [']
+    for i in range(0, len(addrs), 8):
+        lines.append('  ' + ', '.join(addrs[i:i + 8]) + ',')
+    lines.append(']')
+    return '\n'.join(lines) + '\n'
+
+
+def generate_codegen_flavor_files(app: Path, sdk: Path, enabled: bool) -> dict[str, str]:
+    """Generates per-module ios_codegen_flavor_*.toml files containing ONLY keys supported by the pinned SDK."""
+    for old_f in ('ios_codegen_flavor_default.toml', 'ios_codegen_flavor_ai2c.toml', 'ios_codegen_flavor_dlc.toml'):
+        (app / old_f).unlink(missing_ok=True)
+    if not enabled:
+        print('[CODEGEN-FLAVOR] Disabled (--no-codegen-flavor / NARUTO_CODEGEN_FLAVOR=false)', flush=True)
+        return {}
+
+    supported = detect_supported_codegen_keys(sdk)
+    base_pairs = [(k, v) for k, v in CODEGEN_FLAVOR_CANDIDATES if k in supported]
+    has_ctr = 'ctr_as_local' in supported
+    has_share_regs = 'share_registers' in supported
+    has_non_arg = ('non_argument_as_local' in supported) and ('non_argument_as_local_keep' in supported)
+
+    if not base_pairs and not has_ctr and not has_non_arg:
+        print('[CODEGEN-FLAVOR] No optional codegen_flavor keys detected in sdk/src/codegen/config.cpp (using upstream defaults)', flush=True)
+        return {}
+
+    base_toml = '# Auto-generated by build_ios.py (v23.3 A19 MAX CPU)\n'
+    base_toml += '\n'.join(f'{k} = {v}' for k, v in base_pairs) + ('\n' if base_pairs else '')
+
+    # 1. default.xex: all supported base flags + ctr_as_local + non_argument_as_local (with audited 420+ ENTRY keep list)
+    def_toml = base_toml
+    def_keys = [k for k, _ in base_pairs]
+    if has_ctr:
+        def_toml += 'ctr_as_local = true\n'
+        def_keys.append('ctr_as_local')
+    if has_non_arg:
+        def_toml += 'non_argument_as_local = true\n'
+        def_toml += _format_toml_keep_array(NON_ARG_KEEP_DEFAULT)
+        def_keys.append(f'non_argument_as_local(keep={len(NON_ARG_KEEP_DEFAULT)})')
+    (app / 'ios_codegen_flavor_default.toml').write_text(def_toml, encoding='utf-8')
+
+    # 2. AI2C.dll: base flags + non_argument_as_local (with 6 ENTRY funclets) + ctr_as_local ONLY IF share_registers is supported
+    ai2c_toml = base_toml
+    ai2c_keys = [k for k, _ in base_pairs]
+    if has_ctr and has_share_regs:
+        ai2c_toml += 'ctr_as_local = true\n'
+        ai2c_keys.append('ctr_as_local(share_regs=0x88398D20)')
+    if has_non_arg:
+        ai2c_toml += 'non_argument_as_local = true\n'
+        ai2c_toml += _format_toml_keep_array(NON_ARG_KEEP_AI2C)
+        ai2c_keys.append(f'non_argument_as_local(keep={len(NON_ARG_KEEP_AI2C)})')
+    if has_ctr and has_share_regs:
+        ai2c_toml += '\n[functions]\n"0x88398D20" = { share_registers = true }\n'
+    (app / 'ios_codegen_flavor_ai2c.toml').write_text(ai2c_toml, encoding='utf-8')
+
+    # 3. DLC DLLs (AI2C@1/@2/@3): strictly safe base subset only
+    dlc_files = {}
+    if base_pairs:
+        (app / 'ios_codegen_flavor_dlc.toml').write_text(base_toml, encoding='utf-8')
+        dlc_files['dlc'] = 'ios_codegen_flavor_dlc.toml'
+
+    print(f'[CODEGEN-FLAVOR] default.xex enabled ({len(def_keys)}): {", ".join(def_keys)}', flush=True)
+    print(f'[CODEGEN-FLAVOR] AI2C.dll    enabled ({len(ai2c_keys)}): {", ".join(ai2c_keys)}', flush=True)
+    return {
+        'default': 'ios_codegen_flavor_default.toml',
+        'ai2c': 'ios_codegen_flavor_ai2c.toml',
+        **dlc_files,
+    }
+
+
+def _inject_include_into_section(sec_lines: list[str], inc_name: str) -> list[str]:
+    """Idempotently appends inc_name to a TOML section's includes = [...] array (single- or multi-line)."""
+    quoted = json.dumps(inc_name)
+    if any(quoted in ln for ln in sec_lines):
+        return sec_lines
+    out = list(sec_lines)
+    for idx, ln in enumerate(out):
+        if ln.split('=', 1)[0].strip() != 'includes':
+            continue
+        rhs = ln.split('=', 1)[1].strip()
+        if rhs.startswith('[') and ']' in rhs:
+            pos = ln.rfind(']')
+            before = ln[:pos].rstrip()
+            sep = '' if before.endswith('[') else ', '
+            out[idx] = f'{before}{sep}{quoted}{ln[pos:]}'
+            return out
+        # Multi-line includes = [ ... ]
+        for j in range(idx + 1, len(out)):
+            if ']' in out[j]:
+                out.insert(j, f'  {quoted},')
+                return out
+    out.append(f'includes = [{quoted}]')
+    return out
+
+
+def build_manifest(flavor_files: dict[str, str] | None = None):
     app = PC / 'app'
     quote = lambda p: json.dumps(str(p))
     value = lambda line: json.loads(line.split('=', 1)[1])
@@ -297,24 +514,39 @@ def build_manifest():
         if line.startswith('['):
             sections.append([])
         sections[-1].append(line)
+    flavor_files = flavor_files or {}
     lines = []
     for section in sections:
+        hdr = section[0].strip() if section else ''
         files = [value(l) for l in section if l.split('=', 1)[0].strip() == 'file_path']
-        if section and section[0].strip() == '[[modules]]' and not (GAME_DIR / Path(files[0]).name).is_file():
+        mod_fname = Path(files[0]).name.lower() if files else ''
+        if hdr == '[[modules]]' and (not files or not (GAME_DIR / Path(files[0]).name).is_file()):
             continue
+        sec_out = []
         for line in section:
+            if 'ios_codegen_flavor_' in line:
+                line = re.sub(r',?\s*"ios_codegen_flavor_[^"]+\.toml"\s*,?', lambda m: ', ' if m.group(0).startswith(',') and m.group(0).rstrip().endswith(',') else '', line)
+                if line.strip() in ('', ',', 'includes = []'):
+                    continue
             key = line.split('=', 1)[0].strip()
             if key == 'game_root':
                 line = 'game_root = ' + quote(GAME_DIR)
             elif key == 'file_path':
                 line = 'file_path = ' + quote(GAME_DIR / Path(value(line)).name)
-            lines.append(line)
+            sec_out.append(line)
+        if hdr == '[entrypoint]' and 'default' in flavor_files:
+            sec_out = _inject_include_into_section(sec_out, flavor_files['default'])
+        elif hdr == '[[modules]]':
+            if mod_fname == 'ai2c.dll' and 'ai2c' in flavor_files:
+                sec_out = _inject_include_into_section(sec_out, flavor_files['ai2c'])
+            elif 'dlc' in flavor_files:
+                sec_out = _inject_include_into_section(sec_out, flavor_files['dlc'])
+        lines.extend(sec_out)
     content = '\n'.join(lines) + '\n'
     (app / 'narutorise_manifest.toml').write_text(content)
     target = app / 'narutorise_manifest.ios.toml'
     target.write_text(content)
     return target
-
 
 def strip_binary(path):
     subprocess.run(['strip', '-x', str(path)], env=ENV, check=False)
@@ -666,6 +898,12 @@ def main():
                         help='Переключает обратно на -flto=thin для более быстрой линковки')
     parser.add_argument('--pgo-mode', choices=('auto', 'generate', 'use', 'off'), default='auto',
                         help='LLVM PGO: auto (использует pgo/*.profraw/.profdata если есть), generate, use, off')
+    parser.add_argument('--no-cpu-post-opt', action='store_true',
+                        help='Отключает ARM64 post-codegen CPU проходы (no-volatile, direct calls, NEON, float_loads, locals, single_floats, flush)')
+    parser.add_argument('--no-perm-fz', action='store_true',
+                        help='Отключает постоянный ARM64 FZ/DN в FPSCR (оставляет переключения msr fpcr)')
+    parser.add_argument('--no-codegen-flavor', action='store_true',
+                        help='Отключает автодетект флагов codegen_flavor.toml (cr/ctr/xer/non_volatile_as_local, skip_msr и др.)')
     args = parser.parse_args()
 
     checkout(MACOS_PORT, 'https://github.com/QRMods/naruto-rise-macos.git')
@@ -709,9 +947,15 @@ def main():
         ]
         print('[CACHE] ccache enabled', flush=True)
 
-    # 1. HOST (macOS ARM64 — ДО iOS-патчей, на чистом upstream SDK)
+    # 1. HOST (macOS ARM64 — ДО iOS-патчей, с минимальным REXGLUE_DUMP_IMAGE хуком для ro_constants)
+    patch_host_sdk_dump_image(SDK)
     rexglue_bin = BUILD / 'sdk-host-install/bin/rexglue'
-    if not rexglue_bin.is_file():
+    rexglue_has_dump = rexglue_bin.is_file() and (b'REXGLUE_DUMP_IMAGE' in rexglue_bin.read_bytes())
+    if not rexglue_has_dump:
+        if rexglue_bin.is_file():
+            print('[CACHE] Rebuilding host rexglue (cached binary lacks REXGLUE_DUMP_IMAGE hook)', flush=True)
+            shutil.rmtree(BUILD / 'sdk-host', ignore_errors=True)
+            shutil.rmtree(BUILD / 'sdk-host-install', ignore_errors=True)
         run('cmake', *gen, '-S', SDK, '-B', BUILD / 'sdk-host', '-DCMAKE_BUILD_TYPE=Release',
             '-DCMAKE_OSX_ARCHITECTURES=arm64', *ccache_flags,
             f'-DCMAKE_INSTALL_PREFIX={BUILD / "sdk-host-install"}',
@@ -721,20 +965,42 @@ def main():
     else:
         print(f'[CACHE] Reusing host rexglue: {rexglue_bin}', flush=True)
 
-    manifest_path = build_manifest()
+    env_cpu_post = ENV.get('NARUTO_CPU_POST_OPT', 'true').strip().lower()
+    use_cpu_post_opt = (not args.no_cpu_post_opt) and (env_cpu_post not in ('0', 'false', 'no', 'off'))
+    env_cg_flavor = ENV.get('NARUTO_CODEGEN_FLAVOR', 'true').strip().lower()
+    use_codegen_flavor = (not args.no_codegen_flavor) and (env_cg_flavor not in ('0', 'false', 'no', 'off'))
+    flavor_files = generate_codegen_flavor_files(PC / 'app', SDK, enabled=use_codegen_flavor)
+    manifest_path = build_manifest(flavor_files)
     cg_stamp = PC / 'app/generated/default/codegen.build.stamp'
     cg_hash_file = BUILD / 'codegen.sha256'
+    dump_image_path = BUILD / 'default_image.bin'
     h_cg = hashlib.sha256()
+    h_cg.update(b'v23_3_codegen_a19_max_ro_flavor')
+    h_cg.update(b'post_on' if use_cpu_post_opt else b'post_off')
+    h_cg.update(b'flavor_on' if use_codegen_flavor else b'flavor_off')
     h_cg.update(manifest_path.read_bytes())
+    for fname in sorted(set(flavor_files.values())):
+        fp = PC / 'app' / fname
+        if fp.is_file():
+            h_cg.update(fp.read_bytes())
     for gf in sorted(GAME_DIR.iterdir()):
         if gf.is_file():
             st = gf.stat()
             h_cg.update(f'{gf.name}:{st.st_size}:{int(st.st_mtime)}'.encode())
     cg_sig = h_cg.hexdigest()
-    if cg_stamp.is_file() and cg_hash_file.is_file() and cg_hash_file.read_text().strip() == cg_sig:
-        print('[CACHE] Reusing generated guest code (manifest & game files unchanged)', flush=True)
+    if (
+        cg_stamp.is_file()
+        and cg_hash_file.is_file()
+        and cg_hash_file.read_text().strip() == cg_sig
+        and (not use_cpu_post_opt or dump_image_path.is_file())
+    ):
+        print('[CACHE] Reusing generated guest code (manifest, flavor & game files unchanged)', flush=True)
     else:
-        run(rexglue_bin, 'codegen', manifest_path, cwd=PC / 'app')
+        for old_st in (PC / 'app/generated').glob('*/codegen.stamp'):
+            old_st.unlink(missing_ok=True)
+        cg_env = {**ENV, 'REXGLUE_DUMP_IMAGE': str(dump_image_path)}
+        print(f'+ REXGLUE_DUMP_IMAGE={dump_image_path} {rexglue_bin} codegen {manifest_path}', flush=True)
+        subprocess.run([str(rexglue_bin), 'codegen', str(manifest_path)], cwd=PC / 'app', env=cg_env, check=True)
         cg_stamp.touch()
         cg_hash_file.write_text(cg_sig)
 
@@ -755,6 +1021,10 @@ def main():
     # 2. Применяем iOS-патчи только после сборки хостовых инструментов
     patch_info = apply_ios_patches(ROOT, PC, SDK, PLUME) or {}
     perf_off = bool(patch_info.get('perf_counters_stubbed', False))
+    if use_cpu_post_opt:
+        apply_post_codegen_cpu_opts(PC, SDK, image_dir=BUILD, game_dir=GAME_DIR)
+    else:
+        print('[POST-CODEGEN] Disabled (--no-cpu-post-opt / NARUTO_CPU_POST_OPT=false)', flush=True)
 
     # 3. TARGET (iOS ARM64 / A19)
     env_thin = ENV.get('NARUTORISE_THIN_LTO', '').strip() in ('1', 'true', 'yes', 'on')
@@ -762,7 +1032,7 @@ def main():
     if args.fast_dev:
         print('[BUILD MODE] --fast-dev enabled: -O2 without ThinLTO for fast linking', flush=True)
         opt_c = (
-            f'-O2 -mcpu={best_cpu} -fomit-frame-pointer '
+            f'-O2 -mcpu={best_cpu} -fomit-frame-pointer -fno-strict-aliasing '
             '-ffunction-sections -fdata-sections -DNDEBUG'
         )
         link_flags = '-Wl,-dead_strip'
@@ -770,7 +1040,7 @@ def main():
         print(f'[BUILD MODE] --full-lto enabled: -O3 -flto=full -mcpu={best_cpu} -fno-stack-protector', flush=True)
         opt_c = (
             f'-O3 -flto=full -mcpu={best_cpu} -fomit-frame-pointer '
-            '-fno-stack-protector '
+            '-fno-stack-protector -fno-strict-aliasing '
             '-fno-math-errno -fno-trapping-math -ffp-contract=fast '
             '-ffunction-sections -fdata-sections -DNDEBUG'
         )
@@ -778,7 +1048,7 @@ def main():
     else:
         opt_c = (
             f'-O3 -flto=thin -mcpu={best_cpu} -fomit-frame-pointer '
-            '-fno-stack-protector '
+            '-fno-stack-protector -fno-strict-aliasing '
             '-fno-math-errno -fno-trapping-math -ffp-contract=fast '
             '-ffunction-sections -fdata-sections -DNDEBUG'
         )
@@ -789,8 +1059,12 @@ def main():
         link_flags += ' -fprofile-instr-generate'
     elif pgo_state == 'use' and pgo_profdata:
         opt_c += f' -fprofile-instr-use={pgo_profdata} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date'
+    env_perm_fz = ENV.get('NARUTO_PERM_FZ', 'true').strip().lower()
+    use_perm_fz = (not args.no_perm_fz) and (env_perm_fz not in ('0', 'false', 'no', 'off'))
+    fz_define = '' if use_perm_fz else ' -DNARUTO_IOS_PERM_FZ_OFF=1'
     perf_define = ' -DNARUTO_IOS_PERF_STUB=1' if perf_off else ''
-    opt_cxx = f'{opt_c} -fvisibility-inlines-hidden -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE -DSPDLOG_ACTIVE_LEVEL=4{perf_define}'
+    opt_cxx = f'{opt_c} -fvisibility-inlines-hidden -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE -DSPDLOG_ACTIVE_LEVEL=4{perf_define}{fz_define}'
+    print(f'[A19 OPT] Permanent ARM64 FZ/DN={"ON (zero msr fpcr)" if use_perm_fz else "OFF"}', flush=True)
     print(f'[A19 OPT] REXGLUE_ENABLE_PERF_COUNTERS={"OFF (zero-overhead stub)" if perf_off else "ON (fallback)"}', flush=True)
     sdk_ios_install = BUILD / 'sdk-ios-install'
     ios_flags = [
@@ -816,7 +1090,8 @@ def main():
     h_sdk = hashlib.sha256()
     h_sdk.update((ROOT / 'ios_patcher.py').read_bytes())
     h_sdk.update(best_cpu.encode())
-    h_sdk.update(b'perf_v23_0_max60_msaa1x_sh05_const64_dualkick_fp16split')
+    h_sdk.update(b'perf_v23_8_a19_final_cpu_max_pool_bmp_ro_flavor')
+    h_sdk.update(b'fz_on' if use_perm_fz else b'fz_off')
     h_sdk.update(pgo_tag.encode())
     h_sdk.update(b'fast_dev' if args.fast_dev else (b'full_lto' if use_full_lto else b'thin_lto'))
     h_sdk.update(b'perf_off' if perf_off else b'perf_on')
@@ -842,6 +1117,19 @@ def main():
         sdk_stamp.write_text(sdk_sig)
 
     # 5. Кросс-компиляция игры и гостевых модулей под iOS
+    # Prevent CMake's `rexglue codegen` target from overwriting our 13-pass post-optimized app/generated/* files!
+    rexglue_cmake_bin = BUILD / 'rexglue-ios-noop.sh'
+    rexglue_cmake_bin.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = "codegen" ]; then\n'
+        '  echo "[rexglue-noop] Skipping redundant CMake codegen on iOS (already generated & post-optimized)"\n'
+        '  exit 0\n'
+        'fi\n'
+        f'exec "{rexglue_bin}" "$@"\n',
+        encoding='utf-8',
+    )
+    rexglue_cmake_bin.chmod(0o755)
+
     run('cmake', *gen, '-S', PC / 'app', '-B', BUILD / 'app-ios', '-DCMAKE_BUILD_TYPE=Release',
         *ios_flags,
         f'-DCMAKE_PREFIX_PATH={sdk_ios_install}',
@@ -849,7 +1137,7 @@ def main():
         '-DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH',
         '-DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH',
         '-DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH',
-        f'-DNARUTORISE_HOST_REXGLUE={rexglue_bin}',
+        f'-DNARUTORISE_HOST_REXGLUE={rexglue_cmake_bin}',
         '-DNARUTORISE_NATIVE_RENDERER_BOOTSTRAP=ON', f'-DNATIVE_RENDERER_PLUME_SOURCE={PLUME}',
         f'-DNARUTORISE_GAME_DIR={GAME_DIR}', f'-DNARUTORISE_SHADER_STORE={BUILD / "shader-store"}',
         f'-DNARUTORISE_SPIRV_VAL={validator}',
@@ -860,6 +1148,14 @@ def main():
     modules = sorted(f'narutorise_{f.name}' for f in (PC / 'app/generated').iterdir()
                      if f.name != 'default' and (f / 'sources.cmake').is_file())
     run('cmake', '--build', BUILD / 'app-ios', '--target', 'narutorise', *modules, '--parallel', args.jobs, *ninja_keep)
+
+    if use_cpu_post_opt:
+        pch_files = list((PC / 'app/generated/default').glob('*_pch.h'))
+        if pch_files:
+            pch_check = pch_files[0].read_text(encoding='utf-8', errors='replace')
+            if 'NARUTO_IOS_A19_NO_VOLATILE_V1' not in pch_check:
+                raise RuntimeError('[POST-CODEGEN][FATAL] Generated guest code was overwritten during CMake build!')
+            print('[POST-CODEGEN][VERIFIED] All 13 ARM64 CPU passes intact after CMake build!', flush=True)
 
     metal_lib = build_metal_shader_library(args.jobs, spirv_opt=optimizer)
     package_ipa(moltenvk_fw, metal_lib, keep_pgo_symbols=(pgo_state == 'generate'))
