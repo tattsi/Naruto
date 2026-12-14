@@ -7,6 +7,10 @@ on:
         description: 'Только быстрая разведка кода (~30-40 сек, без компиляции)'
         type: boolean
         default: false
+      re_draw_distance:
+        description: 'RE-дамп октодерева/камеры/LOD из default.xex (~35 сек, для патча Draw Distance)'
+        type: boolean
+        default: false
       use_xcode26:
         description: 'Сборка на Xcode 26 (новее Clang + -mcpu=apple-a19/a18)'
         type: boolean
@@ -69,7 +73,7 @@ jobs:
 
       - name: Select Xcode toolchain
         id: xcode
-        if: ${{ !inputs.audit_only }}
+        if: ${{ !inputs.audit_only && !inputs.re_draw_distance }}
         env:
           USE_XCODE26: ${{ inputs.use_xcode26 }}
         run: |
@@ -90,7 +94,7 @@ jobs:
           fi
 
       - name: Install Ninja & ccache
-        if: ${{ !inputs.audit_only }}
+        if: ${{ !inputs.audit_only && !inputs.re_draw_distance }}
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
           HOMEBREW_NO_INSTALL_CLEANUP: 1
@@ -117,7 +121,7 @@ jobs:
 
       - name: Restore iOS SDK Cache
         id: sdk_ios_cache
-        if: ${{ !inputs.audit_only }}
+        if: ${{ !inputs.audit_only && !inputs.re_draw_distance }}
         uses: actions/cache/restore@v4
         with:
           path: build-ios/sdk-ios-install
@@ -127,16 +131,16 @@ jobs:
 
       - name: Restore Shader Store Cache
         id: shader_cache
-        if: ${{ !inputs.audit_only }}
+        if: ${{ !inputs.audit_only && !inputs.re_draw_distance }}
         uses: actions/cache/restore@v4
         with:
           path: build-ios/shader-store
-          key: ${{ runner.os }}-naruto-shaders-v23_10-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-${{ hashFiles('metal_passes.metal') }}
+          key: ${{ runner.os }}-naruto-shaders-v23_17-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-${{ hashFiles('metal_passes.metal') }}
           restore-keys: |
-            ${{ runner.os }}-naruto-shaders-v23_10-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-
+            ${{ runner.os }}-naruto-shaders-v23_17-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-
 
       - name: Restore ccache
-        if: ${{ !inputs.audit_only }}
+        if: ${{ !inputs.audit_only && !inputs.re_draw_distance }}
         uses: actions/cache/restore@v4
         with:
           path: build-ios/ccache
@@ -150,6 +154,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           AUDIT_ONLY: ${{ inputs.audit_only }}
+          RE_DRAW_DISTANCE: ${{ inputs.re_draw_distance }}
           USE_XCODE26: ${{ inputs.use_xcode26 }}
           FULL_LTO: ${{ inputs.full_lto }}
           FAST_DEV: ${{ inputs.fast_dev }}
@@ -165,10 +170,13 @@ jobs:
           python3 -m py_compile build_ios.py ios_patcher.py build_metal_shaders.py
           echo "[PGO CHECK] pgo/ contents:"; ls -lh pgo/ 2>/dev/null || echo "  (no pgo/ directory)"
           flag=$(printf '%s' "$AUDIT_ONLY" | tr '[:upper:]' '[:lower:]')
+          redd=$(printf '%s' "$RE_DRAW_DISTANCE" | tr '[:upper:]' '[:lower:]')
           flto=$(printf '%s' "$FULL_LTO" | tr '[:upper:]' '[:lower:]')
           fast=$(printf '%s' "$FAST_DEV" | tr '[:upper:]' '[:lower:]')
           if [ "$flag" = "true" ]; then
             python3 -u build_ios.py --audit-only
+          elif [ "$redd" = "true" ]; then
+            python3 -u build_ios.py --re-draw-distance
           else
             ccache -z || true
             extra=""
@@ -212,7 +220,7 @@ jobs:
           fi
 
       - name: Upload Build Log on Failure
-        if: failure() && !inputs.audit_only
+        if: failure() && !inputs.audit_only && !inputs.re_draw_distance
         uses: actions/upload-artifact@v4
         with:
           name: build-error-log
@@ -223,7 +231,7 @@ jobs:
 
       - name: Check Caches Ready
         id: check_host
-        if: always() && !inputs.audit_only
+        if: always() && !inputs.audit_only && !inputs.re_draw_distance
         run: |
           if [ -f build-ios/sdk-host-install/bin/rexglue ] && \
              [ -f build-ios/spirv-tools/tools/spirv-val ] && \
@@ -268,7 +276,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: build-ios/shader-store
-          key: ${{ runner.os }}-naruto-shaders-v23_10-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-${{ hashFiles('metal_passes.metal') }}
+          key: ${{ runner.os }}-naruto-shaders-v23_17-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-${{ hashFiles('metal_passes.metal') }}
 
       - name: Save ccache
         if: always() && steps.check_host.outputs.has_ccache == 'true'
@@ -284,8 +292,15 @@ jobs:
           name: ios-audit-report
           path: dist/ios_audit.txt
 
+      - name: Upload Draw Distance RE Dump
+        if: ${{ inputs.re_draw_distance }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: re-draw-distance-dump
+          path: dist/re_draw_distance.txt
+
       - name: Upload IPA
-        if: ${{ !inputs.audit_only }}
+        if: ${{ !inputs.audit_only && !inputs.re_draw_distance }}
         uses: actions/upload-artifact@v4
         with:
           name: NarutoRise-A19-iOS
