@@ -2622,7 +2622,7 @@ def hook_ios_metal_backend(root: Path, pc: Path):
         return hdr + text.replace(needle, repl, 1)
     patch_file(engine_cpp, patch_engine_cpp, tag='METAL_ENGINE_CPP_V1')
 
-    # 3. Compile backend_metal.mm with ARC & link Metal + MetalFX on iOS in app/CMakeLists.txt
+    # 3. Compile backend_metal.mm with ARC & link Metal on iOS in app/CMakeLists.txt
     cmakelists = pc / 'app/CMakeLists.txt'
     def patch_cmake_metal(text: str) -> str:
         if 'src/gpu/backend/metal/backend_metal.mm' in text:
@@ -2634,7 +2634,7 @@ def hook_ios_metal_backend(root: Path, pc: Path):
             '    target_sources(narutorise PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/backend/metal/backend_metal.mm")\n'
             '    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/backend/metal/backend_metal.mm" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")\n'
             '    target_compile_definitions(narutorise PRIVATE NARUTORISE_NATIVE_METAL=1)\n'
-            '    target_link_libraries(narutorise PRIVATE "-framework Metal" "-framework MetalFX" "-framework QuartzCore" "-framework Foundation" "-framework UIKit")\n'
+            '    target_link_libraries(narutorise PRIVATE "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-framework UIKit")\n'
             'endif()\n'
         )
     patch_file(cmakelists, patch_cmake_metal, tag='METAL_CMAKE_V1', is_cmake=True)
@@ -3380,7 +3380,7 @@ def patch_ios_live_fps_tick(pc: Path):
 
 
 def patch_ios_native_settings(pc: Path):
-    """Adds live MetalFX, FPS Meter, and Metal Performance HUD toggles directly into
+    """Adds live 60/30 FPS, Wide Screen, FPS Meter, and Metal Performance HUD toggles directly into
     the game's native RmlUi SETTINGS -> DISPLAY tab (app/src/menu/settings.cpp)."""
     target = pc / 'app/src/menu/settings.cpp'
     if not target.is_file():
@@ -3439,9 +3439,6 @@ def patch_ios_native_settings(pc: Path):
             '        row.section = "Apple A19 / Metal 3";\n'
             '        rows.push_back(std::move(row));\n'
             '      }\n'
-            '      add_ios_toggle("ios_metalfx", "MetalFX Spatial",\n'
-            '          "Optional hardware spatial upscaling (Off = fastest 1-pass bilinear).",\n'
-            '          "naruto_ios_get_metalfx_enabled", "naruto_ios_set_metalfx_enabled", 0, nullptr);\n'
             '      {\n'
             '        int wide_mode = ios_get("naruto_ios_get_wide_mode", 1) ? 1 : 0;\n'
             '        const char* wide_names[2] = {"16:9", "Stretch"};\n'

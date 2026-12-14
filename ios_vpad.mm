@@ -16,23 +16,12 @@
 #include <pthread.h>
 #include <string>
 #include <time.h>
-#include <dlfcn.h>
 #include <type_traits>
 #import <objc/message.h>
 
 namespace {
 
-static int vpadGetLiveToggle(const char* sym, int fallback) {
-    using GetFn = int (*)(void);
-    if (auto fn = reinterpret_cast<GetFn>(dlsym(RTLD_DEFAULT, sym))) return fn();
-    return fallback;
-}
-static void vpadSetLiveToggle(const char* sym, int val) {
-    using SetFn = void (*)(int);
-    if (auto fn = reinterpret_cast<SetFn>(dlsym(RTLD_DEFAULT, sym))) fn(val);
-}
-
-constexpr int kVPadConfigVersion = 14;
+constexpr int kVPadConfigVersion = 15;
 
 enum VPadControlId {
     VPAD_CTL_LSTICK = 0,
@@ -67,24 +56,6 @@ enum VPadActionKind {
     VPAD_ACT_GP_R3,
     VPAD_ACT_GP_START,
     VPAD_ACT_GP_BACK,
-    VPAD_ACT_GP_DPAD_UP,
-    VPAD_ACT_GP_DPAD_DOWN,
-    VPAD_ACT_GP_DPAD_LEFT,
-    VPAD_ACT_GP_DPAD_RIGHT,
-    VPAD_ACT_KEY_SPACE,
-    VPAD_ACT_KEY_W,
-    VPAD_ACT_KEY_A,
-    VPAD_ACT_KEY_S,
-    VPAD_ACT_KEY_D,
-    VPAD_ACT_KEY_E,
-    VPAD_ACT_KEY_Q,
-    VPAD_ACT_KEY_R,
-    VPAD_ACT_KEY_F,
-    VPAD_ACT_KEY_SHIFT,
-    VPAD_ACT_KEY_CTRL,
-    VPAD_ACT_KEY_ESC,
-    VPAD_ACT_KEY_ENTER,
-    VPAD_ACT_KEY_F1,
     VPAD_ACT_COUNT
 };
 
@@ -94,7 +65,6 @@ struct VPadItemConfig {
     CGFloat scale;
     CGFloat itemAlpha;
     bool hidden;
-    bool locked;
     bool toggleMode; // Hybrid Tap/Hold when true (quick tap <240ms latches, hold >=240ms releases on lift)
     int shape;       // 0 = circle/capsule/cross, 1 = rounded rect
     int accentHue;   // 0 = orange, 1 = cyan, 2 = crimson, 3 = emerald, 4 = gold, 5 = slate
@@ -111,8 +81,6 @@ struct VPadProfile {
     bool dynamicRightStick = false;
     bool autoCenterStick = true;
     bool hapticsEnabled = true;
-    bool cameraSwipeEnabled = false;
-    CGFloat cameraSensitivity = 1.00;
     CGFloat masterOpacity = 0.72;
     CGFloat stickDeadzone = 0.07;
     VPadItemConfig items[VPAD_CTL_COUNT];
@@ -177,15 +145,11 @@ static int defaultShapeFor(int idx) {
 
 static int defaultHueFor(int idx) {
     switch (idx) {
-        case VPAD_CTL_A:      return 3; // leaf emerald (Jump)
-        case VPAD_CTL_B:      return 2; // sharingan crimson (Grab/Interact)
-        case VPAD_CTL_X:      return 1; // chakra cyan (Main Attack)
-        case VPAD_CTL_Y:      return 4; // kunai gold (Heavy Attack)
-        case VPAD_CTL_LT:     return 1; // chakra cyan (Chakra/Jutsu)
-        case VPAD_CTL_RT:     return 0; // shinobi orange (Dash/Substitution)
-        case VPAD_CTL_LSTICK: return 0; // shinobi orange
-        case VPAD_CTL_RSTICK: return 1; // chakra cyan
-        default:              return 5; // brushed silver-slate
+        case VPAD_CTL_A: return 3; // leaf emerald (Jump)
+        case VPAD_CTL_B: return 2; // sharingan crimson (Grab/Interact)
+        case VPAD_CTL_X: return 1; // chakra cyan (Main Attack)
+        case VPAD_CTL_Y: return 4; // kunai gold (Heavy Attack)
+        default:         return 5; // gray (silver-slate) for everything else
     }
 }
 
@@ -199,7 +163,6 @@ static VPadItemConfig defaultItemFor(int idx) {
     c.scale = 1.0;
     c.itemAlpha = 1.0;
     c.hidden = (idx == VPAD_CTL_L3 || idx == VPAD_CTL_R3 || idx == VPAD_CTL_DPAD); // Hide L3/R3/D-Pad by default (toggle in EDIT)
-    c.locked = false;
     c.toggleMode = (idx == VPAD_CTL_LT); // LT hybrid tap/hold for effortless 2-thumb Jutsu seals
     c.shape = defaultShapeFor(idx);
     c.accentHue = defaultHueFor(idx);
@@ -244,8 +207,6 @@ static void resetProfileLocked() {
     p.dynamicRightStick = false;
     p.autoCenterStick = true;
     p.hapticsEnabled = true;
-    p.cameraSwipeEnabled = false;
-    p.cameraSensitivity = 1.00;
     p.masterOpacity = 0.72;
     p.stickDeadzone = 0.07;
     for (int i = 0; i < VPAD_CTL_COUNT; ++i) {
@@ -296,45 +257,7 @@ static NSString* actionLabel(int act) {
         case VPAD_ACT_GP_R3:         return @"R3";
         case VPAD_ACT_GP_START:      return @"START";
         case VPAD_ACT_GP_BACK:       return @"MAP";
-        case VPAD_ACT_GP_DPAD_UP:    return @"D-UP";
-        case VPAD_ACT_GP_DPAD_DOWN:  return @"D-DN";
-        case VPAD_ACT_GP_DPAD_LEFT:  return @"D-LT";
-        case VPAD_ACT_GP_DPAD_RIGHT: return @"D-RT";
-        case VPAD_ACT_KEY_SPACE:     return @"K:SPC";
-        case VPAD_ACT_KEY_W:         return @"K:W";
-        case VPAD_ACT_KEY_A:         return @"K:A";
-        case VPAD_ACT_KEY_S:         return @"K:S";
-        case VPAD_ACT_KEY_D:         return @"K:D";
-        case VPAD_ACT_KEY_E:         return @"K:E";
-        case VPAD_ACT_KEY_Q:         return @"K:Q";
-        case VPAD_ACT_KEY_R:         return @"K:R";
-        case VPAD_ACT_KEY_F:         return @"K:F";
-        case VPAD_ACT_KEY_SHIFT:     return @"K:SHF";
-        case VPAD_ACT_KEY_CTRL:      return @"K:CTL";
-        case VPAD_ACT_KEY_ESC:       return @"K:ESC";
-        case VPAD_ACT_KEY_ENTER:     return @"K:ENT";
-        case VPAD_ACT_KEY_F1:        return @"K:F1";
         default:                     return @"BTN";
-    }
-}
-
-static SDL_Scancode actionToScancode(int act) {
-    switch (act) {
-        case VPAD_ACT_KEY_SPACE: return SDL_SCANCODE_SPACE;
-        case VPAD_ACT_KEY_W:     return SDL_SCANCODE_W;
-        case VPAD_ACT_KEY_A:     return SDL_SCANCODE_A;
-        case VPAD_ACT_KEY_S:     return SDL_SCANCODE_S;
-        case VPAD_ACT_KEY_D:     return SDL_SCANCODE_D;
-        case VPAD_ACT_KEY_E:     return SDL_SCANCODE_E;
-        case VPAD_ACT_KEY_Q:     return SDL_SCANCODE_Q;
-        case VPAD_ACT_KEY_R:     return SDL_SCANCODE_R;
-        case VPAD_ACT_KEY_F:     return SDL_SCANCODE_F;
-        case VPAD_ACT_KEY_SHIFT: return SDL_SCANCODE_LSHIFT;
-        case VPAD_ACT_KEY_CTRL:  return SDL_SCANCODE_LCTRL;
-        case VPAD_ACT_KEY_ESC:   return SDL_SCANCODE_ESCAPE;
-        case VPAD_ACT_KEY_ENTER: return SDL_SCANCODE_RETURN;
-        case VPAD_ACT_KEY_F1:    return SDL_SCANCODE_F1;
-        default:                 return SDL_SCANCODE_UNKNOWN;
     }
 }
 
@@ -388,10 +311,6 @@ static void parseProfileDictLocked(NSDictionary* dict) {
         p.autoCenterStick = [dict[@"autoCenterStick"] boolValue];
     if ([dict[@"hapticsEnabled"] respondsToSelector:@selector(boolValue)])
         p.hapticsEnabled = [dict[@"hapticsEnabled"] boolValue];
-    if ([dict[@"cameraSwipeEnabled"] respondsToSelector:@selector(boolValue)])
-        p.cameraSwipeEnabled = [dict[@"cameraSwipeEnabled"] boolValue];
-    if ([dict[@"cameraSensitivity"] respondsToSelector:@selector(doubleValue)])
-        p.cameraSensitivity = std::clamp((CGFloat)[dict[@"cameraSensitivity"] doubleValue], (CGFloat)0.30, (CGFloat)3.00);
     if ([dict[@"masterOpacity"] respondsToSelector:@selector(doubleValue)])
         p.masterOpacity = std::clamp((CGFloat)[dict[@"masterOpacity"] doubleValue], (CGFloat)0.15, (CGFloat)1.0);
     if ([dict[@"stickDeadzone"] respondsToSelector:@selector(doubleValue)])
@@ -414,16 +333,12 @@ static void parseProfileDictLocked(NSDictionary* dict) {
             ic.itemAlpha = std::clamp((CGFloat)[e[@"itemAlpha"] doubleValue], (CGFloat)0.15, (CGFloat)1.0);
         if ([e[@"hidden"] respondsToSelector:@selector(boolValue)])
             ic.hidden = [e[@"hidden"] boolValue];
-        if ([e[@"locked"] respondsToSelector:@selector(boolValue)])
-            ic.locked = [e[@"locked"] boolValue];
         if ([e[@"toggleMode"] respondsToSelector:@selector(boolValue)])
             ic.toggleMode = [e[@"toggleMode"] boolValue];
-        if ([e[@"shape"] respondsToSelector:@selector(intValue)])
-            ic.shape = std::clamp([e[@"shape"] intValue], 0, 1);
-        if ([e[@"accentHue"] respondsToSelector:@selector(intValue)])
-            ic.accentHue = std::clamp([e[@"accentHue"] intValue], 0, 5);
-        if ([e[@"action"] respondsToSelector:@selector(intValue)])
-            ic.action = std::clamp([e[@"action"] intValue], 0, (int)VPAD_ACT_COUNT - 1);
+        // Enforce simplified defaults (standard shape/bind, gray except ABXY)
+        ic.shape = defaultShapeFor(idx);
+        ic.accentHue = defaultHueFor(idx);
+        ic.action = defaultActionFor(idx);
     }
 }
 
@@ -437,7 +352,6 @@ static NSDictionary* serializeProfileLocked(const VPadProfile& p) {
             @"scale": @(ic.scale),
             @"itemAlpha": @(ic.itemAlpha),
             @"hidden": @(ic.hidden),
-            @"locked": @(ic.locked),
             @"toggleMode": @(ic.toggleMode),
             @"shape": @(ic.shape),
             @"accentHue": @(ic.accentHue),
@@ -453,8 +367,6 @@ static NSDictionary* serializeProfileLocked(const VPadProfile& p) {
         @"dynamicRightStick": @(p.dynamicRightStick),
         @"autoCenterStick": @(p.autoCenterStick),
         @"hapticsEnabled": @(p.hapticsEnabled),
-        @"cameraSwipeEnabled": @(p.cameraSwipeEnabled),
-        @"cameraSensitivity": @(p.cameraSensitivity),
         @"masterOpacity": @(p.masterOpacity),
         @"stickDeadzone": @(p.stickDeadzone),
         @"items": itemsOut
@@ -504,8 +416,8 @@ static void loadAllLocked() {
         parseProfileDictLocked(profDict);
     }
     if (ver < kVPadConfigVersion) {
-        // v13 -> v14: keep user's button layout, recalibrate cameraSensitivity for new 1:1 swipe curve
-        vpadState().profile.cameraSensitivity = 1.00;
+        // v14 -> v15: keep user's button positions/scales, enforce R-Stick visible + gray theme except ABXY
+        vpadState().profile.items[VPAD_CTL_RSTICK].hidden = false;
         saveAllLocked();
     }
 }
@@ -770,57 +682,21 @@ static void vpadSetButton(int btnIndex, bool pressed) {
     SDL_SetJoystickVirtualButton(g_sdlVirtJoy, btnIndex, pressed);
 }
 
-static void vpadSetHat(Uint8 hatMask) {
-    (void)hatMask; // D-Pad driven solely via buttons 11..14 (desc.nhats = 0)
-}
-
-static void vpadSendKey(SDL_Scancode sc, bool pressed) {
-    if (sc == SDL_SCANCODE_UNKNOWN) return;
-    SDL_Event ev;
-    SDL_zero(ev);
-    ev.type = pressed ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
-    ev.key.scancode = sc;
-    ev.key.key = SDL_GetKeyFromScancode(sc, SDL_KMOD_NONE, false);
-    ev.key.down = pressed;
-    ev.key.repeat = false;
-    SDL_PushEvent(&ev);
-}
-
 static void vpadApplyAction(int action, bool pressed) {
     switch (action) {
-        case VPAD_ACT_GP_A:          vpadSetButton(0, pressed); break;
-        case VPAD_ACT_GP_B:          vpadSetButton(1, pressed); break;
-        case VPAD_ACT_GP_X:          vpadSetButton(2, pressed); break;
-        case VPAD_ACT_GP_Y:          vpadSetButton(3, pressed); break;
-        case VPAD_ACT_GP_BACK:       vpadSetButton(4, pressed); break;
-        case VPAD_ACT_GP_START:      vpadSetButton(6, pressed); break;
-        case VPAD_ACT_GP_L3:         vpadSetButton(7, pressed); break;
-        case VPAD_ACT_GP_R3:         vpadSetButton(8, pressed); break;
-        case VPAD_ACT_GP_LB:         vpadSetButton(9, pressed); break;
-        case VPAD_ACT_GP_RB:         vpadSetButton(10, pressed); break;
-        case VPAD_ACT_GP_LT:         vpadSetTrigger(4, pressed ? 1.0f : 0.0f); break;
-        case VPAD_ACT_GP_RT:         vpadSetTrigger(5, pressed ? 1.0f : 0.0f); break;
-        case VPAD_ACT_GP_DPAD_UP:
-            vpadSetButton(11, pressed);
-            vpadSetHat(pressed ? SDL_HAT_UP : SDL_HAT_CENTERED);
-            break;
-        case VPAD_ACT_GP_DPAD_DOWN:
-            vpadSetButton(12, pressed);
-            vpadSetHat(pressed ? SDL_HAT_DOWN : SDL_HAT_CENTERED);
-            break;
-        case VPAD_ACT_GP_DPAD_LEFT:
-            vpadSetButton(13, pressed);
-            vpadSetHat(pressed ? SDL_HAT_LEFT : SDL_HAT_CENTERED);
-            break;
-        case VPAD_ACT_GP_DPAD_RIGHT:
-            vpadSetButton(14, pressed);
-            vpadSetHat(pressed ? SDL_HAT_RIGHT : SDL_HAT_CENTERED);
-            break;
-        default: {
-            SDL_Scancode sc = actionToScancode(action);
-            if (sc != SDL_SCANCODE_UNKNOWN) vpadSendKey(sc, pressed);
-            break;
-        }
+        case VPAD_ACT_GP_A:     vpadSetButton(0, pressed); break;
+        case VPAD_ACT_GP_B:     vpadSetButton(1, pressed); break;
+        case VPAD_ACT_GP_X:     vpadSetButton(2, pressed); break;
+        case VPAD_ACT_GP_Y:     vpadSetButton(3, pressed); break;
+        case VPAD_ACT_GP_BACK:  vpadSetButton(4, pressed); break;
+        case VPAD_ACT_GP_START: vpadSetButton(6, pressed); break;
+        case VPAD_ACT_GP_L3:    vpadSetButton(7, pressed); break;
+        case VPAD_ACT_GP_R3:    vpadSetButton(8, pressed); break;
+        case VPAD_ACT_GP_LB:    vpadSetButton(9, pressed); break;
+        case VPAD_ACT_GP_RB:    vpadSetButton(10, pressed); break;
+        case VPAD_ACT_GP_LT:    vpadSetTrigger(4, pressed ? 1.0f : 0.0f); break;
+        case VPAD_ACT_GP_RT:    vpadSetTrigger(5, pressed ? 1.0f : 0.0f); break;
+        default:                break;
     }
 }
 
@@ -1027,251 +903,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 }
 @end
 
-// Weak proxy so CADisplayLink never creates a retain cycle on NarutoCameraPadView
-@interface NarutoCamDisplayLinkProxy : NSObject
-@property (nonatomic, weak) id target;
-@property (nonatomic, assign) SEL selector;
-- (void)onDisplayLink:(CADisplayLink*)link;
-@end
-
-@implementation NarutoCamDisplayLinkProxy
-- (void)onDisplayLink:(CADisplayLink*)link {
-    id t = self.target;
-    if (t && self.selector) {
-        ((void (*)(id, SEL, CADisplayLink*))objc_msgSend)(t, self.selector, link);
-    }
-}
-@end
-
-// v23.16 Pro Swipe-to-Right-Stick Camera (ported from Better xCloud Thunder FPS + AnyPS5 + Yuzu MousePanning):
-// - 60Hz CADisplayLink synced to VSync (replaces drifty NSTimer)
-// - Full 120Hz UIEvent coalescedTouchesForTouch accumulation (zero lost flick pixels)
-// - Clamped delta carry-over bank (fast swipes turn proportional distance, instant reversal flush)
-// - Pre-deadzone raw velocity smoothing + Xbox 360 anti-deadzone counterweight (0.265 = 8689/32767)
-// - Clean constant X:Y ratio (1.0 : 0.78), zero discontinuous axis lock, instant 0 on finger lift.
-@interface NarutoCameraPadView : UIView
-- (void)resetCameraPad;
-@end
-
-@implementation NarutoCameraPadView {
-    UITouch* _camTouch;
-    CGPoint _lastPt;
-    CADisplayLink* _displayLink;
-    CFTimeInterval _lastTickTime;
-    float _remDx;
-    float _remDy;
-    float _velX;
-    float _velY;
-}
-- (instancetype)initWithFrame:(CGRect)frame {
-    self = [super initWithFrame:frame];
-    if (self) {
-        self.backgroundColor = [UIColor clearColor];
-        self.multipleTouchEnabled = YES;
-        self.exclusiveTouch = NO;
-    }
-    return self;
-}
-- (void)willMoveToSuperview:(UIView*)newSuperview {
-    if (!newSuperview) {
-        [self resetCameraPad];
-    }
-    [super willMoveToSuperview:newSuperview];
-}
-- (void)dealloc {
-    if (_displayLink) {
-        [_displayLink invalidate];
-        _displayLink = nil;
-    }
-}
-- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent*)event {
-    (void)event;
-    bool allow = false;
-    {
-        VPadLockGuard lock(g_vpadMtx);
-        const VPadProfile& p = activeProfileLocked();
-        allow = p.enabled && !p.editMode && p.cameraSwipeEnabled;
-    }
-    if (!allow) return NO;
-    return (point.x >= self.bounds.size.width * 0.38) && CGRectContainsPoint(self.bounds, point);
-}
-- (void)stopDisplayLink {
-    if (_displayLink) {
-        [_displayLink invalidate];
-        _displayLink = nil;
-    }
-}
-- (void)startDisplayLinkIfNeeded {
-    if (_displayLink) return;
-    NarutoCamDisplayLinkProxy* proxy = [NarutoCamDisplayLinkProxy new];
-    proxy.target = self;
-    proxy.selector = @selector(onCameraDisplayLink:);
-    CADisplayLink* dl = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(onDisplayLink:)];
-    if (@available(iOS 15.0, *)) {
-        dl.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, 60.0f, 60.0f);
-    } else {
-        dl.preferredFramesPerSecond = 60;
-    }
-    [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-    _displayLink = dl;
-    _lastTickTime = CACurrentMediaTime();
-}
-- (void)resetCameraPad {
-    _camTouch = nil;
-    _remDx = 0.0f;
-    _remDy = 0.0f;
-    _velX = 0.0f;
-    _velY = 0.0f;
-    [self stopDisplayLink];
-    vpadSetAxis(2, 0.0f);
-    vpadSetAxis(3, 0.0f);
-}
-- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    (void)event;
-    if (_camTouch) return;
-    UITouch* t = pickFreshTouch(touches);
-    if (!t) return;
-    _camTouch = t;
-    _lastPt = [t locationInView:self];
-    _remDx = 0.0f;
-    _remDy = 0.0f;
-    _velX = 0.0f;
-    _velY = 0.0f;
-    vpadSetAxis(2, 0.0f);
-    vpadSetAxis(3, 0.0f);
-    [self startDisplayLinkIfNeeded];
-}
-- (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    if (!_camTouch || ![touches containsObject:_camTouch]) return;
-
-    constexpr float kVertScale = 0.78f;     // Better xCloud Thunder FPS X:Y ratio (18:14)
-    constexpr float kNoisePts = 0.18f;      // Sub-pixel thumb tremor gate
-    constexpr float kMaxBankPts = 32.0f;    // Clamped carry-over (~2.2 frames at full speed)
-
-    float sumDx = 0.0f;
-    float sumDy = 0.0f;
-    NSArray<UITouch*>* coalesced = event ? [event coalescedTouchesForTouch:_camTouch] : nil;
-    if (coalesced && coalesced.count > 0) {
-        for (UITouch* ct in coalesced) {
-            CGPoint pt = [ct locationInView:self];
-            float dx = static_cast<float>(pt.x - _lastPt.x);
-            float dy = static_cast<float>(pt.y - _lastPt.y);
-            _lastPt = pt;
-            if (std::hypot(dx, dy) <= 320.0f) {
-                sumDx += dx;
-                sumDy += dy;
-            }
-        }
-    } else {
-        CGPoint pt = [_camTouch locationInView:self];
-        float dx = static_cast<float>(pt.x - _lastPt.x);
-        float dy = static_cast<float>(pt.y - _lastPt.y);
-        _lastPt = pt;
-        if (std::hypot(dx, dy) <= 320.0f) {
-            sumDx = dx;
-            sumDy = dy;
-        }
-    }
-
-    if (std::hypot(sumDx, sumDy) <= kNoisePts) return;
-
-    const float sy = sumDy * kVertScale;
-    // Instant direction reversal flush: zero rubber-band lag when flicking left <-> right
-    if (_remDx * sumDx < 0.0f) _remDx = 0.0f;
-    if (_remDy * sy < 0.0f) _remDy = 0.0f;
-    if (_velX * sumDx < 0.0f) _velX = 0.0f;
-    if (_velY * sy < 0.0f) _velY = 0.0f;
-
-    _remDx += sumDx;
-    _remDy += sy;
-    const float bmag = std::hypot(_remDx, _remDy);
-    if (bmag > kMaxBankPts) {
-        const float s = kMaxBankPts / bmag;
-        _remDx *= s;
-        _remDy *= s;
-    }
-}
-- (void)onCameraDisplayLink:(CADisplayLink*)link {
-    if (!_camTouch) {
-        [self resetCameraPad];
-        return;
-    }
-    CFTimeInterval now = (link && link.timestamp > 0.0) ? link.timestamp : CACurrentMediaTime();
-    float dt = static_cast<float>(now - _lastTickTime);
-    _lastTickTime = now;
-    dt = std::clamp(dt, 1.0f / 120.0f, 1.0f / 20.0f);
-
-    float userSens = 1.00f;
-    {
-        VPadLockGuard lock(g_vpadMtx);
-        userSens = static_cast<float>(activeProfileLocked().cameraSensitivity);
-    }
-
-    // Xbox 360 standard right-stick deadzone = 8689 / 32767 = 0.265
-    constexpr float kFullSpeedPtsPerSec = 840.0f; // 14 pt/frame @ 60Hz (sens=1.0) -> 100% stick
-    constexpr float kAntiDeadzone = 0.265f;       // Clears Xbox 360 XInput right-stick deadzone immediately
-    constexpr float kNoisePts = 0.18f;
-    constexpr float kStopVelPtsPerSec = 26.0f;    // ~0.43 pt/frame stop floor
-    constexpr float kCurve = 0.90f;               // Responsive near-linear 3rd-person curve
-
-    const float fullVel = kFullSpeedPtsPerSec / std::max(0.30f, userSens);
-    const float cap = fullVel * dt;
-    const float rmag = std::hypot(_remDx, _remDy);
-
-    if (rmag > kNoisePts) {
-        const float take = std::min(rmag, cap);
-        const float nx = _remDx / rmag;
-        const float ny = _remDy / rmag;
-        _remDx -= nx * take;
-        _remDy -= ny * take;
-
-        const float instVx = (nx * take) / dt;
-        const float instVy = (ny * take) / dt;
-        // Fast attack low-pass on raw velocity (tau=12ms -> ~75% response on first frame)
-        const float alpha = 1.0f - std::exp(-dt / 0.012f);
-        _velX += (instVx - _velX) * alpha;
-        _velY += (instVy - _velY) * alpha;
-    } else {
-        _remDx = 0.0f;
-        _remDy = 0.0f;
-        // Smooth velocity decay when paused on glass (bridges 16ms jitter, stops cleanly in ~3 frames)
-        const float decay = std::exp(-dt / 0.026f);
-        _velX *= decay;
-        _velY *= decay;
-    }
-
-    const float vmag = std::hypot(_velX, _velY);
-    float outX = 0.0f;
-    float outY = 0.0f;
-    if (vmag > kStopVelPtsPerSec) {
-        const float excess = vmag - kStopVelPtsPerSec;
-        const float norm = std::clamp(excess / std::max(60.0f, fullVel - kStopVelPtsPerSec), 0.0f, 1.0f);
-        const float entry = std::min(excess / 35.0f, 1.0f);
-        const float magOut = entry * (kAntiDeadzone + (1.0f - kAntiDeadzone) * std::pow(norm, kCurve));
-        outX = (_velX / vmag) * magOut;
-        outY = (_velY / vmag) * magOut;
-    } else {
-        _velX = 0.0f;
-        _velY = 0.0f;
-    }
-
-    vpadSetAxis(2, std::clamp(outX, -1.0f, 1.0f));
-    vpadSetAxis(3, std::clamp(outY, -1.0f, 1.0f));
-}
-- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    (void)event;
-    if (_camTouch && [touches containsObject:_camTouch]) {
-        [self resetCameraPad];
-    }
-}
-- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    (void)event;
-    if (_camTouch && [touches containsObject:_camTouch]) {
-        [self resetCameraPad];
-    }
-}
-@end
-
 // Pro Button: TRUE multitouch (exclusiveTouch=NO), crisp inner rim, hybrid latch indicator, zero shadowRadius
 @interface NarutoCustomButton : UIView
 @property (nonatomic, assign) int ctlId;
@@ -1424,7 +1055,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     if (!t) return;
     if (_editing) {
         [self.editDelegate vpadControlSelected:_ctlId];
-        if (!_cfg.locked && self.superview) {
+        if (self.superview) {
             CGPoint pt = [t locationInView:self.superview];
             _dragOffset = CGPointMake(self.center.x - pt.x, self.center.y - pt.y);
             _activeTouch = t;
@@ -1450,7 +1081,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     (void)event;
     if (!_editing || !_activeTouch || ![touches containsObject:_activeTouch]) return;
-    if (_cfg.locked || !self.superview) return;
+    if (!self.superview) return;
     CGPoint pt = [_activeTouch locationInView:self.superview];
     CGPoint target = CGPointMake(pt.x + _dragOffset.x, pt.y + _dragOffset.y);
     [self.editDelegate vpadControl:_ctlId movedToPointInContainer:target];
@@ -1684,7 +1315,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     if (!t) return;
     if (_editing) {
         [self.editDelegate vpadControlSelected:_ctlId];
-        if (!_cfg.locked && self.superview) {
+        if (self.superview) {
             CGPoint pt = [t locationInView:self.superview];
             _dragOffset = CGPointMake(self.center.x - pt.x, self.center.y - pt.y);
             _activeTouch = t;
@@ -1707,7 +1338,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     (void)event;
     if (!_activeTouch || ![touches containsObject:_activeTouch]) return;
     if (_editing) {
-        if (!_cfg.locked && self.superview) {
+        if (self.superview) {
             CGPoint pt = [_activeTouch locationInView:self.superview];
             [self.editDelegate vpadControl:_ctlId movedToPointInContainer:CGPointMake(pt.x + _dragOffset.x, pt.y + _dragOffset.y)];
         }
@@ -1944,7 +1575,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 - (void)applyHatMask:(Uint8)mask {
     if (_hatMask == mask) return;
     _hatMask = mask;
-    vpadSetHat(mask);
     vpadSetButton(11, (mask & SDL_HAT_UP) != 0);
     vpadSetButton(12, (mask & SDL_HAT_DOWN) != 0);
     vpadSetButton(13, (mask & SDL_HAT_LEFT) != 0);
@@ -2002,7 +1632,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     if (!t) return;
     if (_editing) {
         [self.editDelegate vpadControlSelected:_ctlId];
-        if (!_cfg.locked && self.superview) {
+        if (self.superview) {
             CGPoint pt = [t locationInView:self.superview];
             _dragOffset = CGPointMake(self.center.x - pt.x, self.center.y - pt.y);
             _activeTouch = t;
@@ -2017,7 +1647,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     (void)event;
     if (!_activeTouch || ![touches containsObject:_activeTouch]) return;
     if (_editing) {
-        if (!_cfg.locked && self.superview) {
+        if (self.superview) {
             CGPoint pt = [_activeTouch locationInView:self.superview];
             [self.editDelegate vpadControl:_ctlId movedToPointInContainer:CGPointMake(pt.x + _dragOffset.x, pt.y + _dragOffset.y)];
         }
@@ -2048,31 +1678,20 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 @interface NarutoVPadStudioController : NSObject <NarutoVPadEditDelegate>
 @property (nonatomic, strong) NarutoVPadPassThroughView* containerView;
 @property (nonatomic, strong) NarutoVPadPassThroughView* controlsLayer;
-@property (nonatomic, strong) NarutoCameraPadView* cameraPadView;
 @property (nonatomic, strong) NarutoEditGridView* editGridView;
 @property (nonatomic, strong) UIView* topToolbar;
 @property (nonatomic, strong) UIButton* toggleBtn;
 @property (nonatomic, strong) UIButton* studioBtn;
 @property (nonatomic, strong) UIView* studioPanel;
-@property (nonatomic, strong) UIButton* ctlPickerBtn;
-@property (nonatomic, strong) UIButton* bindBtn;
-@property (nonatomic, strong) UIButton* shapeBtn;
-@property (nonatomic, strong) UIButton* colorBtn;
 @property (nonatomic, strong) UILabel* infoLbl;
 @property (nonatomic, strong) UIButton* toggleModeBtn;
 @property (nonatomic, strong) UIButton* hideCtlBtn;
-@property (nonatomic, strong) UIButton* lockCtlBtn;
 @property (nonatomic, strong) UIButton* snapBtn;
 @property (nonatomic, strong) UIButton* dynStickBtn;
-@property (nonatomic, strong) UIButton* camSwipeBtn;
 @property (nonatomic, strong) UIButton* hapticBtn;
-@property (nonatomic, strong) UIButton* metalFxBtn;
-@property (nonatomic, strong) UIButton* fpsMeterBtn;
-@property (nonatomic, strong) UIButton* metalHudBtn;
 @property (nonatomic, strong) UISlider* scaleSlider;
 @property (nonatomic, strong) UISlider* itemAlphaSlider;
 @property (nonatomic, strong) UISlider* masterAlphaSlider;
-@property (nonatomic, strong) UILabel* auxSliderLbl;
 @property (nonatomic, strong) UISlider* deadzoneSlider;
 @property (nonatomic, assign) int selectedCtl;
 + (instancetype)shared;
@@ -2132,7 +1751,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
             [nc addObserver:self selector:@selector(onAppResignOrBackground:) name:UISceneDidEnterBackgroundNotification object:nil];
             [nc addObserver:self selector:@selector(onAppBecomeActive:) name:UISceneDidActivateNotification object:nil];
         }
-        [nc addObserver:self selector:@selector(onExternalTogglesChanged:) name:@"NarutoIosTogglesDidChangeNotification" object:nil];
     }
     return self;
 }
@@ -2141,13 +1759,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     (void)note;
     dispatch_async(dispatch_get_main_queue(), ^{
         [self refreshAll];
-    });
-}
-
-- (void)onExternalTogglesChanged:(NSNotification*)note {
-    (void)note;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self syncControlsToSelected];
     });
 }
 
@@ -2188,10 +1799,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     self.containerView = [[NarutoVPadPassThroughView alloc] initWithFrame:initFrame];
     self.containerView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.containerView.backgroundColor = [UIColor clearColor];
-
-    self.cameraPadView = [[NarutoCameraPadView alloc] initWithFrame:initFrame];
-    self.cameraPadView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [self.containerView addSubview:self.cameraPadView];
 
     self.editGridView = [[NarutoEditGridView alloc] initWithFrame:initFrame];
     self.editGridView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -2235,104 +1842,72 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     self.toggleBtn = [self makePill:@"PAD"  frame:CGRectMake(2,  1, 44, 22)
                               color:[UIColor colorWithWhite:0.94 alpha:0.95] action:@selector(onTogglePad) compact:YES];
     self.studioBtn = [self makePill:@"EDIT" frame:CGRectMake(48, 1, 46, 22)
-                              color:hueColor(0, 0.96) action:@selector(onToggleStudio) compact:YES];
+                              color:hueColor(5, 0.96) action:@selector(onToggleStudio) compact:YES];
     [self.topToolbar addSubview:self.toggleBtn];
     [self.topToolbar addSubview:self.studioBtn];
     [self.containerView addSubview:self.topToolbar];
 
-    // Full multi-row Studio Customizer & A19 Display Settings bar
-    CGFloat pw = 620, ph = 148;
+    // Clean compact 2-row Studio Customizer bar
+    CGFloat pw = 620, ph = 78;
     self.studioPanel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, pw, ph)];
     self.studioPanel.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.94];
     self.studioPanel.layer.cornerRadius = 12;
     self.studioPanel.layer.borderWidth = 1.5;
-    self.studioPanel.layer.borderColor = hueColor(0, 0.9).CGColor;
+    self.studioPanel.layer.borderColor = hueColor(5, 0.85).CGColor;
     self.studioPanel.hidden = YES;
 
-    // Row 1 (y = 8)
-    self.ctlPickerBtn = [self makePill:@"Ctl: LT"   frame:CGRectMake(8,   8, 84, 26)
-                                 color:[UIColor yellowColor] action:@selector(onCycleControl) compact:NO];
-    self.bindBtn      = [self makePill:@"Bind: LT"  frame:CGRectMake(98,  8, 96, 26)
-                                 color:[UIColor orangeColor] action:@selector(onCycleAction) compact:NO];
-    self.shapeBtn     = [self makePill:@"Shape:Rnd" frame:CGRectMake(200, 8, 86, 26)
-                                 color:[UIColor whiteColor] action:@selector(onCycleShape) compact:NO];
-    self.colorBtn     = [self makePill:@"Color"     frame:CGRectMake(292, 8, 68, 26)
-                                 color:[UIColor greenColor] action:@selector(onCycleColor) compact:NO];
-    self.infoLbl = [[UILabel alloc] initWithFrame:CGRectMake(368, 8, 244, 26)];
+    // Row 1 (y = 8): Toggles + Selected Item Info
+    self.toggleModeBtn = [self makePill:@"Hyb:ON"   frame:CGRectMake(8,   8, 72, 26)
+                                  color:[UIColor whiteColor] action:@selector(onToggleMode) compact:NO];
+    self.hideCtlBtn    = [self makePill:@"Show:YES" frame:CGRectMake(86,  8, 76, 26)
+                                  color:[UIColor whiteColor] action:@selector(onToggleHideCtl) compact:NO];
+    self.snapBtn       = [self makePill:@"Grid:ON"  frame:CGRectMake(168, 8, 70, 26)
+                                  color:hueColor(5, 1.0) action:@selector(onToggleSnap) compact:NO];
+    self.dynStickBtn   = [self makePill:@"Stk:STAT" frame:CGRectMake(244, 8, 78, 26)
+                                  color:hueColor(5, 1.0) action:@selector(onToggleDynStick) compact:NO];
+    self.hapticBtn     = [self makePill:@"Vib:ON"   frame:CGRectMake(328, 8, 66, 26)
+                                  color:hueColor(5, 1.0) action:@selector(onToggleHaptic) compact:NO];
+    UIButton* resetBtn = [self makePill:@"Reset"    frame:CGRectMake(400, 8, 66, 26)
+                                  color:[UIColor colorWithRed:1.0 green:0.45 blue:0.45 alpha:1.0]
+                                 action:@selector(onResetProfile) compact:NO];
+    self.infoLbl = [[UILabel alloc] initWithFrame:CGRectMake(472, 8, 140, 26)];
     self.infoLbl.textColor = [UIColor colorWithWhite:0.85 alpha:1.0];
     self.infoLbl.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightMedium];
     self.infoLbl.textAlignment = NSTextAlignmentRight;
-    self.infoLbl.text = @"Drag item • Tap to edit";
+    self.infoLbl.text = @"LT • s:1.00";
 
-    // Row 2 (y = 40)
-    self.toggleModeBtn = [self makePill:@"Hyb:ON"   frame:CGRectMake(8,   40, 74, 26)
-                                  color:[UIColor whiteColor] action:@selector(onToggleMode) compact:NO];
-    self.hideCtlBtn    = [self makePill:@"Show:YES" frame:CGRectMake(87,  40, 72, 26)
-                                  color:[UIColor whiteColor] action:@selector(onToggleHideCtl) compact:NO];
-    self.lockCtlBtn    = [self makePill:@"Lock:NO"  frame:CGRectMake(164, 40, 68, 26)
-                                  color:[UIColor whiteColor] action:@selector(onToggleLockCtl) compact:NO];
-    self.snapBtn       = [self makePill:@"Grid:ON"  frame:CGRectMake(237, 40, 66, 26)
-                                  color:[UIColor cyanColor] action:@selector(onToggleSnap) compact:NO];
-    self.dynStickBtn   = [self makePill:@"Stk:STAT" frame:CGRectMake(308, 40, 76, 26)
-                                  color:[UIColor cyanColor] action:@selector(onToggleDynStick) compact:NO];
-    self.camSwipeBtn   = [self makePill:@"Cam:SWP"  frame:CGRectMake(389, 40, 76, 26)
-                                  color:[UIColor cyanColor] action:@selector(onToggleCamSwipe) compact:NO];
-    self.hapticBtn     = [self makePill:@"Vib:ON"   frame:CGRectMake(470, 40, 64, 26)
-                                  color:[UIColor greenColor] action:@selector(onToggleHaptic) compact:NO];
-    UIButton* resetBtn = [self makePill:@"Reset"    frame:CGRectMake(539, 40, 73, 26)
-                                  color:[UIColor colorWithRed:1.0 green:0.45 blue:0.45 alpha:1.0]
-                                 action:@selector(onResetProfile) compact:NO];
-
-    // Row 3 (y = 74)
-    UILabel* lSz = [[UILabel alloc] initWithFrame:CGRectMake(10, 76, 30, 22)];
+    // Row 2 (y = 42): Sliders + Save & Exit
+    UILabel* lSz = [[UILabel alloc] initWithFrame:CGRectMake(10, 44, 28, 22)];
     lSz.text = @"Sz"; lSz.textColor = [UIColor whiteColor]; lSz.font = [UIFont boldSystemFontOfSize:10];
-    self.scaleSlider = [[UISlider alloc] initWithFrame:CGRectMake(38, 72, 92, 30)];
+    self.scaleSlider = [[UISlider alloc] initWithFrame:CGRectMake(36, 40, 94, 30)];
     self.scaleSlider.minimumValue = 0.55f; self.scaleSlider.maximumValue = 2.2f;
     [self.scaleSlider addTarget:self action:@selector(onScaleChanged:) forControlEvents:UIControlEventValueChanged];
 
-    UILabel* lIA = [[UILabel alloc] initWithFrame:CGRectMake(136, 76, 32, 22)];
+    UILabel* lIA = [[UILabel alloc] initWithFrame:CGRectMake(136, 44, 32, 22)];
     lIA.text = @"B-Op"; lIA.textColor = [UIColor whiteColor]; lIA.font = [UIFont boldSystemFontOfSize:10];
-    self.itemAlphaSlider = [[UISlider alloc] initWithFrame:CGRectMake(166, 72, 86, 30)];
+    self.itemAlphaSlider = [[UISlider alloc] initWithFrame:CGRectMake(166, 40, 86, 30)];
     self.itemAlphaSlider.minimumValue = 0.15f; self.itemAlphaSlider.maximumValue = 1.0f;
     [self.itemAlphaSlider addTarget:self action:@selector(onItemAlphaChanged:) forControlEvents:UIControlEventValueChanged];
 
-    UILabel* lMA = [[UILabel alloc] initWithFrame:CGRectMake(258, 76, 34, 22)];
+    UILabel* lMA = [[UILabel alloc] initWithFrame:CGRectMake(258, 44, 28, 22)];
     lMA.text = @"All"; lMA.textColor = [UIColor whiteColor]; lMA.font = [UIFont boldSystemFontOfSize:10];
-    self.masterAlphaSlider = [[UISlider alloc] initWithFrame:CGRectMake(286, 72, 86, 30)];
+    self.masterAlphaSlider = [[UISlider alloc] initWithFrame:CGRectMake(284, 40, 88, 30)];
     self.masterAlphaSlider.minimumValue = 0.15f; self.masterAlphaSlider.maximumValue = 1.0f;
     [self.masterAlphaSlider addTarget:self action:@selector(onMasterAlphaChanged:) forControlEvents:UIControlEventValueChanged];
 
-    self.auxSliderLbl = [[UILabel alloc] initWithFrame:CGRectMake(374, 76, 32, 22)];
-    self.auxSliderLbl.text = @"Sens"; self.auxSliderLbl.textColor = [UIColor cyanColor];
-    self.auxSliderLbl.font = [UIFont boldSystemFontOfSize:10];
-    self.deadzoneSlider = [[UISlider alloc] initWithFrame:CGRectMake(406, 72, 82, 30)];
-    self.deadzoneSlider.minimumValue = 0.3f; self.deadzoneSlider.maximumValue = 3.0f;
+    UILabel* lDz = [[UILabel alloc] initWithFrame:CGRectMake(378, 44, 26, 22)];
+    lDz.text = @"DZ"; lDz.textColor = [UIColor whiteColor]; lDz.font = [UIFont boldSystemFontOfSize:10];
+    self.deadzoneSlider = [[UISlider alloc] initWithFrame:CGRectMake(402, 40, 86, 30)];
+    self.deadzoneSlider.minimumValue = 0.0f; self.deadzoneSlider.maximumValue = 0.35f;
     [self.deadzoneSlider addTarget:self action:@selector(onDeadzoneChanged:) forControlEvents:UIControlEventValueChanged];
 
-    UIButton* saveBtn = [self makePill:@"Save & Exit" frame:CGRectMake(496, 74, 116, 28)
+    UIButton* saveBtn = [self makePill:@"Save & Exit" frame:CGRectMake(496, 42, 116, 28)
                                  color:[UIColor greenColor] action:@selector(onSaveAndExit) compact:NO];
 
-    // Divider + Row 4 (y = 114): Live A19 MetalFX, FPS Meter & Apple Metal HUD toggles
-    UIView* gfxDiv = [[UIView alloc] initWithFrame:CGRectMake(10, 108, 600, 1)];
-    gfxDiv.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
-    UILabel* lGfx = [[UILabel alloc] initWithFrame:CGRectMake(10, 114, 66, 26)];
-    lGfx.text = @"A19 GFX:";
-    lGfx.textColor = hueColor(0, 1.0);
-    lGfx.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightBold];
-    self.metalFxBtn  = [self makePill:@"MFX: OFF"     frame:CGRectMake(80,  114, 170, 26)
-                                color:[UIColor cyanColor] action:@selector(onToggleMetalFx) compact:NO];
-    self.fpsMeterBtn = [self makePill:@"FPS: ON"      frame:CGRectMake(258, 114, 170, 26)
-                                color:hueColor(3, 1.0) action:@selector(onToggleFpsMeter) compact:NO];
-    self.metalHudBtn = [self makePill:@"MTL HUD: OFF" frame:CGRectMake(436, 114, 176, 26)
-                                color:hueColor(0, 1.0) action:@selector(onToggleMetalHud) compact:NO];
-
     for (UIView* sub in @[
-        self.ctlPickerBtn, self.bindBtn, self.shapeBtn, self.colorBtn, self.infoLbl,
-        self.toggleModeBtn, self.hideCtlBtn, self.lockCtlBtn,
-        self.snapBtn, self.dynStickBtn, self.camSwipeBtn, self.hapticBtn, resetBtn,
+        self.toggleModeBtn, self.hideCtlBtn, self.snapBtn, self.dynStickBtn, self.hapticBtn, resetBtn, self.infoLbl,
         lSz, self.scaleSlider, lIA, self.itemAlphaSlider, lMA, self.masterAlphaSlider,
-        self.auxSliderLbl, self.deadzoneSlider, saveBtn,
-        gfxDiv, lGfx, self.metalFxBtn, self.fpsMeterBtn, self.metalHudBtn
+        lDz, self.deadzoneSlider, saveBtn
     ]) {
         [self.studioPanel addSubview:sub];
     }
@@ -2372,7 +1947,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 
 - (void)releaseAllControls {
     [[NarutoGameRumbleBridge shared] stopImmediate];
-    [self.cameraPadView resetCameraPad];
     for (int i = 0; i < VPAD_CTL_COUNT; ++i) {
         if ([_views[i] isKindOfClass:[NarutoCustomButton class]]) {
             [(NarutoCustomButton*)_views[i] forceRelease];
@@ -2391,24 +1965,10 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     const VPadItemConfig& ic = p.items[cIdx];
 
     [self.toggleBtn setTitle:(p.enabled ? @"PAD" : @"OFF") forState:UIControlStateNormal];
-    [self.ctlPickerBtn setTitle:[NSString stringWithFormat:@"Ctl: %@", [@(controlName(cIdx)) uppercaseString]]
-                       forState:UIControlStateNormal];
-    if (cIdx >= VPAD_CTL_A) {
-        self.bindBtn.enabled = YES;
-        [self.bindBtn setTitle:[NSString stringWithFormat:@"Bind: %@", actionLabel(ic.action)]
-                      forState:UIControlStateNormal];
-    } else {
-        self.bindBtn.enabled = NO;
-        [self.bindBtn setTitle:@"Axis/Hat" forState:UIControlStateNormal];
-    }
-
-    [self.shapeBtn setTitle:(ic.shape == 0 ? @"Shape:Rnd" : @"Shape:Box") forState:UIControlStateNormal];
-    [self.colorBtn setTitleColor:hueColor(ic.accentHue, 1.0) forState:UIControlStateNormal];
     [self.toggleModeBtn setTitle:(ic.toggleMode ? @"Hyb:ON" : @"Hyb:OFF") forState:UIControlStateNormal];
     [self.toggleModeBtn setTitleColor:(ic.toggleMode ? [UIColor greenColor] : [UIColor whiteColor])
                             forState:UIControlStateNormal];
     [self.hideCtlBtn setTitle:(ic.hidden ? @"Show:NO" : @"Show:YES") forState:UIControlStateNormal];
-    [self.lockCtlBtn setTitle:(ic.locked ? @"Lock:YES" : @"Lock:NO") forState:UIControlStateNormal];
     [self.snapBtn setTitle:(p.snapToGrid ? @"Grid:ON" : @"Grid:OFF") forState:UIControlStateNormal];
 
     NSString* stkLabel = @"Stk:STAT";
@@ -2417,45 +1977,14 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     else if (p.dynamicRightStick) stkLabel = @"Stk:R-DYN";
     [self.dynStickBtn setTitle:stkLabel forState:UIControlStateNormal];
 
-    [self.camSwipeBtn setTitle:(p.cameraSwipeEnabled ? @"Cam:SWIPE" : @"Cam:STICK")
-                      forState:UIControlStateNormal];
-    [self.camSwipeBtn setTitleColor:(p.cameraSwipeEnabled ? [UIColor cyanColor] : hueColor(0, 1.0))
-                           forState:UIControlStateNormal];
     [self.hapticBtn setTitle:(p.hapticsEnabled ? @"Vib:ON" : @"Vib:OFF") forState:UIControlStateNormal];
-    const bool fxOn = vpadGetLiveToggle("naruto_ios_get_metalfx_enabled", 0) != 0;
-    const bool fpsOn = vpadGetLiveToggle("naruto_ios_get_fps_meter_enabled", 1) != 0;
-    const bool mhudOn = vpadGetLiveToggle("naruto_ios_get_metal_hud_enabled", 0) != 0;
-    UIColor* dimCol = [UIColor colorWithWhite:0.62 alpha:1.0];
-    UIColor* fxCol = fxOn ? [UIColor cyanColor] : dimCol;
-    [self.metalFxBtn setTitle:(fxOn ? @"MFX: ON" : @"MFX: OFF") forState:UIControlStateNormal];
-    [self.metalFxBtn setTitleColor:fxCol forState:UIControlStateNormal];
-    self.metalFxBtn.layer.borderColor = [fxCol colorWithAlphaComponent:0.78].CGColor;
-    [self.fpsMeterBtn setTitle:(fpsOn ? @"FPS: ON" : @"FPS: OFF") forState:UIControlStateNormal];
-    [self.fpsMeterBtn setTitleColor:(fpsOn ? hueColor(3, 1.0) : dimCol) forState:UIControlStateNormal];
-    self.fpsMeterBtn.layer.borderColor = [(fpsOn ? hueColor(3, 1.0) : dimCol) colorWithAlphaComponent:0.78].CGColor;
-    [self.metalHudBtn setTitle:(mhudOn ? @"MTL HUD: ON" : @"MTL HUD: OFF") forState:UIControlStateNormal];
-    [self.metalHudBtn setTitleColor:(mhudOn ? hueColor(0, 1.0) : dimCol) forState:UIControlStateNormal];
-    self.metalHudBtn.layer.borderColor = [(mhudOn ? hueColor(0, 1.0) : dimCol) colorWithAlphaComponent:0.78].CGColor;
 
     self.scaleSlider.value = (float)ic.scale;
     self.itemAlphaSlider.value = (float)ic.itemAlpha;
     self.masterAlphaSlider.value = (float)p.masterOpacity;
-    if (p.cameraSwipeEnabled) {
-        self.auxSliderLbl.text = @"Sens";
-        self.auxSliderLbl.textColor = [UIColor cyanColor];
-        self.deadzoneSlider.minimumValue = 0.3f;
-        self.deadzoneSlider.maximumValue = 3.0f;
-        self.deadzoneSlider.value = (float)p.cameraSensitivity;
-    } else {
-        self.auxSliderLbl.text = @"DZ";
-        self.auxSliderLbl.textColor = [UIColor whiteColor];
-        self.deadzoneSlider.minimumValue = 0.0f;
-        self.deadzoneSlider.maximumValue = 0.35f;
-        self.deadzoneSlider.value = (float)p.stickDeadzone;
-    }
+    self.deadzoneSlider.value = (float)p.stickDeadzone;
 
-    self.infoLbl.text = [NSString stringWithFormat:@"%@ • %@ • s:%.2f",
-                         p.cameraSwipeEnabled ? [NSString stringWithFormat:@"SWP %.1fx", p.cameraSensitivity] : @"R-STICK",
+    self.infoLbl.text = [NSString stringWithFormat:@"%@ • s:%.2f",
                          [@(controlName(cIdx)) uppercaseString], ic.scale];
 }
 
@@ -2496,46 +2025,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     }
 }
 
-- (void)onCycleControl {
-    self.selectedCtl = (self.selectedCtl + 1) % VPAD_CTL_COUNT;
-    [self syncControlsToSelected];
-    [self refreshAll];
-}
-
-- (void)onCycleAction {
-    if (self.selectedCtl < VPAD_CTL_A) return;
-    [self releaseAllControls];
-    {
-        VPadLockGuard lock(g_vpadMtx);
-        VPadItemConfig& ic = activeProfileLocked().items[self.selectedCtl];
-        int nextAct = ic.action + 1;
-        if (nextAct >= VPAD_ACT_COUNT) nextAct = VPAD_ACT_GP_A;
-        ic.action = nextAct;
-    }
-    [self syncControlsToSelected];
-    [self refreshAll];
-}
-
-- (void)onCycleShape {
-    {
-        VPadLockGuard lock(g_vpadMtx);
-        VPadItemConfig& ic = activeProfileLocked().items[self.selectedCtl];
-        ic.shape = (ic.shape == 0) ? 1 : 0;
-    }
-    [self syncControlsToSelected];
-    [self refreshAll];
-}
-
-- (void)onCycleColor {
-    {
-        VPadLockGuard lock(g_vpadMtx);
-        VPadItemConfig& ic = activeProfileLocked().items[self.selectedCtl];
-        ic.accentHue = (ic.accentHue + 1) % 6;
-    }
-    [self syncControlsToSelected];
-    [self refreshAll];
-}
-
 - (void)onToggleMode {
     [self releaseAllControls];
     {
@@ -2552,16 +2041,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         VPadLockGuard lock(g_vpadMtx);
         VPadItemConfig& ic = activeProfileLocked().items[self.selectedCtl];
         ic.hidden = !ic.hidden;
-    }
-    [self syncControlsToSelected];
-    [self refreshAll];
-}
-
-- (void)onToggleLockCtl {
-    {
-        VPadLockGuard lock(g_vpadMtx);
-        VPadItemConfig& ic = activeProfileLocked().items[self.selectedCtl];
-        ic.locked = !ic.locked;
     }
     [self syncControlsToSelected];
     [self refreshAll];
@@ -2594,24 +2073,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     [self syncControlsToSelected];
 }
 
-- (void)onToggleCamSwipe {
-    [self.cameraPadView resetCameraPad];
-    if ([_views[VPAD_CTL_RSTICK] isKindOfClass:[NarutoCustomStick class]]) {
-        [(NarutoCustomStick*)_views[VPAD_CTL_RSTICK] resetStick];
-    }
-    {
-        VPadLockGuard lock(g_vpadMtx);
-        VPadProfile& p = activeProfileLocked();
-        p.cameraSwipeEnabled = !p.cameraSwipeEnabled;
-        if (!p.cameraSwipeEnabled) {
-            // Switching to STICK mode ensures R-Stick is visible immediately
-            p.items[VPAD_CTL_RSTICK].hidden = false;
-        }
-    }
-    [self syncControlsToSelected];
-    [self refreshAll];
-}
-
 - (void)onToggleHaptic {
     bool nowOn = true;
     {
@@ -2622,27 +2083,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     if (!nowOn) {
         [[NarutoGameRumbleBridge shared] stopImmediate];
     }
-    [self syncControlsToSelected];
-}
-
-- (void)onToggleMetalFx {
-    int cur = vpadGetLiveToggle("naruto_ios_get_metalfx_enabled", 0);
-    vpadSetLiveToggle("naruto_ios_set_metalfx_enabled", cur ? 0 : 1);
-    [[NarutoGameRumbleBridge shared] tapLight];
-    [self syncControlsToSelected];
-}
-
-- (void)onToggleFpsMeter {
-    int cur = vpadGetLiveToggle("naruto_ios_get_fps_meter_enabled", 1);
-    vpadSetLiveToggle("naruto_ios_set_fps_meter_enabled", cur ? 0 : 1);
-    [[NarutoGameRumbleBridge shared] tapLight];
-    [self syncControlsToSelected];
-}
-
-- (void)onToggleMetalHud {
-    int cur = vpadGetLiveToggle("naruto_ios_get_metal_hud_enabled", 0);
-    vpadSetLiveToggle("naruto_ios_set_metal_hud_enabled", cur ? 0 : 1);
-    [[NarutoGameRumbleBridge shared] tapLight];
     [self syncControlsToSelected];
 }
 
@@ -2689,12 +2129,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 - (void)onDeadzoneChanged:(UISlider*)sender {
     {
         VPadLockGuard lock(g_vpadMtx);
-        VPadProfile& p = activeProfileLocked();
-        if (p.cameraSwipeEnabled) {
-            p.cameraSensitivity = std::clamp((CGFloat)sender.value, (CGFloat)0.3, (CGFloat)3.0);
-        } else {
-            p.stickDeadzone = std::clamp((CGFloat)sender.value, (CGFloat)0.0, (CGFloat)0.35);
-        }
+        activeProfileLocked().stickDeadzone = std::clamp((CGFloat)sender.value, (CGFloat)0.0, (CGFloat)0.35);
     }
     [self syncControlsToSelected];
 }
@@ -2722,12 +2157,11 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 
     CGFloat panelScale = (w < 636.0) ? std::max((CGFloat)0.55, (w - 16.0) / 620.0) : 1.0;
     self.studioPanel.transform = CGAffineTransformMakeScale(panelScale, panelScale);
-    self.studioPanel.center = CGPointMake(w * 0.5, topY + 104.0 * panelScale);
+    self.studioPanel.center = CGPointMake(w * 0.5, topY + 28.0 + 41.0 * panelScale);
 
     bool enabled = true;
     bool editing = false;
     bool showGrid = false;
-    bool camSwipe = true;
     CGFloat masterOp = 0.72;
     VPadItemConfig snapCfg[VPAD_CTL_COUNT];
     {
@@ -2736,13 +2170,8 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         enabled = p.enabled;
         editing = p.editMode;
         showGrid = p.editMode && p.snapToGrid;
-        camSwipe = p.cameraSwipeEnabled;
         masterOp = p.masterOpacity;
         for (int i = 0; i < VPAD_CTL_COUNT; ++i) snapCfg[i] = p.items[i];
-    }
-    // Mutual exclusion: in SWIPE mode, Right Stick is automatically hidden (dim ghost in EDIT mode only)
-    if (camSwipe) {
-        snapCfg[VPAD_CTL_RSTICK].hidden = true;
     }
 
     self.editGridView.hidden = !showGrid;

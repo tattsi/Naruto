@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v25.1 SHADER-MAX: FIX-CONSTPTR+MSL-EZ+HALF4-OUT+PEEPHOLE+OVERRIDES)."""
+"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v25.2 ULTIMATE-MAX: HALF-TEX+A2C-SINK+MSL-EZ+HALF4-OUT+FAST-OVR)."""
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -392,12 +392,84 @@ _OUT_COLOR0_F4_PAT = re.compile(r'^([ \t]*)float4(\s+out_var_SV_Target0\s*\[\[co
 _OUT_COLOR0_ASSIGN_PAT = re.compile(r'^([ \t]*out\.out_var_SV_Target0\s*=\s*)(?!half4\()([^;\n]+);', re.MULTILINE)
 
 
-def optimize_msl_ps_peephole(msl: str, promote_half4_out: bool = True) -> str:
-    """v25.1 Safe global MSL peephole pass for color-safe fast-math fragment shaders:
+_GETW_A2C_BLOCK_PAT = re.compile(
+    r'^[ \t]*uint2\s+(_\d+)\s*=\s*uint2\((g_Texture2DDescriptorHeap\[[^\]]+\])\.get_width\(\),\s*\2\.get_height\(\)\);\n'
+    r'[ \t]*uint2\s+(_\d+);\n'
+    r'[ \t]*\3\.x\s*=\s*\1\.x;\n'
+    r'[ \t]*\3\.y\s*=\s*\1\.y;\n'
+    r'[ \t]*float2\s+(_\d+)\s*=\s*float2\(\3\)\s*\*\s*(in\.in_var_[A-Za-z0-9_]+\.[xyzw]{2});\n',
+    re.MULTILINE,
+)
+_BARE_F4_SAMPLE_PAT = re.compile(
+    r'^([ \t]*float4\s+_\d+\s*=\s*)(g_Texture(?:2D|Cube)DescriptorHeap\[[^\]]+\]\.sample\([^;\n]+\));$',
+    re.MULTILINE,
+)
+_SAMPLE_CALL_CHECK_PAT = re.compile(r'g_Texture(?:2D|Cube)DescriptorHeap\[[^\]]+\]\.sample\(')
+
+
+def _sink_get_width_into_a2c(msl: str) -> str:
+    """v25.2 A2C Sinking: moves unconditional `.get_width()/.get_height()` texture dimension queries
+    strictly inside the `if (_a2c != 0u)` branch so alpha-test foliage (`spec2`, 1,200+ draws/frame
+    in Konoha) and opaque pixels NEVER waste TMU dimension reads."""
+    if '.get_width()' not in msl:
+        return msl
+    m_a2c = _SPEC_A2C_DECL_PAT.search(msl)
+    if not m_a2c:
+        return msl
+    vb = m_a2c.group(1)
+    m_gw = _GETW_A2C_BLOCK_PAT.search(msl)
+    if not m_gw:
+        return msl
+    tex_expr, var_d, uv_expr = m_gw.group(2), m_gw.group(4), m_gw.group(5)
+    # Verify var_d is ONLY used in dfdx(var_d) and dfdy(var_d) inside the A2C block
+    if len(re.findall(rf'\b{re.escape(var_d)}\b', msl)) != 3:
+        return msl
+    a2c_pat = re.compile(
+        rf'(if\s*\(\s*{re.escape(vb)}\s*!=\s*0u\s*\)\s*\{{\n)([ \t]*)(float2\s+_\d+\s*=\s*dfdx\({re.escape(var_d)}\);\n[ \t]*float2\s+_\d+\s*=\s*dfdy\({re.escape(var_d)}\);)'
+    )
+    m_if = a2c_pat.search(msl)
+    if not m_if:
+        return msl
+    indent = m_if.group(2)
+    sunk_decl = f'{indent}float2 {var_d} = float2({tex_expr}.get_width(), {tex_expr}.get_height()) * {uv_expr};\n'
+    # Remove original 5-line block, then inject 1-line sunk_decl inside if (_a2c != 0u)
+    s = msl[:m_gw.start()] + msl[m_gw.end():]
+    s, n = a2c_pat.subn(lambda mo: mo.group(1) + sunk_decl + mo.group(2) + mo.group(3), s, count=1)
+    return s if n == 1 else msl
+
+
+def _upgrade_textures_to_half(msl: str) -> str:
+    """v25.2 Native Apple A19 FP16 Texture Sampling (`texture2d<half>` / `texturecube<half>`):
+    Halves TMU unpack register pressure and doubles FP16 throughput on all ~1,791 color-safe PS."""
+    if 'texture2d<float>' not in msl and 'texturecube<float>' not in msl:
+        return msl
+    if '.read(' in msl or '.gather(' in msl or '.sample_compare(' in msl or 'depth2d' in msl or 'depthcube' in msl:
+        return msl
+    # Safety guard: ensure EVERY `.sample(` call is either already inside `half4(...)` / `float4(...)`
+    # or is a standalone `float4 _N = g_Texture...sample(...);` assignment!
+    for ln in msl.splitlines():
+        if _SAMPLE_CALL_CHECK_PAT.search(ln):
+            if 'half4(g_Texture' in ln or 'float4(g_Texture' in ln or _BARE_F4_SAMPLE_PAT.match(ln):
+                continue
+            return msl
+    s = (
+        msl.replace('spvDescriptor<texture2d<float>>', 'spvDescriptor<texture2d<half>>')
+           .replace('spvDescriptorArray<texture2d<float>>', 'spvDescriptorArray<texture2d<half>>')
+           .replace('spvDescriptor<texturecube<float>>', 'spvDescriptor<texturecube<half>>')
+           .replace('spvDescriptorArray<texturecube<float>>', 'spvDescriptorArray<texturecube<half>>')
+    )
+    s = _BARE_F4_SAMPLE_PAT.sub(r'\1float4(\2);', s)
+    return s
+
+
+def optimize_msl_ps_peephole(msl: str, promote_half4_out: bool = True, promote_half_tex: bool = True) -> str:
+    """v25.2 Global MSL Peephole Optimizer for all ~1,791 color-safe fast-math fragment shaders:
     1. Fixes 1,866+ half(+-3.4e38) INF-overflow clamps -> half(-65504.0h), half(65504.0h)
     2. Simplifies Xenos mov-as-max (`precise::max(x, x)` / `max(x, x)`) -> `(x)`
     3. Cleans `half3(float3(0.0/1.0))` -> `half3(0.0h/1.0h)`
-    4. Promotes `float4 out_var_SV_Target0 [[color(0)]]` -> `half4` (halves RGBA8Unorm TBDR tile regs)."""
+    4. Sinks `.get_width()/.get_height()` inside `if (_a2c != 0u)` (huge win for alpha-test foliage!)
+    5. Upgrades `texture2d<float>` / `texturecube<float>` -> `<half>` (native 16-bit TMU sampling)
+    6. Promotes `float4 out_var_SV_Target0 [[color(0)]]` -> `half4` (halves RGBA8Unorm TBDR tile regs)."""
     s = _CLAMP_HALF_INF_PAT.sub('half(-65504.0h), half(65504.0h)', msl)
     s = _MAX_SELF_PAT.sub(r'(\1)', s)
     s = (
@@ -407,6 +479,9 @@ def optimize_msl_ps_peephole(msl: str, promote_half4_out: bool = True) -> str:
          .replace('half4(float4(1.0))', 'half4(1.0h)')
          .replace('half4(float4(-1.0))', 'half4(-1.0h)')
     )
+    s = _sink_get_width_into_a2c(s)
+    if promote_half_tex:
+        s = _upgrade_textures_to_half(s)
     if promote_half4_out and '[[depth(' not in s and '[[color(1)]]' not in s:
         if _OUT_COLOR0_F4_PAT.search(s) and _OUT_COLOR0_ASSIGN_PAT.search(s):
             s = _OUT_COLOR0_F4_PAT.sub(r'\1half4\2', s, count=1)
@@ -1135,7 +1210,7 @@ def translate_one_shader(task):
     fm_reason = 'vs' if stage == 'vert' else 'off'
     if stage == 'frag' and not override_used:
         use_fast, fm_reason = is_safe_fast_math_ps(msl_fp32, stem, fast_math_ps_mode, fast_mask)
-    elif override_used and stage == 'frag' and '/* FAST_MATH */' in msl_fp32:
+    elif override_used and stage == 'frag' and '/* STRICT_MATH */' not in msl_fp32:
         use_fast, fm_reason = True, 'override'
 
     has_sroa, has_ssa, has_r2h, has_simp, has_dce, has_comb, has_spec_freeze, spv_opt_env = fp16_opt_flags
@@ -1293,7 +1368,7 @@ def translate_one_shader(task):
 
     # v25.1 Global MSL Peephole Optimizer on color-safe fast-math PS (fixes INF clamps, half4 color(0) out, max(x,x))
     if stage == 'frag' and use_fast and not override_used:
-        msl_peep = optimize_msl_ps_peephole(msl_final, promote_half4_out=True)
+        msl_peep = optimize_msl_ps_peephole(msl_final, promote_half4_out=True, promote_half_tex=True)
         if msl_peep != msl_final:
             if msl_fallback is None:
                 msl_fallback = msl_final
@@ -1562,7 +1637,7 @@ def main():
     fast_mask = os.environ.get('NARUTO_FAST_MASK', '').strip()
     overrides_dir = args.overrides_dir if (args.overrides_dir and args.overrides_dir.is_dir()) else None
     print(
-        f'[METAL] v25.1 SHADER-MAX FIX-CONSTPTR+MSL-EZ+HALF4-OUT+PEEPHOLE+VS-INST spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_bin or "NONE"} '
+        f'[METAL] v25.2 ULTIMATE-MAX HALF-TEX+A2C-SINK+MSL-EZ+HALF4-OUT+FAST-OVR spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_bin or "NONE"} '
         f'(sroa={int(has_sroa)}, ssa={int(has_ssa)}, comb={int(has_comb)}, r2h={int(has_r2h)}, specFrz={int(has_spec_freeze)}, simp={int(has_simp)}, dce={int(has_dce)}, env={spv_opt_env}) '
         f'| fast_math_ps={args.fast_math_ps} fp16_ps={args.fp16_ps} batch={args.batch_size} mask={fast_mask or "none"}',
         flush=True,
@@ -1626,7 +1701,7 @@ def main():
     passes_bytes = args.passes_metal.read_bytes()
 
     h_tc = hashlib.sha256()
-    h_tc.update(b'v25_1_shader_max_fixconstptr_mslez_half4out_peephole_vsinst')
+    h_tc.update(b'v25_2_ultimate_max_halftex_a2csink_mslez_half4out_fastovr')
     h_tc.update(f'ssa={int(has_ssa)}|r2h={int(has_r2h)}|simp={int(has_simp)}|dce={int(has_dce)}|b={args.batch_size}'.encode())
     h_tc.update(script_bytes)
     h_tc.update(metal_ver.encode())
@@ -1927,7 +2002,7 @@ def main():
         game_count = vs_count + ps_count
         eff_fp16 = max(0, fp16_full_hits - fp16_metal_fb)
         print(
-            f'[METAL][V25.1] Built {game_count} shaders (+{ez_hits} _ez) into {len(game_airs)} .air TU(s) '
+            f'[METAL][V25.2] Built {game_count} shaders (+{ez_hits} _ez) into {len(game_airs)} .air TU(s) '
             f'(translate={t_p1_s:.1f}s, metal={t_p2_s:.1f}s, batches_ok={batches_ok}, solo={solo_compiled}) | '
             f'VS={vs_count} invariant={inv_hits} inst={inst_hits}, PS={ps_count} earlyZ={ez_hits} constPtr={const_ptr_hits} fastMath={fast_hits} strict={ps_count - fast_hits}, '
             f'fp16Full={eff_fp16}(metal_fb={fp16_metal_fb}), spvOptColor={opt_hits}, overrides={ovr_hits}',

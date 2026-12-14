@@ -10,8 +10,6 @@ import plistlib
 import re
 import shutil
 import subprocess
-import tarfile
-import urllib.request
 import zipfile
 
 from ios_patcher import apply_ios_patches, apply_post_codegen_cpu_opts, patch_host_sdk_dump_image
@@ -20,13 +18,11 @@ ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / 'build-ios'
 MACOS_PORT = BUILD / 'naruto-rise-macos'
 GAME_DIR = BUILD / 'game'
-MOLTENVK_DIR = BUILD / 'moltenvk'
 PC = BUILD / 'upstream/naruto-rise-recomp'
 PS5 = BUILD / 'upstream/naruto-ps5'
 SDK = PC / 'sdk'
 PLUME = BUILD / 'upstream/plume'
 IPA = ROOT / 'dist/NarutoRise-A19.ipa'
-AUDIT_OUT = ROOT / 'dist/ios_audit.txt'
 
 ENV = dict(os.environ)
 if 'DEVELOPER_DIR' not in ENV and Path('/Applications/Xcode.app/Contents/Developer').is_dir():
@@ -79,73 +75,6 @@ def prepare_game_files():
     print(f'[GAME] Prepared files: {sorted(set(copied))}', flush=True)
 
 
-def find_dynamic_moltenvk_ios():
-    """Находит именно ДИНАМИЧЕСКИЙ MoltenVK.framework под ios-arm64 (не static и не simulator)."""
-    for fw in MOLTENVK_DIR.rglob('MoltenVK.framework'):
-        posix = fw.as_posix().lower()
-        if 'ios-arm64' not in posix or 'simulator' in posix or 'static' in posix:
-            continue
-        binary = fw / 'MoltenVK'
-        if not binary.is_file():
-            continue
-        info = subprocess.check_output(['file', str(binary)], text=True)
-        if 'dynamically linked shared library' in info:
-            return fw
-    return None
-
-
-def resolve_moltenvk_download_url():
-    """Берёт URL через GitHub API с токеном, либо напрямую через latest/download без API."""
-    headers = {'User-Agent': 'naruto-ios-builder', 'Accept': 'application/vnd.github+json'}
-    token = os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN')
-    if token:
-        headers['Authorization'] = f'Bearer {token}'
-    try:
-        req = urllib.request.Request(
-            'https://api.github.com/repos/KhronosGroup/MoltenVK/releases/latest',
-            headers=headers
-        )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            release = json.loads(resp.read().decode())
-        assets = release.get('assets', [])
-        for preferred in ('MoltenVK-ios.tar', 'MoltenVK-all.tar'):
-            asset = next((a for a in assets if a['name'] == preferred), None)
-            if asset:
-                return asset['name'], asset['browser_download_url']
-    except Exception as exc:
-        print(f'[MoltenVK][WARN] GitHub API fallback ({exc}), using direct download URL', flush=True)
-
-    return 'MoltenVK-ios.tar', 'https://github.com/KhronosGroup/MoltenVK/releases/latest/download/MoltenVK-ios.tar'
-
-
-def fetch_moltenvk_ios():
-    existing = find_dynamic_moltenvk_ios()
-    if existing:
-        print(f'[MoltenVK] Cached dynamic framework: {existing}', flush=True)
-        return existing
-
-    name, url = resolve_moltenvk_download_url()
-    MOLTENVK_DIR.mkdir(parents=True, exist_ok=True)
-    tar_path = MOLTENVK_DIR / name
-    print(f'[MoltenVK] Downloading {url}', flush=True)
-    res = subprocess.run(['curl', '-fL', url, '-o', str(tar_path)], env=ENV)
-    if res.returncode != 0 and name != 'MoltenVK-all.tar':
-        fallback_url = 'https://github.com/KhronosGroup/MoltenVK/releases/latest/download/MoltenVK-all.tar'
-        tar_path = MOLTENVK_DIR / 'MoltenVK-all.tar'
-        print(f'[MoltenVK] Trying fallback {fallback_url}', flush=True)
-        run('curl', '-fL', fallback_url, '-o', tar_path)
-
-    with tarfile.open(tar_path) as tf:
-        tf.extractall(MOLTENVK_DIR)
-    tar_path.unlink(missing_ok=True)
-
-    fw = find_dynamic_moltenvk_ios()
-    if not fw:
-        raise RuntimeError('Динамический ios-arm64 MoltenVK.framework не найден после распаковки!')
-    print(f'[MoltenVK] Ready dynamic framework: {fw}', flush=True)
-    return fw
-
-
 def checkout(path, url, commit=None):
     if not (path / '.git').exists():
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -174,84 +103,6 @@ def apply_patches(repo, patches):
     for i, p in enumerate(patches):
         run('git', '-C', repo, 'apply', p)
         shutil.copy2(p, record / f'{i:02d}-{p.name}')
-
-
-def run_audit():
-    """Выгрузка контракта gpu::Engine, фабрики бэкендов, CMake и шейдер-пайплайна для нативного Metal."""
-    AUDIT_OUT.parent.mkdir(parents=True, exist_ok=True)
-    out = []
-
-    def dump_file(label, path: Path, max_lines=None):
-        out.append(f'\n===== FILE: {label} ({path}) =====')
-        if not path.is_file():
-            out.append('<MISSING>')
-            return
-        lines = path.read_text(errors='replace').splitlines()
-        limit = len(lines) if max_lines is None else min(len(lines), max_lines)
-        for idx in range(limit):
-            out.append(f'{idx + 1:4d}: {lines[idx]}')
-        if max_lines is not None and len(lines) > max_lines:
-            out.append(f'... <truncated {len(lines) - max_lines} lines>')
-
-    # 1. Дерево файлов app/src/gpu, tools/native-renderer и sdk codegen (для v17)
-    for rel_dir in ('app/src/gpu', 'tools/native-renderer', 'sdk/include/rex/codegen', 'sdk/src/codegen'):
-        base = PC / rel_dir
-        out.append(f'\n===== TREE: {rel_dir} =====')
-        if base.is_dir():
-            for p in sorted(base.rglob('*')):
-                if p.is_file():
-                    out.append(p.relative_to(PC).as_posix())
-        else:
-            out.append('<MISSING>')
-
-    # 2. Весь базовый интерфейс бэкенда (не vulkan/d3d12)
-    backend_dir = PC / 'app/src/gpu/backend'
-    if backend_dir.is_dir():
-        for p in sorted(backend_dir.iterdir()):
-            if p.is_file() and p.suffix in ('.h', '.hpp', '.cpp', '.cc'):
-                dump_file(f'BACKEND {p.name}', p)
-
-    # 3. Шейдерный пакет, настройки, форматы, UI, CMake и скрипты шейдер-кэша
-    for rel in (
-        'app/CMakeLists.txt',
-        'app/src/gpu/settings.h',
-        'app/src/gpu/settings.cpp',
-        'app/src/gpu/shaders/package.h',
-        'app/src/gpu/shaders/package.cpp',
-        'app/src/gpu/shaders/pipelines.h',
-        'app/src/gpu/common/platform.h',
-        'app/src/gpu/common/platform_posix.cpp',
-        'app/src/gpu/d3d/present.cpp',
-        'app/src/gpu/backend/vulkan/formats.h',
-        'app/src/gpu/backend/vulkan/completion.h',
-        'app/src/gpu/backend/vulkan/ui.inc',
-        'tools/native-renderer/shader-cache.cmake',
-        'tools/native-renderer/build-shader-cache.py',
-    ):
-        dump_file(f'PC {rel}', PC / rel)
-
-    # 4. Расширенный аудит для v17: app/src/gpu/d3d/*, sdk codegen ppc_context/barriers
-    d3d_dir = PC / 'app/src/gpu/d3d'
-    if d3d_dir.is_dir():
-        for p in sorted(d3d_dir.rglob('*')):
-            if p.is_file() and p.suffix in ('.h', '.hpp', '.cpp', '.cc'):
-                dump_file(f'D3D {p.relative_to(d3d_dir).as_posix()}', p, max_lines=350)
-    for rel in (
-        'sdk/include/rex/runtime/guest/context.h',
-        'sdk/include/rex/codegen/ppc_context.h',
-        'sdk/include/rex/ppc/context.h',
-        'sdk/src/runtime/guest/memory.cpp',
-    ):
-        if (PC / rel).is_file():
-            dump_file(f'SDK {rel}', PC / rel, max_lines=300)
-    for p in sorted((SDK / 'include').rglob('*context*.h')) if (SDK / 'include').is_dir() else []:
-        dump_file(f'SDK_CTX {p.relative_to(SDK).as_posix()}', p, max_lines=260)
-    for p in sorted((SDK / 'include').rglob('*ppc*.h')) if (SDK / 'include').is_dir() else []:
-        if 'context' not in p.name:
-            dump_file(f'SDK_PPC {p.relative_to(SDK).as_posix()}', p, max_lines=220)
-
-    AUDIT_OUT.write_text('\n'.join(out) + '\n', encoding='utf-8')
-    print(f'[AUDIT] Written {AUDIT_OUT} ({AUDIT_OUT.stat().st_size / 1024:.1f} KB)', flush=True)
 
 
 def build_host_shader_tools(gen, ccache_flags, jobs):
@@ -635,7 +486,7 @@ def fix_macho_deps(binary: Path, bundled_dylibs: set[str], is_dylib: bool = Fals
             existing_rpaths.add(m_rp.group(1))
     except Exception:
         pass
-    for rpath in ('@executable_path/Frameworks', '@executable_path/Frameworks/MoltenVK.framework', '@loader_path'):
+    for rpath in ('@executable_path/Frameworks', '@loader_path'):
         if rpath not in existing_rpaths:
             subprocess.run(['install_name_tool', '-add_rpath', rpath, str(binary)], env=ENV, check=False)
     out = subprocess.check_output(['otool', '-L', str(binary)], env=ENV, text=True)
@@ -648,11 +499,6 @@ def fix_macho_deps(binary: Path, bundled_dylibs: set[str], is_dylib: bool = Fals
             continue
         if dep_name in bundled_dylibs and dep != f'@rpath/{dep_name}':
             subprocess.run(['install_name_tool', '-change', dep, f'@rpath/{dep_name}', str(binary)], env=ENV, check=False)
-        elif 'moltenvk' in dep_name.lower() and dep != '@rpath/MoltenVK.framework/MoltenVK':
-            subprocess.run(
-                ['install_name_tool', '-change', dep, '@rpath/MoltenVK.framework/MoltenVK', str(binary)],
-                env=ENV, check=False
-            )
 
 
 
@@ -752,7 +598,7 @@ def build_metal_shader_library(jobs: int, spirv_opt: Path | None = None) -> Path
     return out_lib
 
 
-def package_ipa(moltenvk_fw, metal_lib: Path | None = None, keep_pgo_symbols: bool = False):
+def package_ipa(metal_lib: Path | None = None, keep_pgo_symbols: bool = False):
     binaries = BUILD / 'app-ios'
     sdk_ios_install = BUILD / 'sdk-ios-install'
     payload = BUILD / 'Payload'
@@ -768,8 +614,6 @@ def package_ipa(moltenvk_fw, metal_lib: Path | None = None, keep_pgo_symbols: bo
     if not keep_pgo_symbols:
         strip_binary(target_exe)
 
-    # Копируем MoltenVK.framework (fallback при NARUTO_IOS_BACKEND=vulkan)
-    shutil.copytree(moltenvk_fw, frameworks / 'MoltenVK.framework', dirs_exist_ok=True)
     if metal_lib and metal_lib.is_file():
         shutil.copy2(metal_lib, app_dir / 'NarutoShaders.metallib')
         print(f'[IPA] Bundled Native Metal shader library: NarutoShaders.metallib ({metal_lib.stat().st_size / 1024:.1f} KB)', flush=True)
@@ -895,7 +739,6 @@ def package_ipa(moltenvk_fw, metal_lib: Path | None = None, keep_pgo_symbols: bo
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
-    parser.add_argument('--audit-only', action='store_true')
     parser.add_argument('--dump-shaders-only', type=str, default='',
                         help='Быстрая выгрузка .metal исходников из кэша shader-store без сборки IPA (~25 сек)')
     parser.add_argument('--fast-dev', action='store_true',
@@ -950,14 +793,9 @@ def main():
     apply_patches(SDK, [*sorted((PC / 'patches/sdk').glob('*.patch')),
                         *sorted((MACOS_PORT / 'macos/patches/sdk').glob('*.patch'))])
 
-    if args.audit_only:
-        run_audit()
-        return
-
     prepare_game_files()
     best_cpu = detect_best_apple_cpu()
     ios_sysroot = get_ios_sysroot()
-    moltenvk_fw = fetch_moltenvk_ios()
 
     run('git', '-C', SDK, 'submodule', 'update', '--init', '--depth', '1', '--jobs', args.jobs)
     run('git', '-C', PC, 'submodule', 'update', '--init', '--depth', '1', '--jobs', args.jobs,
@@ -1129,7 +967,6 @@ def main():
         f'-DCMAKE_OBJCXX_FLAGS_RELEASE={opt_cxx}',
         f'-DCMAKE_EXE_LINKER_FLAGS_RELEASE={link_flags}',
         f'-DCMAKE_SHARED_LINKER_FLAGS_RELEASE={link_flags}',
-        f'-DCMAKE_FRAMEWORK_PATH={moltenvk_fw.parent}',
     ]
 
     # 4. Кросс-компиляция SDK под iOS (пропускаем, если SDK и ios_patcher.py не менялись)
@@ -1205,7 +1042,7 @@ def main():
             print('[POST-CODEGEN][VERIFIED] All 13 ARM64 CPU passes intact after CMake build!', flush=True)
 
     metal_lib = build_metal_shader_library(args.jobs, spirv_opt=optimizer)
-    package_ipa(moltenvk_fw, metal_lib, keep_pgo_symbols=(pgo_state == 'generate'))
+    package_ipa(metal_lib, keep_pgo_symbols=(pgo_state == 'generate'))
 
 
 if __name__ == '__main__':

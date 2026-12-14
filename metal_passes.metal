@@ -62,16 +62,6 @@ fragment half4 naruto_present_ps(
     return half4(rgb, 1.0h);
 }
 
-fragment half4 naruto_present_gamma_ps(
-    FullscreenOut in [[stage_in]],
-    texture2d<half> source [[texture(0)]],
-    constant half4* ramp [[buffer(0)]])
-{
-    uint2 coord = uint2(in.position.xy);
-    half3 rgb = apply_gamma_ramp(source.read(coord, 0).rgb, ramp);
-    return half4(rgb, 1.0h);
-}
-
 fragment half4 naruto_present_blit_ps(
     FullscreenOut in [[stage_in]],
     texture2d<half> source [[texture(0)]],
