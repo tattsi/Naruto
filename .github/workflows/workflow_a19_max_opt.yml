@@ -140,10 +140,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-ios/shader-store
-          key: ${{ runner.os }}-naruto-shaders-v25_0-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-${{ hashFiles('metal_passes.metal') }}
+          key: ${{ runner.os }}-naruto-shaders-v25_1-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-${{ hashFiles('metal_passes.metal') }}
           restore-keys: |
-            ${{ runner.os }}-naruto-shaders-v25_0-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-
-            ${{ runner.os }}-naruto-shaders-v25_0-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-
+            ${{ runner.os }}-naruto-shaders-v25_1-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-
+            ${{ runner.os }}-naruto-shaders-v25_1-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-
 
       - name: Restore ccache
         if: ${{ !inputs.audit_only && !inputs.dump_shaders_only }}
@@ -284,7 +284,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: build-ios/shader-store
-          key: ${{ runner.os }}-naruto-shaders-v25_0-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-${{ hashFiles('metal_passes.metal') }}
+          key: ${{ runner.os }}-naruto-shaders-v25_1-${{ steps.xcode.outputs.tag }}-${{ inputs.fast_math_ps }}-${{ inputs.fp16_ps }}-${{ hashFiles('default.xex', 'xeshader.sdb', 'build_metal_shaders.py', 'shader_overrides/**') }}-${{ hashFiles('metal_passes.metal') }}
 
       - name: Save ccache
         if: always() && steps.check_host.outputs.has_ccache == 'true'
