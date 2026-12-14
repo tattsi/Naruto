@@ -46,8 +46,7 @@ static void apply_toggles_file(const char *toggles_path) {
             }
         } else if (strcmp(key, "NARUTO_IOS_METALFX") == 0 && val[0]) {
             setenv("NARUTO_IOS_METALFX", val, 1);
-        } else if ((strcmp(key, "DRS") == 0 || strcmp(key, "NARUTO_IOS_DRS") == 0) && val[0]) {
-            setenv("NARUTO_IOS_DRS", val, 1);
+
         /* MSAA is controlled by narutorise.toml (SETTINGS -> QUALITY) or explicit ios_env.txt override */
         } else if ((strcmp(key, "FPS") == 0 || strcmp(key, "NARUTO_IOS_FPS_HUD") == 0) && val[0]) {
             setenv("NARUTO_IOS_FPS_HUD", val, 1);
@@ -118,31 +117,36 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
         FILE *tmpl = fopen(env_path, "w");
         if (tmpl) {
             fputs(
-                "# Optional low-level overrides for Naruto Rise iOS (A19 v23.15 FINAL-AUDIT+FIXED60HZ A19-MAX-CPU+GPU BATCH-RSET+SWAP-RES+TRIM16+KICK500x3+LOCK60HZ+ICACHE)\n"
-                "# Resolution, MSAA, DRS, CAS/MetalFX and Wide are controlled directly inside the game's DISPLAY / QUALITY menus.\n"
+                "# Optional low-level overrides for Naruto Rise iOS (A19 v23.18 MIDPASS-KICK+LOSSLESS-AFBC+MTLHEAP+EARLYZ+RR-SH)\n"
+                "# Resolution, MSAA, MetalFX and Wide are controlled directly inside the game's DISPLAY / QUALITY menus.\n"
                 "# Remove '#' from any line and relaunch in LiveContainer (no IPA rebuild needed):\n"
                 "# NARUTO_IOS_BACKEND=vulkan      # uncomment to fall back to MoltenVK/Vulkan (default: metal)\n"
-                "# NARUTO_IOS_METALFX=2           # 0=OFF, 1=MetalFX Spatial, 2=CAS 1-pass Fast 60 FPS (default: 2)\n"
-                "# NARUTO_IOS_DEFERRED_PASS=1     # E1 deferred render pass + unused attachment pruning (default: 1)\n"
+                "# NARUTO_IOS_METALFX=0           # 0=OFF (default, fastest 1-pass bilinear), 1=MetalFX Spatial\n"
+                "# NARUTO_IOS_DEFERRED_PASS=0     # v23.16 OFF by default in 1x MSAA (direct GPU streaming; set 1 to re-enable)\n"
                 "# NARUTO_IOS_INLINE_MSAA_RESOLVE=1 # v19 inline TBDR hardware MSAA resolve inside draw pass (def: 1)\n"
                 "# NARUTO_IOS_OPAQUE_FIRST=1      # F1 solid-before-foliage Early-Z sorting inside pass (default: 1)\n"
                 "# NARUTO_IOS_TRIM_CONST=1        # v21 per-shader SPIR-V max_reg constant trimming (default: 1)\n"
                 "# NARUTO_IOS_CULL_DEAD_DRAWS=1   # v21 CPU cull dead draws with colorMask=0 & no Z/S write (default: 1)\n"
-                "# NARUTO_IOS_LOCK_60HZ=1         # v23.13 Fixed 60 Hz ProMotion CADisplayLink pin (no 48Hz/120Hz; 0=off)\n"
+                "# NARUTO_IOS_LOCK_60HZ=1         # v23.16 Hard 60 Hz Metal lock (afterMinimumDuration=14.5ms + CADisplayLink; 0=off)\n"
                 "# NARUTO_IOS_DISPLAYLINK=0       # OFF by default (iOS 27 safe; set 1 for fixed-60Hz CAMetalDisplayLink)\n"
                 "# NARUTO_IOS_MSAA=1              # v23.0 Ironclad MSAA cap: 1=1x Locked 60 FPS (default), 2=2x, 4=4x\n"
-                "# NARUTO_IOS_SHADOW_SCALE=1.0    # v23.10 Native shadow RT scale (1.0=crisp default, 0.5=fast)\n"
+                "# NARUTO_IOS_SHADOW_SCALE=0.5    # v23.16 Char shadow RT scale: 0.5=128/64px fast default, 1.0=native\n"
                 "# NARUTO_IOS_DEPTH_BIAS_SCALE=1.0 # v23.10 Multiplier for D3D9->D32F depth_bias (-1.0 flips sign)\n"
                 "# NARUTO_IOS_DEPTH_SLOPE_SCALE=1.0 # v23.10 Multiplier for slope-scaled depth bias\n"
                 "# NARUTO_IOS_DEPTH_BIAS_CLAMP=0.0 # v23.10 Optional Metal setDepthBias clamp (default: 0.0)\n"
                 "# NARUTO_IOS_DEPTH_CLAMP=0       # v23.10 Depth clamp: 0=Clip (def), 1=depth_only, 2=biased, 3=all\n"
-                "# NARUTO_IOS_DRS=1               # v23.1 4-step DRS: 0=100%, 1=auto(1.00->0.90->0.80->0.68), 85/75=fixed (def: 1)\n"
                 "# NARUTO_IOS_MATH_HOOKS=1        # v23.1 ARM64 NEON matrix mul & octree C++ hooks (0=off, default: 1)\n"
                 "# NARUTO_IOS_HEAP_BITMAP=1       # v23.2 64-bit free-page bitmap in BaseHeap::AllocRange (0=off, default: 1)\n"
                 "# NARUTO_IOS_PHYS_POOL=1         # v23.2 16MB kernel physical memory pool cache (0=off, default: 1)\n"
                 "# NARUTO_IOS_MAX_AF=4            # v23.0 Max anisotropic filtering on cool tier (1..16, default: 4)\n"
-                "# NARUTO_IOS_SHADOW_HALFRATE=0   # v20 30Hz shadows OFF by default (set 1/2 to test; can glitch shadows)\n"
-                "# NARUTO_IOS_AUX_RT_SCALE=1      # v18 0.75x bloom/blur pyramid RTs, 720p/UI untouched (default: 1)\n"
+                "# NARUTO_IOS_SHADOW_RR=1         # v23.17 Round-Robin NPC shadows (128x128 50%/frame, Hero 256x256 stays 60Hz; 0=off)\n"
+                "# NARUTO_IOS_LOSSLESS_TEX=1      # v23.17 Apple A19 Hardware Lossless AFBC textures (0=legacy PixelFormatView)\n"
+                "# NARUTO_IOS_RT_HEAP=1           # v23.17 48MB Private MTLHeap for RT pool & resolve targets (0=off)\n"
+                "# NARUTO_IOS_SHADOW_HALFRATE=0   # v20 Legacy global 30Hz shadows OFF by default\n"
+                "# NARUTO_IOS_AUX_RT_SCALE=1      # v23.18 bloom/blur pyramid RT scaling, 720p/UI untouched (default: 1)\n"
+                "# NARUTO_IOS_AUX_SCALE=0.5       # v23.18 bloom pyramid scale factor (0.5..1.0, default: 0.5)\n"
+                "# NARUTO_IOS_DISTANT_LOD=1       # v23.18 adaptive mipmap LOD floor on large world textures under load (0=off)\n"
+                "# NARUTO_IOS_MIDPASS_KICK=1100   # v23.18 1x-MSAA mid-scene Konoha CB kick threshold (0=off, default: 1100)\n"
                 "# NARUTO_IOS_RESIDENCY_SET=1     # v23.12 Hybrid ResidencySet (static=rset, shadow/resolved=useResource; 0=full)\n"
                 "# NARUTO_IOS_SWAP_RESOLVE=1      # v23.12 Zero-Blit RT texture pool swap on full ClearSurfaces (default: 1)\n"
                 "# NARUTO_IOS_MIDFRAME_KICK=500   # v23.12 triple mid-frame GPU kick threshold (0=off, default: 500)\n"
@@ -230,6 +234,8 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
                 "native-metal-pipelines-v23_8.metallib",
                 "native-metal-pipelines-v23_9.metallib",
                 "native-metal-pipelines-v23_10.metallib",
+                "native-metal-pipelines-v23_16.metallib",
+                "native-metal-pipelines-v23_17.metallib",
             };
             for (size_t ci = 0; ci < sizeof(kAllMetalCaches) / sizeof(kAllMetalCaches[0]); ++ci) {
                 char mp[PATH_MAX];
@@ -324,6 +330,12 @@ static int migrate_existing_toml_inplace(const char *cfg_path) {
             changed = 1;
         } else if (strstr(line, "msaa_samples") && !strstr(line, "= 1") && !strstr(line, "=1")) {
             fputs("msaa_samples = 1\n", out);
+            changed = 1;
+        } else if (strstr(line, "fps_limit") && strstr(line, "120")) {
+            fputs("fps_limit = 60\n", out);
+            changed = 1;
+        } else if (strstr(line, "frame_rate") && strstr(line, "120")) {
+            fputs("frame_rate = 60\n", out);
             changed = 1;
         } else if (strstr(line, "shader_compilation_indicator") && strstr(line, "true")) {
             fputs("shader_compilation_indicator = false\n", out);
@@ -432,7 +444,7 @@ static void naruto_ios_a19_bootstrap(void) {
     snprintf(stdio_log, sizeof(stdio_log), "%s/ios_stdio.log", logs_dir);
     snprintf(pipe_cache, sizeof(pipe_cache), "%s/native-vulkan-pipelines.bin", cache_dir);
     snprintf(pipe_stamp, sizeof(pipe_stamp), "%s/.mvk_a19_v12_3", cache_dir);
-    snprintf(metal_stamp, sizeof(metal_stamp), "%s/.metal_a19_v23_10", cache_dir);
+    snprintf(metal_stamp, sizeof(metal_stamp), "%s/.metal_a19_v23_17", cache_dir);
 
     ensure_dir(docs);
     ensure_dir(game_dir);
@@ -450,7 +462,7 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         setvbuf(stdout, NULL, _IOFBF, 16384);
         setvbuf(stderr, NULL, _IOLBF, 0);
-        fprintf(stderr, "[ios_bootstrap] v23.15-FINAL-AUDIT+FIXED60HZ lock60Hz=1 no48Hz=1 batchRset=1 swapRes=1 trim16=1 kick=500x3 icache=1 msaaCap=1x shScale=1.0x bias24=1 shStrictPS=1 af=4x swipe1to1=1 ios27Safe=1 cas=1-pass drs=100/90/80/68 fp16=r2h-split cpuFull=1 permFZ=1 heapBmp=1 physPool=1 mathHooks=1 roConst=1 cgFlavor=1 noStrictAlias=1 audio=48k/1024f\n");
+        fprintf(stderr, "[ios_bootstrap] v23.18-MIDPASS-KICK+LOSSLESS-AFBC+MTLHEAP+EARLYZ+RR-SH lock60Hz=1(minDur14.5ms) mpKick=1100 auxScale=0.5 dLod=1 lossless=1 rtHeap=48MB shRR=1 earlyZ=1 batchRset=1 swapRes=multi fsSwap=1 preKick=1 trim16=1 msaaCap=1x shScale=0.5x bias24=1 af=4x swipe=CADL-xCloud ios27Safe=1 fp16=fast-color cpuFull=1 permFZ=1 heapBmp=1 physPool=1 mathHooks=1 roConst=1 cgFlavor=1 noStrictAlias=1 audio=48k/1024f\n");
     }
 #if defined(NARUTO_IOS_PGO_GENERATE)
     {
@@ -500,6 +512,8 @@ static void naruto_ios_a19_bootstrap(void) {
             "native-metal-pipelines-v23_4.metallib",
             "native-metal-pipelines-v23_8.metallib",
             "native-metal-pipelines-v23_9.metallib",
+            "native-metal-pipelines-v23_10.metallib",
+            "native-metal-pipelines-v23_16.metallib",
         };
         for (size_t ci = 0; ci < sizeof(kOldMetalCaches) / sizeof(kOldMetalCaches[0]); ++ci) {
             char mp[PATH_MAX];
@@ -510,7 +524,7 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         FILE *ms = fopen(metal_stamp, "w");
         if (ms) {
-            fputs("v23_10_ultra_real_fp16_batch48_zero_fpcr\n", ms);
+            fputs("v23_17_lossless_afbc_mtlheap_earlyz_rrsh\n", ms);
             fclose(ms);
         }
     }

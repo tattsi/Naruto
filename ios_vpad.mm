@@ -1027,6 +1027,28 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 }
 @end
 
+// Weak proxy so CADisplayLink never creates a retain cycle on NarutoCameraPadView
+@interface NarutoCamDisplayLinkProxy : NSObject
+@property (nonatomic, weak) id target;
+@property (nonatomic, assign) SEL selector;
+- (void)onDisplayLink:(CADisplayLink*)link;
+@end
+
+@implementation NarutoCamDisplayLinkProxy
+- (void)onDisplayLink:(CADisplayLink*)link {
+    id t = self.target;
+    if (t && self.selector) {
+        ((void (*)(id, SEL, CADisplayLink*))objc_msgSend)(t, self.selector, link);
+    }
+}
+@end
+
+// v23.16 Pro Swipe-to-Right-Stick Camera (ported from Better xCloud Thunder FPS + AnyPS5 + Yuzu MousePanning):
+// - 60Hz CADisplayLink synced to VSync (replaces drifty NSTimer)
+// - Full 120Hz UIEvent coalescedTouchesForTouch accumulation (zero lost flick pixels)
+// - Clamped delta carry-over bank (fast swipes turn proportional distance, instant reversal flush)
+// - Pre-deadzone raw velocity smoothing + Xbox 360 anti-deadzone counterweight (0.265 = 8689/32767)
+// - Clean constant X:Y ratio (1.0 : 0.78), zero discontinuous axis lock, instant 0 on finger lift.
 @interface NarutoCameraPadView : UIView
 - (void)resetCameraPad;
 @end
@@ -1034,13 +1056,12 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 @implementation NarutoCameraPadView {
     UITouch* _camTouch;
     CGPoint _lastPt;
-    NSTimer* _tickTimer;
+    CADisplayLink* _displayLink;
     CFTimeInterval _lastTickTime;
-    CFTimeInterval _lastMoveTime;
-    float _accDx;
-    float _accDy;
-    float _outX;
-    float _outY;
+    float _remDx;
+    float _remDy;
+    float _velX;
+    float _velY;
 }
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -1051,6 +1072,18 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     }
     return self;
 }
+- (void)willMoveToSuperview:(UIView*)newSuperview {
+    if (!newSuperview) {
+        [self resetCameraPad];
+    }
+    [super willMoveToSuperview:newSuperview];
+}
+- (void)dealloc {
+    if (_displayLink) {
+        [_displayLink invalidate];
+        _displayLink = nil;
+    }
+}
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent*)event {
     (void)event;
     bool allow = false;
@@ -1060,19 +1093,36 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         allow = p.enabled && !p.editMode && p.cameraSwipeEnabled;
     }
     if (!allow) return NO;
-    return (point.x >= self.bounds.size.width * 0.42) && CGRectContainsPoint(self.bounds, point);
+    return (point.x >= self.bounds.size.width * 0.38) && CGRectContainsPoint(self.bounds, point);
+}
+- (void)stopDisplayLink {
+    if (_displayLink) {
+        [_displayLink invalidate];
+        _displayLink = nil;
+    }
+}
+- (void)startDisplayLinkIfNeeded {
+    if (_displayLink) return;
+    NarutoCamDisplayLinkProxy* proxy = [NarutoCamDisplayLinkProxy new];
+    proxy.target = self;
+    proxy.selector = @selector(onCameraDisplayLink:);
+    CADisplayLink* dl = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(onDisplayLink:)];
+    if (@available(iOS 15.0, *)) {
+        dl.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, 60.0f, 60.0f);
+    } else {
+        dl.preferredFramesPerSecond = 60;
+    }
+    [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    _displayLink = dl;
+    _lastTickTime = CACurrentMediaTime();
 }
 - (void)resetCameraPad {
     _camTouch = nil;
-    _accDx = 0.0f;
-    _accDy = 0.0f;
-    _outX = 0.0f;
-    _outY = 0.0f;
-    _lastMoveTime = 0.0;
-    if (_tickTimer) {
-        [_tickTimer invalidate];
-        _tickTimer = nil;
-    }
+    _remDx = 0.0f;
+    _remDy = 0.0f;
+    _velX = 0.0f;
+    _velY = 0.0f;
+    [self stopDisplayLink];
     vpadSetAxis(2, 0.0f);
     vpadSetAxis(3, 0.0f);
 }
@@ -1083,84 +1133,130 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     if (!t) return;
     _camTouch = t;
     _lastPt = [t locationInView:self];
-    _accDx = 0.0f;
-    _accDy = 0.0f;
-    _outX = 0.0f;
-    _outY = 0.0f;
+    _remDx = 0.0f;
+    _remDy = 0.0f;
+    _velX = 0.0f;
+    _velY = 0.0f;
     vpadSetAxis(2, 0.0f);
     vpadSetAxis(3, 0.0f);
-    _lastTickTime = CACurrentMediaTime();
-    _lastMoveTime = _lastTickTime;
-    if (!_tickTimer) {
-        _tickTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
-                                                      target:self
-                                                    selector:@selector(onCameraTick:)
-                                                    userInfo:nil
-                                                     repeats:YES];
-        [[NSRunLoop mainRunLoop] addTimer:_tickTimer forMode:NSRunLoopCommonModes];
-    }
+    [self startDisplayLinkIfNeeded];
 }
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    (void)event;
     if (!_camTouch || ![touches containsObject:_camTouch]) return;
-    CGPoint cur = [_camTouch locationInView:self];
-    float ddx = static_cast<float>(cur.x - _lastPt.x);
-    float ddy = static_cast<float>(cur.y - _lastPt.y);
-    if (std::hypot(ddx, ddy) > 120.0f) {
-        _lastPt = cur;
-        return;
+
+    constexpr float kVertScale = 0.78f;     // Better xCloud Thunder FPS X:Y ratio (18:14)
+    constexpr float kNoisePts = 0.18f;      // Sub-pixel thumb tremor gate
+    constexpr float kMaxBankPts = 32.0f;    // Clamped carry-over (~2.2 frames at full speed)
+
+    float sumDx = 0.0f;
+    float sumDy = 0.0f;
+    NSArray<UITouch*>* coalesced = event ? [event coalescedTouchesForTouch:_camTouch] : nil;
+    if (coalesced && coalesced.count > 0) {
+        for (UITouch* ct in coalesced) {
+            CGPoint pt = [ct locationInView:self];
+            float dx = static_cast<float>(pt.x - _lastPt.x);
+            float dy = static_cast<float>(pt.y - _lastPt.y);
+            _lastPt = pt;
+            if (std::hypot(dx, dy) <= 320.0f) {
+                sumDx += dx;
+                sumDy += dy;
+            }
+        }
+    } else {
+        CGPoint pt = [_camTouch locationInView:self];
+        float dx = static_cast<float>(pt.x - _lastPt.x);
+        float dy = static_cast<float>(pt.y - _lastPt.y);
+        _lastPt = pt;
+        if (std::hypot(dx, dy) <= 320.0f) {
+            sumDx = dx;
+            sumDy = dy;
+        }
     }
-    _accDx += ddx;
-    _accDy += ddy;
-    _lastPt = cur;
-    if (std::hypot(ddx, ddy) > 0.30f) {
-        _lastMoveTime = CACurrentMediaTime();
+
+    if (std::hypot(sumDx, sumDy) <= kNoisePts) return;
+
+    const float sy = sumDy * kVertScale;
+    // Instant direction reversal flush: zero rubber-band lag when flicking left <-> right
+    if (_remDx * sumDx < 0.0f) _remDx = 0.0f;
+    if (_remDy * sy < 0.0f) _remDy = 0.0f;
+    if (_velX * sumDx < 0.0f) _velX = 0.0f;
+    if (_velY * sy < 0.0f) _velY = 0.0f;
+
+    _remDx += sumDx;
+    _remDy += sy;
+    const float bmag = std::hypot(_remDx, _remDy);
+    if (bmag > kMaxBankPts) {
+        const float s = kMaxBankPts / bmag;
+        _remDx *= s;
+        _remDy *= s;
     }
 }
-- (void)onCameraTick:(NSTimer*)timer {
-    (void)timer;
+- (void)onCameraDisplayLink:(CADisplayLink*)link {
     if (!_camTouch) {
         [self resetCameraPad];
         return;
     }
-    CFTimeInterval now = CACurrentMediaTime();
+    CFTimeInterval now = (link && link.timestamp > 0.0) ? link.timestamp : CACurrentMediaTime();
     float dt = static_cast<float>(now - _lastTickTime);
     _lastTickTime = now;
-    float normDt = std::clamp(dt, 0.012f, 0.033f) * 60.0f;
+    dt = std::clamp(dt, 1.0f / 120.0f, 1.0f / 20.0f);
 
-    float dx = _accDx / normDt;
-    float dy = _accDy / normDt;
-    _accDx = 0.0f;
-    _accDy = 0.0f;
-
-    // Gentle vertical damping + horizontal swipe stabilization (prevents accidental floor/sky dives)
-    dy *= 0.58f;
-    if (std::fabs(dx) > 2.2f * std::fabs(dy)) {
-        dy *= 0.35f;
+    float userSens = 1.00f;
+    {
+        VPadLockGuard lock(g_vpadMtx);
+        userSens = static_cast<float>(activeProfileLocked().cameraSensitivity);
     }
 
-    float mag = std::hypot(dx, dy);
-    if (mag > 0.35f) {
-        float userSens = 1.00f;
-        {
-            VPadLockGuard lock(g_vpadMtx);
-            userSens = static_cast<float>(activeProfileLocked().cameraSensitivity);
-        }
-        // v22.4 Pure 1:1 Direct Camera Swipe (ZERO post-lift spin, smooth fine-aim ramp):
-        constexpr float kPtsForFullSpeed = 26.0f;
-        float norm = std::clamp((mag / kPtsForFullSpeed) * userSens, 0.0f, 1.0f);
-        float ramp = std::min(mag / 2.2f, 1.0f);
-        float outMag = ramp * (0.16f + 0.84f * std::pow(norm, 0.90f));
-        float targetX = (dx / mag) * outMag;
-        float targetY = (dy / mag) * outMag;
-        _outX = _outX * 0.28f + targetX * 0.72f;
-        _outY = _outY * 0.28f + targetY * 0.72f;
-    } else if ((now - _lastMoveTime) > 0.025) {
-        _outX = 0.0f;
-        _outY = 0.0f;
+    // Xbox 360 standard right-stick deadzone = 8689 / 32767 = 0.265
+    constexpr float kFullSpeedPtsPerSec = 840.0f; // 14 pt/frame @ 60Hz (sens=1.0) -> 100% stick
+    constexpr float kAntiDeadzone = 0.265f;       // Clears Xbox 360 XInput right-stick deadzone immediately
+    constexpr float kNoisePts = 0.18f;
+    constexpr float kStopVelPtsPerSec = 26.0f;    // ~0.43 pt/frame stop floor
+    constexpr float kCurve = 0.90f;               // Responsive near-linear 3rd-person curve
+
+    const float fullVel = kFullSpeedPtsPerSec / std::max(0.30f, userSens);
+    const float cap = fullVel * dt;
+    const float rmag = std::hypot(_remDx, _remDy);
+
+    if (rmag > kNoisePts) {
+        const float take = std::min(rmag, cap);
+        const float nx = _remDx / rmag;
+        const float ny = _remDy / rmag;
+        _remDx -= nx * take;
+        _remDy -= ny * take;
+
+        const float instVx = (nx * take) / dt;
+        const float instVy = (ny * take) / dt;
+        // Fast attack low-pass on raw velocity (tau=12ms -> ~75% response on first frame)
+        const float alpha = 1.0f - std::exp(-dt / 0.012f);
+        _velX += (instVx - _velX) * alpha;
+        _velY += (instVy - _velY) * alpha;
+    } else {
+        _remDx = 0.0f;
+        _remDy = 0.0f;
+        // Smooth velocity decay when paused on glass (bridges 16ms jitter, stops cleanly in ~3 frames)
+        const float decay = std::exp(-dt / 0.026f);
+        _velX *= decay;
+        _velY *= decay;
     }
-    vpadSetAxis(2, std::clamp(_outX, -1.0f, 1.0f));
-    vpadSetAxis(3, std::clamp(_outY, -1.0f, 1.0f));
+
+    const float vmag = std::hypot(_velX, _velY);
+    float outX = 0.0f;
+    float outY = 0.0f;
+    if (vmag > kStopVelPtsPerSec) {
+        const float excess = vmag - kStopVelPtsPerSec;
+        const float norm = std::clamp(excess / std::max(60.0f, fullVel - kStopVelPtsPerSec), 0.0f, 1.0f);
+        const float entry = std::min(excess / 35.0f, 1.0f);
+        const float magOut = entry * (kAntiDeadzone + (1.0f - kAntiDeadzone) * std::pow(norm, kCurve));
+        outX = (_velX / vmag) * magOut;
+        outY = (_velY / vmag) * magOut;
+    } else {
+        _velX = 0.0f;
+        _velY = 0.0f;
+    }
+
+    vpadSetAxis(2, std::clamp(outX, -1.0f, 1.0f));
+    vpadSetAxis(3, std::clamp(outY, -1.0f, 1.0f));
 }
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     (void)event;
@@ -1971,7 +2067,6 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 @property (nonatomic, strong) UIButton* camSwipeBtn;
 @property (nonatomic, strong) UIButton* hapticBtn;
 @property (nonatomic, strong) UIButton* metalFxBtn;
-@property (nonatomic, strong) UIButton* drsBtn;
 @property (nonatomic, strong) UIButton* fpsMeterBtn;
 @property (nonatomic, strong) UIButton* metalHudBtn;
 @property (nonatomic, strong) UISlider* scaleSlider;
@@ -2217,20 +2312,18 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     UIButton* saveBtn = [self makePill:@"Save & Exit" frame:CGRectMake(496, 74, 116, 28)
                                  color:[UIColor greenColor] action:@selector(onSaveAndExit) compact:NO];
 
-    // Divider + Row 4 (y = 114): Live A19 Sharpening, DRS, FPS Meter & Apple Metal HUD toggles
+    // Divider + Row 4 (y = 114): Live A19 MetalFX, FPS Meter & Apple Metal HUD toggles
     UIView* gfxDiv = [[UIView alloc] initWithFrame:CGRectMake(10, 108, 600, 1)];
     gfxDiv.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
     UILabel* lGfx = [[UILabel alloc] initWithFrame:CGRectMake(10, 114, 66, 26)];
     lGfx.text = @"A19 GFX:";
     lGfx.textColor = hueColor(0, 1.0);
     lGfx.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightBold];
-    self.metalFxBtn  = [self makePill:@"Sharp: CAS"   frame:CGRectMake(80,  114, 128, 26)
+    self.metalFxBtn  = [self makePill:@"MFX: OFF"     frame:CGRectMake(80,  114, 170, 26)
                                 color:[UIColor cyanColor] action:@selector(onToggleMetalFx) compact:NO];
-    self.drsBtn      = [self makePill:@"DRS: AUTO"    frame:CGRectMake(214, 114, 126, 26)
-                                color:hueColor(1, 1.0) action:@selector(onToggleDrs) compact:NO];
-    self.fpsMeterBtn = [self makePill:@"FPS: ON"      frame:CGRectMake(346, 114, 128, 26)
+    self.fpsMeterBtn = [self makePill:@"FPS: ON"      frame:CGRectMake(258, 114, 170, 26)
                                 color:hueColor(3, 1.0) action:@selector(onToggleFpsMeter) compact:NO];
-    self.metalHudBtn = [self makePill:@"MTL HUD: OFF" frame:CGRectMake(480, 114, 132, 26)
+    self.metalHudBtn = [self makePill:@"MTL HUD: OFF" frame:CGRectMake(436, 114, 176, 26)
                                 color:hueColor(0, 1.0) action:@selector(onToggleMetalHud) compact:NO];
 
     for (UIView* sub in @[
@@ -2239,7 +2332,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         self.snapBtn, self.dynStickBtn, self.camSwipeBtn, self.hapticBtn, resetBtn,
         lSz, self.scaleSlider, lIA, self.itemAlphaSlider, lMA, self.masterAlphaSlider,
         self.auxSliderLbl, self.deadzoneSlider, saveBtn,
-        gfxDiv, lGfx, self.metalFxBtn, self.drsBtn, self.fpsMeterBtn, self.metalHudBtn
+        gfxDiv, lGfx, self.metalFxBtn, self.fpsMeterBtn, self.metalHudBtn
     ]) {
         [self.studioPanel addSubview:sub];
     }
@@ -2329,23 +2422,14 @@ void naruto_ios_pause_sdl_audio(bool pause) {
     [self.camSwipeBtn setTitleColor:(p.cameraSwipeEnabled ? [UIColor cyanColor] : hueColor(0, 1.0))
                            forState:UIControlStateNormal];
     [self.hapticBtn setTitle:(p.hapticsEnabled ? @"Vib:ON" : @"Vib:OFF") forState:UIControlStateNormal];
-    const int fxMode = vpadGetLiveToggle("naruto_ios_get_metalfx_enabled", 2);
-    const int drsMode = vpadGetLiveToggle("naruto_ios_get_drs_mode", 1);
+    const bool fxOn = vpadGetLiveToggle("naruto_ios_get_metalfx_enabled", 0) != 0;
     const bool fpsOn = vpadGetLiveToggle("naruto_ios_get_fps_meter_enabled", 1) != 0;
     const bool mhudOn = vpadGetLiveToggle("naruto_ios_get_metal_hud_enabled", 0) != 0;
     UIColor* dimCol = [UIColor colorWithWhite:0.62 alpha:1.0];
-    NSString* fxTitle = (fxMode == 2) ? @"Sharp: CAS" : (fxMode == 1 ? @"Sharp: MFX" : @"Sharp: OFF");
-    UIColor* fxCol = (fxMode == 2) ? hueColor(4, 1.0) : (fxMode == 1 ? [UIColor cyanColor] : dimCol);
-    [self.metalFxBtn setTitle:fxTitle forState:UIControlStateNormal];
+    UIColor* fxCol = fxOn ? [UIColor cyanColor] : dimCol;
+    [self.metalFxBtn setTitle:(fxOn ? @"MFX: ON" : @"MFX: OFF") forState:UIControlStateNormal];
     [self.metalFxBtn setTitleColor:fxCol forState:UIControlStateNormal];
     self.metalFxBtn.layer.borderColor = [fxCol colorWithAlphaComponent:0.78].CGColor;
-    NSString* drsTitle = (drsMode == 0) ? @"DRS: 100%"
-                       : (drsMode == 1) ? @"DRS: AUTO"
-                       : [NSString stringWithFormat:@"DRS: %d%%", drsMode];
-    UIColor* drsCol = (drsMode != 0) ? hueColor(1, 1.0) : dimCol;
-    [self.drsBtn setTitle:drsTitle forState:UIControlStateNormal];
-    [self.drsBtn setTitleColor:drsCol forState:UIControlStateNormal];
-    self.drsBtn.layer.borderColor = [drsCol colorWithAlphaComponent:0.78].CGColor;
     [self.fpsMeterBtn setTitle:(fpsOn ? @"FPS: ON" : @"FPS: OFF") forState:UIControlStateNormal];
     [self.fpsMeterBtn setTitleColor:(fpsOn ? hueColor(3, 1.0) : dimCol) forState:UIControlStateNormal];
     self.fpsMeterBtn.layer.borderColor = [(fpsOn ? hueColor(3, 1.0) : dimCol) colorWithAlphaComponent:0.78].CGColor;
@@ -2542,17 +2626,8 @@ void naruto_ios_pause_sdl_audio(bool pause) {
 }
 
 - (void)onToggleMetalFx {
-    int cur = vpadGetLiveToggle("naruto_ios_get_metalfx_enabled", 2);
-    int next = (cur == 0) ? 2 : (cur == 2 ? 1 : 0);
-    vpadSetLiveToggle("naruto_ios_set_metalfx_enabled", next);
-    [[NarutoGameRumbleBridge shared] tapLight];
-    [self syncControlsToSelected];
-}
-
-- (void)onToggleDrs {
-    int cur = vpadGetLiveToggle("naruto_ios_get_drs_mode", 1);
-    int next = (cur == 1) ? 0 : (cur == 0 ? 85 : (cur == 85 ? 75 : 1));
-    vpadSetLiveToggle("naruto_ios_set_drs_mode", next);
+    int cur = vpadGetLiveToggle("naruto_ios_get_metalfx_enabled", 0);
+    vpadSetLiveToggle("naruto_ios_set_metalfx_enabled", cur ? 0 : 1);
     [[NarutoGameRumbleBridge shared] tapLight];
     [self syncControlsToSelected];
 }

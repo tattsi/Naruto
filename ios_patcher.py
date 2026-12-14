@@ -5861,44 +5861,17 @@ def patch_ios_native_settings(pc: Path):
             '        if (section_title) row.section = section_title;\n'
             '        rows.push_back(std::move(row));\n'
             '      };\n'
+            '      add_ios_toggle("ios_metalfx", "MetalFX Spatial",\n'
+            '          "Optional hardware spatial upscaling (Off = fastest 1-pass bilinear).",\n'
+            '          "naruto_ios_get_metalfx_enabled", "naruto_ios_set_metalfx_enabled", 0, "Apple A19 / Metal 3");\n'
             '      {\n'
-            '        int fx_mode = ios_get("naruto_ios_get_metalfx_enabled", 2);\n'
-            '        if (fx_mode < 0 || fx_mode > 2) fx_mode = 2;\n'
-            '        const char* fx_names[3] = {"Off", "MetalFX Spatial", "CAS (Fast 60 FPS)"};\n'
-            '        PanelRow row{"ios_metalfx", "Upscaler / Sharpening", fx_names[fx_mode],\n'
-            '            "CAS runs in 1 pass (~0.12ms) for maximum 60 FPS stability; MetalFX is heavier.",\n'
-            '            false, false, {"Off", "MetalFX Spatial", "CAS (Fast 60 FPS)"}, fx_mode,\n'
-            '            [this, ios_set](int value) {\n'
-            '              ios_set("naruto_ios_set_metalfx_enabled", value);\n'
-            '              Redraw("ios_metalfx");\n'
-            '            }, {}};\n'
-            '        row.section = "Apple A19 / Metal 3";\n'
-            '        rows.push_back(std::move(row));\n'
-            '      }\n'
-            '      {\n'
-            '        int raw_drs = ios_get("naruto_ios_get_drs_mode", 1);\n'
-            '        int drs_idx = (raw_drs == 0) ? 1 : (raw_drs == 85 ? 2 : (raw_drs == 75 ? 3 : 0));\n'
-            '        const char* drs_names[4] = {"Auto (60 FPS)", "100% Native", "85%", "75%"};\n'
-            '        PanelRow row{"ios_drs", "Dynamic Resolution (DRS)", drs_names[drs_idx],\n'
-            '            "Smooth 4-step resolution scaling (100/90/80/68%) to hold locked 60 FPS without throttling.",\n'
-            '            false, false, {"Auto (60 FPS)", "100% Native", "85%", "75%"}, drs_idx,\n'
-            '            [this, ios_set](int value) {\n'
-            '              static constexpr int kMap[4] = {1, 0, 85, 75};\n'
-            '              const int m = (value >= 0 && value < 4) ? kMap[value] : 1;\n'
-            '              ios_set("naruto_ios_set_drs_mode", m);\n'
-            '              Redraw("ios_drs");\n'
-            '            }, {}};\n'
-            '        rows.push_back(std::move(row));\n'
-            '      }\n'
-            '      {\n'
-            '        int wide_mode = ios_get("naruto_ios_get_wide_mode", 1);\n'
-            '        if (wide_mode < 0 || wide_mode > 2) wide_mode = 1;\n'
-            '        const char* wide_names[3] = {"16:9", "Stretch", "Zoom"};\n'
+            '        int wide_mode = ios_get("naruto_ios_get_wide_mode", 1) ? 1 : 0;\n'
+            '        const char* wide_names[2] = {"16:9", "Stretch"};\n'
             '        PanelRow row{"ios_wide", "Wide Screen (Direct Scanout)", wide_names[wide_mode],\n'
-            '            "Native Metal 3 screen fit without UIKit compositing overhead.",\n'
-            '            false, false, {"16:9", "Stretch", "Zoom"}, wide_mode,\n'
+            '            "Stretch to full iPhone display without black bars (Direct Scanout).",\n'
+            '            false, false, {"16:9", "Stretch"}, wide_mode,\n'
             '            [this, ios_set](int value) {\n'
-            '              ios_set("naruto_ios_set_wide_mode", value);\n'
+            '              ios_set("naruto_ios_set_wide_mode", value ? 1 : 0);\n'
             '              Redraw("ios_wide");\n'
             '            }, {}};\n'
             '        rows.push_back(std::move(row));\n'
@@ -5914,7 +5887,7 @@ def patch_ios_native_settings(pc: Path):
         )
         return hdr + text.replace(anchor, ios_rows, 1)
 
-    patch_file(target, transform, tag='IOS_NATIVE_SETTINGS_V2')
+    patch_file(target, transform, tag='IOS_NATIVE_SETTINGS_V3')
 
 
 
@@ -8763,7 +8736,7 @@ def apply_post_codegen_cpu_opts(pc: Path, sdk: Path, image_dir: Path | None = No
 
 
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v23.10 SHADOW-FIX A19-CPU-FULL+MAX60: PERM-FZ-DN + 64B-HEAP-BITMAP + 16MB-PHYS-POOL + NEON-MATH-HOOKS + INDIRECT-CACHE + CASE-SAVES + 1X-MSAA + SHADOW-SAFE + SWIPE-1TO1 + IOS27-SAFE + 1-PASS CAS + 4-STEP DRS + SPIRV-MAXREG-CONST + DEAD-DRAW-CULL + FP16-MED16)...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v23.16 FAST-FP16+DIRECT1X A19-CPU-FULL: PERM-FZ-DN + 64B-HEAP-BITMAP + 16MB-PHYS-POOL + NEON-MATH-HOOKS + INDIRECT-CACHE + CASE-SAVES + 1X-MSAA + SWIPE-1TO1 + IOS27-SAFE + SPIRV-MAXREG-CONST + DEAD-DRAW-CULL + FAST-FP16)...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)

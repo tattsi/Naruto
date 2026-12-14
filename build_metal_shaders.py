@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v23.10 SHADOW-FIX)."""
+"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v23.17 FAST-FP16+EARLY-Z)."""
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -104,6 +104,24 @@ def inject_invariant_position(msl: str) -> tuple[str, bool]:
     return updated, (n > 0)
 
 
+_EARLY_Z_FORBID_PAT = re.compile(
+    r'discard_fragment|\[\[depth\(|\[\[stencil\]\]|\[\[sample_mask\]\]|\[\[early_fragment_tests\]\]|\.write\s*\(|\batomic_'
+)
+
+
+def inject_early_fragment_tests(msl: str, fn_name: str) -> tuple[str, bool]:
+    """Marks opaque fragment shaders (no discard/depth-write/UAV writes) with [[early_fragment_tests]]
+    so Apple A19 TBDR skips fragment shading on occluded pixels before launching shader warps."""
+    if _EARLY_Z_FORBID_PAT.search(msl):
+        return msl, False
+    pat = re.compile(
+        rf'(^[ \t]*)(fragment\s+[A-Za-z0-9_<>:*\s]+?\b{re.escape(fn_name)}\s*\()',
+        re.MULTILINE,
+    )
+    updated, n = pat.subn(r'\1[[early_fragment_tests]]\n\1\2', msl, count=1)
+    return updated, (n > 0)
+
+
 _DEPTH_PS_PAT = re.compile(r'\[\[depth\(|depth2d|depthcube|sample_compare')
 _NAN_PS_PAT = re.compile(r'\b(?:isnan|isinf)\s*\(')
 _SCALAR_COLOR_OUT_PAT = re.compile(r'\bfloat\s+\w+\s*\[\[color\(0\)\]\]')
@@ -112,10 +130,12 @@ _SCALAR_COLOR_OUT_PAT = re.compile(r'\bfloat\s+\w+\s*\[\[color\(0\)\]\]')
 # and PCF/shadow-map PS compare sampled .x depth with <, >, <=, >=, step(), smoothstep().
 _FRAGCOORD_PAT = re.compile(r'\[\[position\]\]')
 _SHADOW_SAMPLE_CMP_PAT = re.compile(
-    r'(?:\.sample\([^;\n]{1,180}\)\.x\s*(?:<=|>=|<|>)|(?:<=|>=|<|>)\s*[^;\n]{0,60}\.sample\([^;\n]{1,180}\)\.x|\b(?:step|smoothstep)\s*\()'
+    r'(?:\.sample\([^;\n]{1,180}\)\.x\s*(?:<=|>=|<|>)|(?:<=|>=|<|>)\s*[^;\n]{0,60}\.sample\([^;\n]{1,180}\)\.x)'
 )
-_SAMPLE_VAR_ASSIGN_PAT = re.compile(
-    r'\b([A-Za-z_]\w*)(?:\.[xyzw]{1,4})?\s*=\s*[^;\n]*\.(?:sample|read)\('
+# Only match true SSA temporaries (_123), NEVER XenosRecomp reused local registers (r0..r31)
+# which caused massive false positives on cel-shaded world/character shaders in v23.10!
+_SAMPLE_SSA_ASSIGN_PAT = re.compile(
+    r'\b(_\d+)(?:\.[xyzw]{1,4})?\s*=\s*[^;\n]*\.(?:sample|read)\('
 )
 _FP16_FORBID_PAT = re.compile(
     r'\[\[depth\(|depth2d|depthcube|sample_compare|\[\[position\]\]|\b(?:isnan|isinf)\s*\('
@@ -123,40 +143,21 @@ _FP16_FORBID_PAT = re.compile(
 
 
 def has_shadow_depth_cmp(msl: str) -> bool:
-    """Detects R32Float shadow-map depth comparisons in inline (.sample(...).x < z),
-    XenosRecomp local-register (r0 = tex.sample(...); ... r0.x < z), SSA (_42 = tex.sample(...)),
-    and Xenos cndge/sge difference forms (_45 = _42.x - _44; ... _45 >= 0.0)."""
+    """Detects true R32Float shadow-map depth comparisons (.sample(...).x < z) on inline calls
+    or single-assignment SSA temporaries (_42), without false-positiving on cel-shaded step()/r0."""
     if '.sample(' not in msl and '.read(' not in msl:
         return False
     if _SHADOW_SAMPLE_CMP_PAT.search(msl):
         return True
-    seen_vars = set(_SAMPLE_VAR_ASSIGN_PAT.findall(msl))
+    seen_vars = set(_SAMPLE_SSA_ASSIGN_PAT.findall(msl))
     if not seen_vars:
         return False
     alt = '|'.join(re.escape(v) for v in sorted(seen_vars, key=len, reverse=True))
     if re.search(
-        rf'(?:\b(?:{alt})(?:\.x)?\s*(?:<=|>=|<|>)|(?:<=|>=|<|>)\s*(?:{alt})(?:\.x)?\b)',
+        rf'(?:\b(?:{alt})\.x\s*(?:<=|>=|<|>)|(?:<=|>=|<|>)\s*(?:{alt})\.x\b)',
         msl,
     ):
         return True
-    # Inline cndge diff: (_42.x - z) >= 0.0 or (z - _42.x) < 0.0
-    if re.search(
-        rf'\([^;\n]{{0,60}}\b(?:{alt})(?:\.x)?\s*[-+]\s*[^;\n]{{1,60}}\)\s*(?:<=|>=|<|>)',
-        msl,
-    ):
-        return True
-    # 1-hop cndge diff: _45 = _42.x - _44; ... _45 >= 0.0
-    diff_vars = set(re.findall(
-        rf'\b([A-Za-z_]\w*)(?:\.[xyzw])?\s*=\s*[^;\n]{{0,60}}(?:\b(?:{alt})(?:\.x)?\s*-|-\s*\b(?:{alt})(?:\.x)?)',
-        msl,
-    ))
-    if diff_vars:
-        dalt = '|'.join(re.escape(v) for v in sorted(diff_vars, key=len, reverse=True))
-        if re.search(
-            rf'(?:\b(?:{dalt})(?:\.x)?\s*(?:<=|>=|<|>)|(?:<=|>=|<|>)\s*(?:{dalt})(?:\.x)?\b)',
-            msl,
-        ):
-            return True
     return False
 _ULTRA_STRICT_PS_PAT = re.compile(
     r'\[\[depth\(|depth2d|depthcube|sample_compare|as_type<|discard_fragment|'
@@ -469,7 +470,7 @@ def prepare_shader_for_batch(msl: str, fn_name: str, ns_name: str) -> str | None
     clean = '\n'.join(body_lines).strip()
 
     pat = re.compile(
-        rf'((?:vertex|fragment|kernel)\s+)([A-Za-z0-9_<>:*\s]+?)(\b{re.escape(fn_name)}\s*\()([\s\S]*?)(\)\s*\{{)',
+        rf'((?:\[\[early_fragment_tests\]\]\s+)?(?:vertex|fragment|kernel)\s+)([A-Za-z0-9_<>:*\s]+?)(\b{re.escape(fn_name)}\s*\()([\s\S]*?)(\)\s*\{{)',
         re.MULTILINE,
     )
     m = pat.search(clean)
@@ -629,6 +630,20 @@ def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, metal_bin: li
     if r_fm.returncode == 0:
         fast_math.append('-ffast-math')
 
+    supports_early_z = False
+    probe_src.write_text(
+        '#include <metal_stdlib>\nusing namespace metal;\n'
+        '[[early_fragment_tests]]\nfragment float4 _pf() { return float4(1.0); }\n',
+        encoding='utf-8',
+    )
+    r_ez = subprocess.run(
+        [*metal_bin, f'-std={best_std}', '-mios-version-min=18.0',
+         opt_flag, '-c', str(probe_src), '-o', str(probe_air)],
+        capture_output=True, text=True,
+    )
+    if r_ez.returncode == 0:
+        supports_early_z = True
+
     probe_src.unlink(missing_ok=True)
     probe_air.unlink(missing_ok=True)
 
@@ -662,11 +677,11 @@ def detect_metal_toolchain_flags(work_dir: Path, spirv_cross: str, metal_bin: li
 
     print(
         f'[METAL][OPT] Selected -std={best_std} (sc_msl={best_msl_ver}) {opt_flag} '
-        f'invariant={int(supports_invariant)} strict={strict_math or ["default"]} '
+        f'invariant={int(supports_invariant)} earlyZ={int(supports_early_z)} strict={strict_math or ["default"]} '
         f'fast={fast_math or ["default"]} | sc_extra={extra_sc_flags}',
         flush=True,
     )
-    return metal_cmd_strict, metal_cmd_fast, best_msl_ver, extra_sc_flags, metal_ver, supports_invariant
+    return metal_cmd_strict, metal_cmd_fast, best_msl_ver, extra_sc_flags, metal_ver, supports_invariant, supports_early_z
 
 
 def translate_one_shader(task):
@@ -674,7 +689,7 @@ def translate_one_shader(task):
     (
         spv_path, work_dir, spirv_cross, spirv_opt_bin,
         fp16_opt_flags, msl_ver, extra_sc_flags,
-        supports_invariant, fast_math_ps_mode, fast_mask, fp16_ps_mode, overrides_dir,
+        supports_invariant, supports_early_z, fast_math_ps_mode, fast_mask, fp16_ps_mode, overrides_dir,
     ) = task
     spv_path = Path(spv_path)
     work_dir = Path(work_dir)
@@ -870,6 +885,12 @@ def translate_one_shader(task):
                         fp16_diag = 'r2h_fail'
                         fp16_err_sample = (r_f16.stderr or '').strip()[:160]
 
+    early_z_applied = False
+    if stage == 'frag' and supports_early_z and not override_used:
+        msl_final, early_z_applied = inject_early_fragment_tests(msl_final, fn_name)
+        if msl_fallback is not None:
+            msl_fallback, _ = inject_early_fragment_tests(msl_fallback, fn_name)
+
     sig_line = ''
     for line in msl_final.splitlines():
         if fn_name in line and ('vertex ' in line or 'fragment ' in line):
@@ -883,7 +904,7 @@ def translate_one_shader(task):
 
     meta = {
         'info': info, 'sig': sig_line, 'structs': set_structs,
-        'opt': spv_optimized, 'inv': inv_applied, 'fast': use_fast, 'ovr': override_used,
+        'opt': spv_optimized, 'inv': inv_applied, 'early_z': early_z_applied, 'fast': use_fast, 'ovr': override_used,
         'fp16': fp16_tier, 'fm_reason': fm_reason, 'fp16_diag': fp16_diag, 'fp16_err': fp16_err_sample,
         'samples': samples_cnt, 'disc': has_disc, 'f4': f4_cnt, 'h4': h4_cnt,
     }
@@ -899,8 +920,15 @@ def _compile_solo_msl(work_dir: Path, fn_name: str, msl_src: str, msl_fallback: 
     r = subprocess.run([*cmd, '-c', str(mp), '-o', str(ap)], capture_output=True, text=True)
     if r.returncode == 0:
         return str(ap), False, None
+    if '[[early_fragment_tests]]' in msl_src:
+        stripped = msl_src.replace('[[early_fragment_tests]]\n', '').replace('[[early_fragment_tests]] ', '')
+        mp.write_text(stripped, encoding='utf-8')
+        r_ez = subprocess.run([*cmd, '-c', str(mp), '-o', str(ap)], capture_output=True, text=True)
+        if r_ez.returncode == 0:
+            return str(ap), False, None
     if msl_fallback is not None:
-        mp.write_text(msl_fallback, encoding='utf-8')
+        fb_clean = msl_fallback.replace('[[early_fragment_tests]]\n', '').replace('[[early_fragment_tests]] ', '')
+        mp.write_text(fb_clean, encoding='utf-8')
         r2 = subprocess.run([*cmd, '-c', str(mp), '-o', str(ap)], capture_output=True, text=True)
         if r2.returncode == 0:
             return str(ap), True, None
@@ -1063,21 +1091,21 @@ def main():
     fast_mask = os.environ.get('NARUTO_FAST_MASK', '').strip()
     overrides_dir = args.overrides_dir if (args.overrides_dir and args.overrides_dir.is_dir()) else None
     print(
-        f'[METAL] v23.10 SHADOW-FIX A19-MAX-CPU+GPU spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_bin or "NONE"} '
+        f'[METAL] v23.17 FAST-FP16+EARLY-Z A19-MAX-CPU+GPU spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_bin or "NONE"} '
         f'(sroa={int(has_sroa)}, ssa={int(has_ssa)}, comb={int(has_comb)}, r2h={int(has_r2h)}, simp={int(has_simp)}, dce={int(has_dce)}, env={spv_opt_env}) '
         f'| fast_math_ps={args.fast_math_ps} fp16_ps={args.fp16_ps} batch={args.batch_size} mask={fast_mask or "none"}',
         flush=True,
     )
 
     (
-        metal_cmd_strict, metal_cmd_fast, msl_ver, extra_sc_flags, metal_ver, supports_invariant,
+        metal_cmd_strict, metal_cmd_fast, msl_ver, extra_sc_flags, metal_ver, supports_invariant, supports_early_z,
     ) = detect_metal_toolchain_flags(args.work, spirv_cross, metal_bin, sample_spv)
 
     script_bytes = Path(__file__).read_bytes()
     passes_bytes = args.passes_metal.read_bytes()
 
     h_tc = hashlib.sha256()
-    h_tc.update(b'v23_10_shadow_fix_100pct_final_ssa_revert')
+    h_tc.update(b'v23_17_fast_color_fp16_earlyz_lossless')
     h_tc.update(f'ssa={int(has_ssa)}|r2h={int(has_r2h)}|simp={int(has_simp)}|dce={int(has_dce)}|b={args.batch_size}'.encode())
     h_tc.update(script_bytes)
     h_tc.update(metal_ver.encode())
@@ -1087,7 +1115,7 @@ def main():
     h_tc.update(' '.join(metal_cmd_fast).encode())
     h_tc.update(msl_ver.encode())
     h_tc.update(' '.join(extra_sc_flags).encode())
-    h_tc.update(f'inv={int(supports_invariant)}|fm={args.fast_math_ps}|fp16={args.fp16_ps}|mask={fast_mask}'.encode())
+    h_tc.update(f'inv={int(supports_invariant)}|ez={int(supports_early_z)}|fm={args.fast_math_ps}|fp16={args.fp16_ps}|mask={fast_mask}'.encode())
     if overrides_dir:
         for ov in sorted(overrides_dir.glob('*.metal')):
             h_tc.update(ov.name.encode())
@@ -1149,7 +1177,7 @@ def main():
             (
                 str(p), str(args.work), spirv_cross, spirv_opt_bin,
                 fp16_opt_flags, msl_ver, extra_sc_flags,
-                supports_invariant, args.fast_math_ps, fast_mask, args.fp16_ps,
+                supports_invariant, supports_early_z, args.fast_math_ps, fast_mask, args.fp16_ps,
                 str(overrides_dir) if overrides_dir else None,
             )
             for p in spv_files
@@ -1157,7 +1185,7 @@ def main():
         errors = []
         translated_strict = []
         translated_fast = []
-        aux_hits = opt_hits = inv_hits = fast_hits = fp16_full_hits = ovr_hits = 0
+        aux_hits = opt_hits = inv_hits = ez_hits = fast_hits = fp16_full_hits = ovr_hits = 0
         vs_count = ps_count = 0
         vs_samples = []
         ps_samples = []
@@ -1192,6 +1220,8 @@ def main():
                         opt_hits += 1
                     if meta.get('inv'):
                         inv_hits += 1
+                    if meta.get('early_z'):
+                        ez_hits += 1
                     if meta.get('fast'):
                         fast_hits += 1
                     if stage == 'frag':
@@ -1293,9 +1323,9 @@ def main():
         game_count = vs_count + ps_count
         eff_fp16 = max(0, fp16_full_hits - fp16_metal_fb)
         print(
-            f'[METAL][V23.10] Built {game_count} shaders into {len(game_airs)} .air TU(s) '
+            f'[METAL][V23.17] Built {game_count} shaders into {len(game_airs)} .air TU(s) '
             f'(translate={t_p1_s:.1f}s, metal={t_p2_s:.1f}s, batches_ok={batches_ok}, solo={solo_compiled}) | '
-            f'VS={vs_count} invariant={inv_hits}, PS={ps_count} fastMath={fast_hits} strict={ps_count - fast_hits}, '
+            f'VS={vs_count} invariant={inv_hits}, PS={ps_count} earlyZ={ez_hits} fastMath={fast_hits} strict={ps_count - fast_hits}, '
             f'fp16Full={eff_fp16}(metal_fb={fp16_metal_fb}), spvOptColor={opt_hits}, overrides={ovr_hits}',
             flush=True,
         )
