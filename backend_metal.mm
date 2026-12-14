@@ -86,7 +86,12 @@ extern "C" int naruto_ios_get_metal_hud_enabled(void);
 extern "C" void naruto_ios_set_metal_hud_enabled(int enabled);
 extern "C" int naruto_ios_get_fps_meter_enabled(void);
 extern "C" void naruto_ios_set_fps_meter_enabled(int enabled);
+extern "C" int naruto_ios_get_draw_dist_mode(void);
+extern "C" void naruto_ios_set_draw_dist_mode(int mode);
+extern "C" int naruto_ios_get_fps_cap_mode(void);
+extern "C" void naruto_ios_set_fps_cap_mode(int fps);
 extern "C" int naruto_ios_is_metal_backend_active(void);
+extern "C" __attribute__((weak)) uint32_t naruto_ios_get_engine_pace_rate(void);
 #if defined(NARUTO_IOS_PGO_GENERATE)
 extern "C" int __llvm_profile_write_file(void);
 #endif
@@ -104,6 +109,8 @@ std::atomic<bool> g_ios_msaa_explicit{false};
 std::atomic<int> g_ios_wide_mode{-1};     // 0=16:9, 1=Stretch
 std::atomic<int> g_ios_metal_hud_on{-1};
 std::atomic<int> g_ios_fps_meter_on{-1};
+std::atomic<int> g_ios_draw_dist_mode{-1};  // 0=Ultra(100%), 1=High(80%), 2=Med(65%), 3=Low(50%)
+std::atomic<int> g_ios_fps_cap_mode{-1};    // 60 or 30
 std::atomic<int> g_ios_metal_backend_active{0};
 __weak CAMetalLayer* g_ios_active_metal_layer = nil;
 
@@ -135,6 +142,8 @@ void InitIosTogglesLocked() {
   int wide = 1;  // Default: 1 = Stretch (Direct Scanout, 0=16:9)
   int mhud = 0;
   int fps = 1;
+  int dd = 2;     // Default: 2 = Med (65% smart size-aware Konoha Draw Distance)
+  int fcap = 60;  // Default: 60 FPS (switchable live to 30 FPS)
 
   const std::string path = ResolveIosTogglesPath();
   if (FILE* f = std::fopen(path.c_str(), "r")) {
@@ -164,6 +173,12 @@ void InitIosTogglesLocked() {
         mhud = ParseToggleBool(val, mhud);
       } else if (std::strcmp(s, "FPS") == 0 || std::strcmp(s, "NARUTO_IOS_FPS_HUD") == 0) {
         fps = ParseToggleBool(val, fps);
+      } else if (std::strcmp(s, "DRAW_DIST") == 0 || std::strcmp(s, "NARUTO_IOS_DRAW_DIST") == 0) {
+        const int dv = int(std::strtol(val, nullptr, 10));
+        if (dv >= 0 && dv <= 3) dd = dv;
+      } else if (std::strcmp(s, "FPS_CAP") == 0 || std::strcmp(s, "NARUTO_IOS_FPS_CAP") == 0) {
+        const int fv = int(std::strtol(val, nullptr, 10));
+        if (fv == 30 || fv == 60) fcap = fv;
       }
     }
     std::fclose(f);
@@ -185,12 +200,22 @@ void InitIosTogglesLocked() {
   if (const char* env_fps = std::getenv("NARUTO_IOS_FPS_HUD"); env_fps && env_fps[0]) {
     fps = ParseToggleBool(env_fps, fps);
   }
+  if (const char* env_dd = std::getenv("NARUTO_IOS_DRAW_DIST"); env_dd && env_dd[0]) {
+    const int dv = int(std::strtol(env_dd, nullptr, 10));
+    if (dv >= 0 && dv <= 3) dd = dv;
+  }
+  if (const char* env_fc = std::getenv("NARUTO_IOS_FPS_CAP"); env_fc && env_fc[0]) {
+    const int fv = int(std::strtol(env_fc, nullptr, 10));
+    if (fv == 30 || fv == 60) fcap = fv;
+  }
 
   g_ios_metalfx_mode.store(fx ? 1 : 0, std::memory_order_release);
   g_ios_msaa_mode.store(msaa, std::memory_order_release);
   g_ios_wide_mode.store(wide ? 1 : 0, std::memory_order_release);
   g_ios_metal_hud_on.store(mhud ? 1 : 0, std::memory_order_release);
   g_ios_fps_meter_on.store(fps ? 1 : 0, std::memory_order_release);
+  g_ios_draw_dist_mode.store(dd, std::memory_order_release);
+  g_ios_fps_cap_mode.store(fcap, std::memory_order_release);
   naruto_ios_set_fps_hud_enabled(fps != 0);
 }
 
@@ -213,6 +238,10 @@ void PersistIosTogglesLocked() {
           s.rfind("MTL_HUD=", 0) == 0 ||
           s.rfind("NARUTO_IOS_FPS_HUD=", 0) == 0 ||
           s.rfind("FPS=", 0) == 0 ||
+          s.rfind("DRAW_DIST=", 0) == 0 ||
+          s.rfind("NARUTO_IOS_DRAW_DIST=", 0) == 0 ||
+          s.rfind("FPS_CAP=", 0) == 0 ||
+          s.rfind("NARUTO_IOS_FPS_CAP=", 0) == 0 ||
           s.rfind("WIDE=", 0) == 0) {
         continue;
       }
@@ -228,6 +257,8 @@ void PersistIosTogglesLocked() {
     std::fprintf(f, "FPS=%d\n", g_ios_fps_meter_on.load(std::memory_order_relaxed) ? 1 : 0);
     std::fprintf(f, "MTL_HUD=%d\n", g_ios_metal_hud_on.load(std::memory_order_relaxed) ? 1 : 0);
     std::fprintf(f, "NARUTO_IOS_METALFX=%d\n", g_ios_metalfx_mode.load(std::memory_order_relaxed) ? 1 : 0);
+    std::fprintf(f, "DRAW_DIST=%d\n", std::clamp(g_ios_draw_dist_mode.load(std::memory_order_relaxed), 0, 3));
+    std::fprintf(f, "FPS_CAP=%d\n", (g_ios_fps_cap_mode.load(std::memory_order_relaxed) == 30) ? 30 : 60);
     if (g_ios_msaa_explicit.load(std::memory_order_relaxed)) {
       std::fprintf(f, "MSAA=%d\n", g_ios_msaa_mode.load(std::memory_order_relaxed));
     }
@@ -427,6 +458,57 @@ extern "C" __attribute__((visibility("default"), used)) void naruto_ios_set_fps_
   }
   ApplyFpsMeterLive(v != 0);
   std::fprintf(stderr, "[ios_settings] FPS Meter -> %s\n", v ? "ON" : "OFF");
+}
+
+extern "C" __attribute__((visibility("default"), used)) int naruto_ios_get_draw_dist_mode(void) {
+  int v = g_ios_draw_dist_mode.load(std::memory_order_relaxed);
+  if (__builtin_expect(v < 0, 0)) {
+    std::lock_guard lk(g_ios_toggle_mtx);
+    InitIosTogglesLocked();
+    v = g_ios_draw_dist_mode.load(std::memory_order_acquire);
+  }
+  return v;
+}
+
+extern "C" __attribute__((visibility("default"), used)) void naruto_ios_set_draw_dist_mode(int mode) {
+  const int v = std::clamp(mode, 0, 3);
+  {
+    std::lock_guard lk(g_ios_toggle_mtx);
+    InitIosTogglesLocked();
+    g_ios_draw_dist_mode.store(v, std::memory_order_release);
+    char buf[8];
+    std::snprintf(buf, sizeof(buf), "%d", v);
+    setenv("NARUTO_IOS_DRAW_DIST", buf, 1);
+    PersistIosTogglesLocked();
+  }
+  NotifyIosTogglesChanged();
+  static const char* kNames[4] = {"Ultra(100%)", "High(80%)", "Med(65%)", "Low(50%)"};
+  std::fprintf(stderr, "[ios_settings] Draw Distance -> %s (%d)\n", kNames[v], v);
+}
+
+extern "C" __attribute__((visibility("default"), used)) int naruto_ios_get_fps_cap_mode(void) {
+  int v = g_ios_fps_cap_mode.load(std::memory_order_relaxed);
+  if (__builtin_expect(v < 0, 0)) {
+    std::lock_guard lk(g_ios_toggle_mtx);
+    InitIosTogglesLocked();
+    v = g_ios_fps_cap_mode.load(std::memory_order_acquire);
+  }
+  return (v == 30) ? 30 : 60;
+}
+
+extern "C" __attribute__((visibility("default"), used)) void naruto_ios_set_fps_cap_mode(int fps) {
+  const int v = (fps == 30) ? 30 : 60;
+  {
+    std::lock_guard lk(g_ios_toggle_mtx);
+    InitIosTogglesLocked();
+    g_ios_fps_cap_mode.store(v, std::memory_order_release);
+    char buf[8];
+    std::snprintf(buf, sizeof(buf), "%d", v);
+    setenv("NARUTO_IOS_FPS_CAP", buf, 1);
+    PersistIosTogglesLocked();
+  }
+  NotifyIosTogglesChanged();
+  std::fprintf(stderr, "[ios_settings] FPS Cap -> %d FPS\n", v);
 }
 
 
@@ -2457,10 +2539,11 @@ struct Backend::State {
   }
 
   void ApplyLosslessCompression(MTLTextureDescriptor* d) const {
-    if (use_lossless_tex && d.storageMode == MTLStorageModePrivate) {
-      if (@available(iOS 15.0, *)) {
-        d.compressionType = MTLTextureCompressionTypeLossless;
-      }
+    if (!use_lossless_tex || d.storageMode != MTLStorageModePrivate) return;
+    const MTLPixelFormat pf = d.pixelFormat;
+    if (pf == MTLPixelFormatBC1_RGBA || pf == MTLPixelFormatBC3_RGBA || pf == MTLPixelFormatBC5_RGUnorm) return;
+    if (@available(iOS 15.0, *)) {
+      d.compressionType = MTLTextureCompressionTypeLossless;
     }
   }
 
@@ -4489,11 +4572,15 @@ struct Backend::State {
     const uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     const int therm = naruto_ios_get_thermal_state();
 
+    const int cur_fps_cap = naruto_ios_get_fps_cap_mode();
+    const uint32_t eng_pace = naruto_ios_get_engine_pace_rate ? naruto_ios_get_engine_pace_rate() : uint32_t(cur_fps_cap);
+    const int eff_target_hz = (cur_fps_cap == 30 && eng_pace <= 35u) ? 30 : 60;
     if (last_present_ns != 0 && now_ns > last_present_ns) {
       const float fms = float(double(now_ns - last_present_ns) * 1e-6);
       if (fms > 1.0f && fms < 250.0f) {
         if (prof_frame_ms.size() < 256u) prof_frame_ms.push_back(fms);
-        if (pacing_target_hz == 60 && fms > 16.85f) ++prof_miss16;
+        const float miss_thresh = (eff_target_hz == 30) ? 33.8f : 16.85f;
+        if (fms > miss_thresh) ++prof_miss16;
       }
     }
     last_present_ns = now_ns;
@@ -4652,8 +4739,8 @@ struct Backend::State {
                    "rp=%.1f draws=%.0f(dead=%.0f) res=%.1f(in=%.1f,lazy=%.1f,swap=%.1f,cow=%.1f) clr=%.1f kick=%.1f | "
                    "texUp=%.1f(dedup=%.1f,priv=%.1f,hMB=%.2f) bufUp=%.1f cKB=%.0f | "
                    "prn=%.1f/%.1f stSkip=%.1f shRR=%.1f disc=%.1f | cSkip=vs%.0f/ps%.0f/sh%.0f zc=%.0f%% | "
-                   "psoNew=%u mfx=%s(t=%d) wide=%d lat=%d\n",
-                   fps, p95_ms, miss16_pct, gpu_ms, pacing_target_hz, eff_tier, cpu_pct, top_thr, avail_mb,
+                   "psoNew=%u mfx=%s(t=%d) dd=%d wide=%d lat=%d\n",
+                   fps, p95_ms, miss16_pct, gpu_ms, eff_target_hz, eff_tier, cpu_pct, top_thr, avail_mb,
                    prof_rp * inv, prof_draws * inv, prof_dead_draws * inv, prof_resolves * inv, prof_inline_res * inv,
                    prof_lazy_res * inv, prof_swap_res * inv, prof_cow_mat * inv, prof_clears * inv, prof_kicks * inv,
                    prof_tex_up * inv, prof_tex_dedup * inv, prof_priv_tex * inv, (double(prof_hash_bytes) / 1048576.0) * inv,
@@ -4661,7 +4748,7 @@ struct Backend::State {
                    prof_pruned_d * inv, prof_pruned_c * inv, prof_sten_skip * inv, prof_sh_half * inv, prof_discard * inv,
                    prof_vs_skip * inv, prof_ps_skip * inv, prof_sh_skip * inv, prof_zc_stage * inv * 100.0,
                    pso_n, used_metalfx ? "ON" : "OFF", therm,
-                   naruto_ios_get_wide_mode(), dl_latency_level);
+                   naruto_ios_get_draw_dist_mode(), naruto_ios_get_wide_mode(), dl_latency_level);
       if (archive_added.load(std::memory_order_relaxed) != archive_saved.load(std::memory_order_relaxed) && pso_n == 0) {
         SaveBinaryArchiveAsync();
       }
@@ -5005,8 +5092,9 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
 #else
     constexpr int kPgoGenActive = 0;
 #endif
-    std::fprintf(stderr, "[ios_metal] Native Metal 3 v23.18 MIDPASS-KICK+LOSSLESS-AFBC+MTLHEAP+EARLYZ+RR-SH READY on %s (msaa=%u(cap=%u), shScale=%.2f, auxScale=%.2f, shRR=%d, dLod=%d, lossless=%d, rtHeap=%d, bias=%.2f, slope=%.2f, dClamp=%d, bc=%d, rset=%d, swapRes=%d, kick=%u/mp%u, lock60=%d, maxAf=%.0f, defPass=%d, texDedup=%d, lazyRes=%d, lateDraw=%d, thermMip=%d, pgoGen=%d)\n",
-                 dev_name.c_str(), state_->render_mode.msaa_samples, state_->eff_msaa_cap, state_->shadow_rt_scale,
+    std::fprintf(stderr, "[ios_metal] Native Metal 3 v23.19 DRAW-DIST+30HZ-LOCK+MIDPASS-KICK+LOSSLESS-AFBC READY on %s (msaa=%u(cap=%u), dd=%d, fpsCap=%d, shScale=%.2f, auxScale=%.2f, shRR=%d, dLod=%d, lossless=%d, rtHeap=%d, bias=%.2f, slope=%.2f, dClamp=%d, bc=%d, rset=%d, swapRes=%d, kick=%u/mp%u, lock60=%d, maxAf=%.0f, defPass=%d, texDedup=%d, lazyRes=%d, lateDraw=%d, thermMip=%d, pgoGen=%d)\n",
+                 dev_name.c_str(), state_->render_mode.msaa_samples, state_->eff_msaa_cap,
+                 naruto_ios_get_draw_dist_mode(), naruto_ios_get_fps_cap_mode(), state_->shadow_rt_scale,
                  state_->use_aux_rt_scale ? state_->aux_rt_scale : 1.0f,
                  state_->use_shadow_rr ? 1 : 0, state_->use_distant_lod ? 1 : 0,
                  state_->use_lossless_tex ? 1 : 0, state_->rt_heap ? 1 : 0,
@@ -6019,9 +6107,14 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
       [enc_cap endEncoding];
     }
 
-    // v23.16: Hard 60 Hz Metal lock — 14.5 ms min duration blocks 120Hz (8.33ms) & 80Hz (12.5ms)
-    // while leaving a 2.17ms margin before 16.67ms so jitter never slips into 48Hz.
-    if (s.use_lock_60hz) {
+    // v23.19 FINAL: Combat-safe Live 60 / 30 FPS Metal hardware lock on fixed 60 Hz ProMotion pin:
+    // - Konoha / menus in 30 FPS mode (eng_pace <= 35): 29.5 ms min duration -> 30.0 FPS, 0% interp CPU, -50% GPU
+    // - 1v1 Combat (native 60 Hz fixed step -> eng_pace == 60) or 60 FPS mode: 14.5 ms -> smooth 60.0 FPS (no slow-mo!)
+    const int fps_cap = naruto_ios_get_fps_cap_mode();
+    const uint32_t eng_pace = naruto_ios_get_engine_pace_rate ? naruto_ios_get_engine_pace_rate() : uint32_t(fps_cap);
+    if (fps_cap == 30 && eng_pace <= 35u) {
+      [cb presentDrawable:drawable afterMinimumDuration:0.0295];
+    } else if (s.use_lock_60hz) {
       [cb presentDrawable:drawable afterMinimumDuration:0.0145];
     } else {
       [cb presentDrawable:drawable];

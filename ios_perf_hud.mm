@@ -1,4 +1,4 @@
-// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v23.16 FAST-FP16+DIRECT1X METAL 3).
+// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v23.19 FINAL DRAW-DIST+30HZ METAL 3).
 // Self-contained, ARC-enabled, zero CAMetalLayer swizzle, zero background timer when FPS is OFF.
 // Synchronized with backend_metal.mm (SETTINGS -> DISPLAY & EDIT -> A19 GFX) via ios_toggles.cfg.
 #import <Foundation/Foundation.h>
@@ -146,12 +146,16 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
 @property (nonatomic, strong) UILabel* pillLabel;
 @property (nonatomic, strong) UIView* panelView;
 @property (nonatomic, strong) UIButton* wideButton;
+@property (nonatomic, strong) UIButton* ddButton;
+@property (nonatomic, strong) UIButton* capButton;
 @property (nonatomic, strong) UIButton* fxButton;
 @property (nonatomic, strong) UIButton* fpsButton;
 @property (nonatomic, strong) UIButton* mtlButton;
 @property (nonatomic, strong) UILabel* toastLabel;
 @property (nonatomic, strong) NSTimer* tickTimer;
 @property (nonatomic, assign) int wideMode;          // 0=16:9, 1=Stretch
+@property (nonatomic, assign) int ddMode;            // 0=Ultra, 1=High, 2=Med, 3=Low
+@property (nonatomic, assign) int fpsCapMode;        // 60 or 30
 @property (nonatomic, assign) int fxMode;            // 0=OFF, 1=MetalFX Spatial
 @property (nonatomic, assign) BOOL fpsEnabled;
 @property (nonatomic, assign) BOOL mtlHudEnabled;
@@ -182,6 +186,8 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         const char* envHud = getenv("MTL_HUD_ENABLED");
         _mtlHudArmedAtBoot = (envHud && envHud[0] == '1');
         _wideMode = 1;
+        _ddMode = 2;
+        _fpsCapMode = 60;
         _fxMode = 0;
         _fpsEnabled = YES;
         _mtlHudEnabled = _mtlHudArmedAtBoot;
@@ -209,16 +215,20 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         _pillCenterYRatio = (CGFloat)[ud doubleForKey:@"naruto_ios_pill_y"];
     }
 
-    bool hasWide = false, hasFx = false, hasFps = false, hasMtl = false;
+    bool hasWide = false, hasDd = false, hasCap = false, hasFx = false, hasFps = false, hasMtl = false;
     int w = hudGetBackendInt("naruto_ios_get_wide_mode", 1, &hasWide);
+    int dd = hudGetBackendInt("naruto_ios_get_draw_dist_mode", 2, &hasDd);
+    int fc = hudGetBackendInt("naruto_ios_get_fps_cap_mode", 60, &hasCap);
     int fx = hudGetBackendInt("naruto_ios_get_metalfx_enabled", 0, &hasFx);
     int f = hudGetBackendInt("naruto_ios_get_fps_meter_enabled", 1, &hasFps);
     int m = hudGetBackendInt("naruto_ios_get_metal_hud_enabled", _mtlHudArmedAtBoot ? 1 : 0, &hasMtl);
     if (hasWide) _wideMode = w ? 1 : 0;
+    if (hasDd) _ddMode = (dd >= 0 && dd <= 3) ? dd : 2;
+    if (hasCap) _fpsCapMode = (fc == 30) ? 30 : 60;
     if (hasFx) _fxMode = (fx == 1) ? 1 : 0;
     if (hasFps) _fpsEnabled = (f != 0);
     if (hasMtl) _mtlHudEnabled = (m != 0);
-    if (hasWide && hasFx && hasFps && hasMtl) return;
+    if (hasWide && hasDd && hasCap && hasFx && hasFps && hasMtl) return;
 
     NSString* path = narutoTogglesFilePath();
     if (!path) return;
@@ -239,6 +249,11 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
             _fpsEnabled = [val isEqualToString:@"1"];
         } else if (!hasMtl && ([key isEqualToString:@"MTL_HUD"] || [key isEqualToString:@"MTL_HUD_ENABLED"]) && !getenv("MTL_HUD_ENABLED")) {
             _mtlHudEnabled = [val isEqualToString:@"1"];
+        } else if (!hasDd && ([key isEqualToString:@"DRAW_DIST"] || [key isEqualToString:@"NARUTO_IOS_DRAW_DIST"])) {
+            int dv = [val intValue];
+            if (dv >= 0 && dv <= 3) _ddMode = dv;
+        } else if (!hasCap && ([key isEqualToString:@"FPS_CAP"] || [key isEqualToString:@"NARUTO_IOS_FPS_CAP"])) {
+            _fpsCapMode = ([val intValue] == 30) ? 30 : 60;
         }
     }
 }
@@ -254,7 +269,9 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
             if (t.length == 0) continue;
             if ([t hasPrefix:@"WIDE="] || [t hasPrefix:@"FPS="] || [t hasPrefix:@"MTL_HUD="] ||
                 [t hasPrefix:@"MTL_HUD_ENABLED="] || [t hasPrefix:@"NARUTO_IOS_FPS_HUD="] ||
-                [t hasPrefix:@"NARUTO_IOS_METALFX="] || [t hasPrefix:@"DRS="] ||
+                [t hasPrefix:@"NARUTO_IOS_METALFX="] || [t hasPrefix:@"DRAW_DIST="] ||
+                [t hasPrefix:@"NARUTO_IOS_DRAW_DIST="] || [t hasPrefix:@"FPS_CAP="] ||
+                [t hasPrefix:@"NARUTO_IOS_FPS_CAP="] || [t hasPrefix:@"DRS="] ||
                 [t hasPrefix:@"NARUTO_IOS_DRS="]) {
                 continue;
             }
@@ -265,6 +282,8 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
     [kept addObject:[NSString stringWithFormat:@"FPS=%d", self.fpsEnabled ? 1 : 0]];
     [kept addObject:[NSString stringWithFormat:@"MTL_HUD=%d", self.mtlHudEnabled ? 1 : 0]];
     [kept addObject:[NSString stringWithFormat:@"NARUTO_IOS_METALFX=%d", self.fxMode ? 1 : 0]];
+    [kept addObject:[NSString stringWithFormat:@"DRAW_DIST=%d", self.ddMode]];
+    [kept addObject:[NSString stringWithFormat:@"FPS_CAP=%d", (self.fpsCapMode == 30) ? 30 : 60]];
     NSString* body = [[kept componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
     [body writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
@@ -400,9 +419,17 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
 }
 
 - (void)refreshButtons {
+    static NSString* const kDdLabels[4] = {@"DD: ULT", @"DD: HI", @"DD: MED", @"DD: LOW"};
+    int dd = (self.ddMode >= 0 && self.ddMode <= 3) ? self.ddMode : 2;
     [self styleButton:self.wideButton
                 title:(self.wideMode != 0) ? @"WIDE: ON" : @"WIDE: 16:9"
                active:(self.wideMode != 0)];
+    [self styleButton:self.ddButton
+                title:kDdLabels[dd]
+               active:(dd != 0)];
+    [self styleButton:self.capButton
+                title:(self.fpsCapMode == 30) ? @"30 FPS" : @"60 FPS"
+               active:(self.fpsCapMode == 30)];
     [self styleButton:self.fxButton
                 title:(self.fxMode != 0) ? @"MFX: ON" : @"MFX: OFF"
                active:(self.fxMode != 0)];
@@ -457,7 +484,7 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         UIPanGestureRecognizer* pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPillPan:)];
         [pill addGestureRecognizer:pan];
 
-        UIView* panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 290, 36)];
+        UIView* panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 424, 36)];
         panel.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.88];
         panel.layer.cornerRadius = 11.0;
         panel.layer.borderWidth = 1.0;
@@ -466,15 +493,21 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         panel.hidden = !self.panelExpanded;
 
         self.wideButton = [self makeToggleButton:@selector(onToggleWide:)];
+        self.ddButton   = [self makeToggleButton:@selector(onToggleDrawDist:)];
+        self.capButton  = [self makeToggleButton:@selector(onToggleFpsCap:)];
         self.fxButton   = [self makeToggleButton:@selector(onToggleMetalFx:)];
         self.fpsButton  = [self makeToggleButton:@selector(onToggleFps:)];
         self.mtlButton  = [self makeToggleButton:@selector(onToggleMtlHud:)];
 
-        self.wideButton.frame = CGRectMake(5,   4, 72, 28);
-        self.fxButton.frame   = CGRectMake(81,  4, 66, 28);
-        self.fpsButton.frame  = CGRectMake(151, 4, 65, 28);
-        self.mtlButton.frame  = CGRectMake(220, 4, 65, 28);
+        self.wideButton.frame = CGRectMake(5,   4, 66, 28);
+        self.ddButton.frame   = CGRectMake(75,  4, 68, 28);
+        self.capButton.frame  = CGRectMake(147, 4, 64, 28);
+        self.fxButton.frame   = CGRectMake(215, 4, 66, 28);
+        self.fpsButton.frame  = CGRectMake(285, 4, 65, 28);
+        self.mtlButton.frame  = CGRectMake(354, 4, 65, 28);
         [panel addSubview:self.wideButton];
+        [panel addSubview:self.ddButton];
+        [panel addSubview:self.capButton];
         [panel addSubview:self.fxButton];
         [panel addSubview:self.fpsButton];
         [panel addSubview:self.mtlButton];
@@ -564,17 +597,23 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
     self.pillView.center = CGPointMake(cx, cy);
     self.pillLabel.frame = self.pillView.bounds;
 
-    CGFloat panelW = 290.0;
+    CGFloat panelW = 424.0;
     CGFloat panelH = 36.0;
-    CGFloat minPx = leftPad + panelW * 0.5;
-    CGFloat maxPx = b.size.width - rightPad - panelW * 0.5;
+    CGFloat availW = fmax(220.0, b.size.width - leftPad - rightPad);
+    CGFloat pScale = fmin(1.0, availW / panelW);
+    CGFloat effW = panelW * pScale;
+    CGFloat effH = panelH * pScale;
+    CGFloat minPx = leftPad + effW * 0.5;
+    CGFloat maxPx = b.size.width - rightPad - effW * 0.5;
     CGFloat px = (maxPx > minPx) ? fmin(fmax(cx, minPx), maxPx) : (b.size.width * 0.5);
-    CGFloat py = (cy > b.size.height * 0.5) ? (cy - pillH * 0.5 - panelH * 0.5 - 6.0)
-                                            : (cy + pillH * 0.5 + panelH * 0.5 + 6.0);
+    CGFloat py = (cy > b.size.height * 0.5) ? (cy - pillH * 0.5 - effH * 0.5 - 6.0)
+                                            : (cy + pillH * 0.5 + effH * 0.5 + 6.0);
+    self.panelView.transform = CGAffineTransformIdentity;
     self.panelView.bounds = CGRectMake(0, 0, panelW, panelH);
+    self.panelView.transform = (pScale < 0.999) ? CGAffineTransformMakeScale(pScale, pScale) : CGAffineTransformIdentity;
     self.panelView.center = CGPointMake(px, py);
 
-    CGFloat ty = (cy > b.size.height * 0.5) ? (py - panelH * 0.5 - 18.0) : (py + panelH * 0.5 + 18.0);
+    CGFloat ty = (cy > b.size.height * 0.5) ? (py - effH * 0.5 - 18.0) : (py + effH * 0.5 + 18.0);
     self.toastLabel.center = CGPointMake(px, ty);
 }
 
@@ -701,6 +740,41 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
     [self showToast:msg];
 }
 
+- (void)onToggleDrawDist:(UIButton*)sender {
+    (void)sender;
+    self.ddMode = (self.ddMode + 1) % 4;
+    if (!hudSetBackendInt("naruto_ios_set_draw_dist_mode", self.ddMode)) {
+        char buf[8];
+        snprintf(buf, sizeof(buf), "%d", self.ddMode);
+        setenv("NARUTO_IOS_DRAW_DIST", buf, 1);
+        [self saveStatePreservingUnknownKeys];
+    }
+    [self refreshButtons];
+    static NSString* const kDdToasts[4] = {
+        @"Draw Distance: Ultra (100% оригинал)",
+        @"Draw Distance: High (80%)",
+        @"Draw Distance: Med (65% — баланс Конохи)",
+        @"Draw Distance: Low (50% — макс FPS)"
+    };
+    [self showToast:kDdToasts[self.ddMode]];
+}
+
+- (void)onToggleFpsCap:(UIButton*)sender {
+    (void)sender;
+    self.fpsCapMode = (self.fpsCapMode == 30) ? 60 : 30;
+    if (!hudSetBackendInt("naruto_ios_set_fps_cap_mode", self.fpsCapMode)) {
+        char buf[8];
+        snprintf(buf, sizeof(buf), "%d", self.fpsCapMode);
+        setenv("NARUTO_IOS_FPS_CAP", buf, 1);
+        [self saveStatePreservingUnknownKeys];
+    }
+    [self refreshButtons];
+    NSString* msg = (self.fpsCapMode == 30)
+        ? @"30 FPS Коноха (холодный режим, бои 60 FPS)"
+        : @"60 FPS везде (интерполяция Конохи)";
+    [self showToast:msg];
+}
+
 - (void)onToggleMetalFx:(UIButton*)sender {
     (void)sender;
     self.fxMode = self.fxMode ? 0 : 1;
@@ -790,9 +864,11 @@ static void narutoApplyMetalHudToLayerTree(CALayer* layer, BOOL enabled) {
         const double worstMs = (maxUs > 0) ? (static_cast<double>(maxUs) / 1000.0) : avgMs;
         self.pillLabel.text = [NSString stringWithFormat:@"%2.0f FPS %.1f(%.0f)ms %@",
                                fps, avgMs, worstMs, therm];
-        if (fps >= 55.0) {
+        const double greenFloor = (self.fpsCapMode == 30) ? 28.0 : 55.0;
+        const double yellowFloor = (self.fpsCapMode == 30) ? 22.0 : 35.0;
+        if (fps >= greenFloor) {
             self.pillLabel.textColor = [UIColor colorWithRed:0.42 green:0.96 blue:0.55 alpha:1.0];
-        } else if (fps >= 35.0) {
+        } else if (fps >= yellowFloor) {
             self.pillLabel.textColor = [UIColor colorWithRed:1.0 green:0.82 blue:0.35 alpha:1.0];
         } else {
             self.pillLabel.textColor = [UIColor colorWithRed:1.0 green:0.42 blue:0.40 alpha:1.0];

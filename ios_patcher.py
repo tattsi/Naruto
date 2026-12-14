@@ -5815,6 +5815,91 @@ def patch_ios_skip_sentry_and_clean_advanced(pc: Path):
         patch_file(settings_cpp, _filter_rows, tag='IOS_FILTER_SETTINGS_ROWS_V3')
 
 
+def patch_ios_live_fps_tick(pc: Path):
+    """Syncs app/src/gpu/interpolation/tick.cpp with live iOS 30/60 FPS toggle:
+    - Latches naruto_ios_get_fps_cap_mode() atomically at the start of Decide() (frame-boundary safe!)
+    - In 30 FPS mode: disables Konoha 60Hz interpolation (0% transforms.cpp CPU overhead),
+      paces Konoha & menus at 30 Hz, and keeps native 60 Hz 1v1 combat at 60 FPS (zero slow-motion!)
+    - Exports naruto_ios_get_engine_pace_rate() for backend_metal.mm::Present()."""
+    target = pc / 'app/src/gpu/interpolation/tick.cpp'
+    if not target.is_file():
+        print('[PATCH][SKIP] app/src/gpu/interpolation/tick.cpp not found', flush=True)
+        return
+
+    def transform(text: str) -> str:
+        a_vt = '    view_time = !Enabled() || value == "0" ? 0 : value == "tick" ? 2 : 1;\n  }\n  return view_time;'
+        a_decide = 'void Decide(uint8_t* base) {\n  if (decided) return;\n  decided = true;'
+        a_en = '  return by_variable ? forced : (accepted ? accepted : CurrentSettings().frame_rate) > 30;'
+        a_fr = '  return forced ? forced : option > 30 ? option : 60u;'
+        a_pace = 'uint32_t PaceRate() {\n  const uint32_t rate = pace_rate.load();\n  return rate ? rate : FrameRate();\n}'
+        if a_vt not in text or a_decide not in text or a_en not in text or a_fr not in text or a_pace not in text:
+            print('[PATCH][WARN] Anchors not matched in tick.cpp (skipping live 30Hz sync)', flush=True)
+            return text
+        hdr = (
+            '#if defined(__APPLE__)\n'
+            '#include <TargetConditionals.h>\n'
+            '#if TARGET_OS_IPHONE\n'
+            'extern "C" __attribute__((weak)) int naruto_ios_get_fps_cap_mode(void);\n'
+            '#endif\n'
+            '#endif\n'
+        )
+        t = text.replace(
+            'std::atomic<uint32_t> pace_rate{0};',
+            'std::atomic<uint32_t> pace_rate{0};\n'
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            'std::atomic<uint32_t> ios_fps_cap_latched{60};\n'
+            '#endif',
+            1,
+        )
+        t = t.replace(
+            a_vt,
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '    view_time = value == "0" ? 0 : value == "tick" ? 2 : 1;\n'
+            '  }\n'
+            '  return Enabled() ? view_time : 0;\n'
+            '#else\n'
+            '    view_time = !Enabled() || value == "0" ? 0 : value == "tick" ? 2 : 1;\n'
+            '  }\n'
+            '  return view_time;\n'
+            '#endif',
+            1,
+        )
+        t = t.replace(
+            a_decide,
+            a_decide + '\n'
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '  if (naruto_ios_get_fps_cap_mode) {\n'
+            '    ios_fps_cap_latched.store(naruto_ios_get_fps_cap_mode() == 30 ? 30u : 60u, std::memory_order_relaxed);\n'
+            '  }\n'
+            '#endif',
+            1,
+        )
+        t = t.replace(
+            a_en,
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '  if (!by_variable && ios_fps_cap_latched.load(std::memory_order_relaxed) == 30u) return false;\n'
+            '#endif\n' + a_en,
+            1,
+        )
+        t = t.replace(
+            a_fr,
+            '#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            '  if (!forced && ios_fps_cap_latched.load(std::memory_order_relaxed) == 30u) return 30u;\n'
+            '#endif\n' + a_fr,
+            1,
+        )
+        tail = (
+            '\n#if defined(__APPLE__) && TARGET_OS_IPHONE\n'
+            'extern "C" __attribute__((visibility("default"), used)) uint32_t naruto_ios_get_engine_pace_rate(void) {\n'
+            '  return gpu::tick::PaceRate();\n'
+            '}\n'
+            '#endif\n'
+        )
+        return hdr + t + tail
+
+    patch_file(target, transform, tag='IOS_LIVE_FPS_TICK_V2')
+
+
 def patch_ios_native_settings(pc: Path):
     """Adds live MetalFX, FPS Meter, and Metal Performance HUD toggles directly into
     the game's native RmlUi SETTINGS -> DISPLAY tab (app/src/menu/settings.cpp)."""
@@ -5833,6 +5918,7 @@ def patch_ios_native_settings(pc: Path):
             '#if defined(__APPLE__)\n'
             '#include <TargetConditionals.h>\n'
             '#if TARGET_OS_IPHONE\n'
+            '#include <algorithm>\n'
             '#include <dlfcn.h>\n'
             '#endif\n'
             '#endif\n'
@@ -5861,9 +5947,34 @@ def patch_ios_native_settings(pc: Path):
             '        if (section_title) row.section = section_title;\n'
             '        rows.push_back(std::move(row));\n'
             '      };\n'
+            '      {\n'
+            '        int dd_mode = std::clamp(ios_get("naruto_ios_get_draw_dist_mode", 2), 0, 3);\n'
+            '        const char* dd_names[4] = {"Ultra (100%)", "High (80%)", "Med (65%)", "Low (50%)"};\n'
+            '        PanelRow row{"ios_draw_dist", "Draw Distance (Konoha)", dd_names[dd_mode],\n'
+            '            "Size-aware octree draw distance & smooth fade (keeps buildings/terrain/sky intact).",\n'
+            '            false, false, {"Ultra (100%)", "High (80%)", "Med (65%)", "Low (50%)"}, dd_mode,\n'
+            '            [this, ios_set](int value) {\n'
+            '              ios_set("naruto_ios_set_draw_dist_mode", std::clamp(value, 0, 3));\n'
+            '              Redraw("ios_draw_dist");\n'
+            '            }, {}};\n'
+            '        row.section = "Apple A19 / Metal 3";\n'
+            '        rows.push_back(std::move(row));\n'
+            '      }\n'
+            '      {\n'
+            '        int fps_idx = (ios_get("naruto_ios_get_fps_cap_mode", 60) == 30) ? 1 : 0;\n'
+            '        const char* fps_names[2] = {"60 FPS", "30 FPS (Cool)"};\n'
+            '        PanelRow row{"ios_fps_cap", "GPU Frame Rate Lock", fps_names[fps_idx],\n'
+            '            "Switch live between 60 FPS (smooth) and 30 FPS (native Konoha tick, ~50% less heat).",\n'
+            '            false, false, {"60 FPS", "30 FPS (Cool)"}, fps_idx,\n'
+            '            [this, ios_set](int value) {\n'
+            '              ios_set("naruto_ios_set_fps_cap_mode", (value != 0) ? 30 : 60);\n'
+            '              Redraw("ios_fps_cap");\n'
+            '            }, {}};\n'
+            '        rows.push_back(std::move(row));\n'
+            '      }\n'
             '      add_ios_toggle("ios_metalfx", "MetalFX Spatial",\n'
             '          "Optional hardware spatial upscaling (Off = fastest 1-pass bilinear).",\n'
-            '          "naruto_ios_get_metalfx_enabled", "naruto_ios_set_metalfx_enabled", 0, "Apple A19 / Metal 3");\n'
+            '          "naruto_ios_get_metalfx_enabled", "naruto_ios_set_metalfx_enabled", 0, nullptr);\n'
             '      {\n'
             '        int wide_mode = ios_get("naruto_ios_get_wide_mode", 1) ? 1 : 0;\n'
             '        const char* wide_names[2] = {"16:9", "Stretch"};\n'
@@ -5887,7 +5998,7 @@ def patch_ios_native_settings(pc: Path):
         )
         return hdr + text.replace(anchor, ios_rows, 1)
 
-    patch_file(target, transform, tag='IOS_NATIVE_SETTINGS_V3')
+    patch_file(target, transform, tag='IOS_NATIVE_SETTINGS_V4')
 
 
 
@@ -5898,22 +6009,30 @@ def patch_ios_native_settings(pc: Path):
 #  16-slot Indirect Cache + APFS Case-Insensitive Saves + 12 Post-Codegen Passes)
 # ============================================================================
 
-IOS_MATH_HOOKS_CPP = r"""// Native Apple A19 ARM64 NEON & C++ hot-path hooks for Naruto: Rise of a Ninja (v23.3).
-// Covers #1 hottest main-thread function (sub_8254EF68 4x4 BE matrix multiply) and
-// open-world Konoha octree traversal loops (sub_825E2838, sub_825E2298).
-// Runtime opt-out: set NARUTO_IOS_MATH_HOOKS=0 in ios_env.txt.
+IOS_MATH_HOOKS_CPP = r"""// Native Apple A19 ARM64 NEON & C++ hot-path hooks for Naruto: Rise of a Ninja (v23.19 FINAL).
+// Covers:
+//   - sub_8254EF68: #1 hottest main-thread function (4x4 BE matrix multiply in ARM64 NEON)
+//   - sub_825E2838 / sub_825E2298: Open-world Konoha octree traversal loops
+//   - sub_8267A970: Size-aware Konoha Draw Distance & smooth alpha fade culling (RE-verified, early-out)
+// Runtime opt-out: NARUTO_IOS_MATH_HOOKS=0 / NARUTO_IOS_DRAW_DIST=0 in ios_env.txt (or Ultra in menu).
 #include <TargetConditionals.h>
 #if defined(__APPLE__) && TARGET_OS_IPHONE
 
 #include <arm_neon.h>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <time.h>
 
 #include <rex/hook.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/func.h>
+
+extern "C" __attribute__((weak)) int naruto_ios_get_draw_dist_mode(void);
 
 namespace {
 
@@ -5922,10 +6041,22 @@ namespace {
   if (__builtin_expect(s_enabled < 0, 0)) {
     const char* v = std::getenv("NARUTO_IOS_MATH_HOOKS");
     s_enabled = (v && v[0] == '0') ? 0 : 1;
-    std::fprintf(stderr, "[ios_math_hooks] v23.3 ARM64 NEON matrix/octree hooks: %s\n",
+    std::fprintf(stderr, "[ios_math_hooks] v23.19 FINAL ARM64 NEON matrix/octree + DrawDistance hooks: %s\n",
                  s_enabled ? "ENABLED" : "DISABLED (NARUTO_IOS_MATH_HOOKS=0)");
   }
   return s_enabled != 0;
+}
+
+[[gnu::always_inline]] static inline int NarutoIosDrawDistPreset() noexcept {
+  if (naruto_ios_get_draw_dist_mode) {
+    return naruto_ios_get_draw_dist_mode();
+  }
+  static int s_env = -1;
+  if (__builtin_expect(s_env < 0, 0)) {
+    const char* v = std::getenv("NARUTO_IOS_DRAW_DIST");
+    s_env = (v && v[0]) ? std::clamp<int>(int(std::strtol(v, nullptr, 10)), 0, 3) : 2;
+  }
+  return s_env;
 }
 
 [[gnu::always_inline]] static inline uint32_t LoadBEU32(const void* ptr) noexcept {
@@ -5939,6 +6070,19 @@ namespace {
   std::memcpy(ptr, &be, sizeof(be));
 }
 
+[[gnu::always_inline]] static inline float LoadBEF32(const void* ptr) noexcept {
+  const uint32_t u = LoadBEU32(ptr);
+  float f = 0.0f;
+  std::memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+[[gnu::always_inline]] static inline void StoreBEF32(void* ptr, float f) noexcept {
+  uint32_t u = 0;
+  std::memcpy(&u, &f, sizeof(u));
+  StoreBEU32(ptr, u);
+}
+
 [[gnu::always_inline]] static inline float32x4_t LoadBEVector(const void* ptr) noexcept {
   const uint8x16_t raw = vld1q_u8(reinterpret_cast<const uint8_t*>(ptr));
   return vreinterpretq_f32_u8(vrev32q_u8(raw));
@@ -5949,13 +6093,85 @@ namespace {
   vst1q_u8(reinterpret_cast<uint8_t*>(ptr), rev);
 }
 
+struct DrawDistPresetParams {
+  float dist_mult_sq;   // Multiplies eff_dist_sq passed into engine fade/LOD evaluator
+  float small_px_lo;    // Hard-cull screen size threshold (obj+16, 1..255) for small props (<6m)
+  float small_px_hi;    // Smooth alpha-fade start for small props
+  float small_min_d2;   // Never hard-cull small props closer than sqrt(small_min_d2) meters
+  float med_px_lo;      // Hard-cull screen size threshold for medium props (6..22m)
+  float med_px_hi;      // Smooth alpha-fade start for medium props
+  float med_min_d2;     // Never hard-cull medium props closer than sqrt(med_min_d2) meters
+};
+
+constexpr DrawDistPresetParams kDrawDistPresets[4] = {
+    // 0: Ultra (100% vanilla)
+    {1.00f,  0.0f,  0.0f, 1e9f,  0.0f,  0.0f, 1e9f},
+    // 1: High (~80% draw dist — subtle, zero noticeable change, trims tiny distant clutter)
+    {1.35f,  6.0f, 10.0f, 2304.0f,  3.0f,  6.0f, 7225.0f},  // 48m small, 85m med
+    // 2: Med  (~65% draw dist — recommended Konoha balance: buildings/terrain/sky 100%, small/med smoothly fade)
+    {1.85f, 11.0f, 18.0f, 1156.0f,  6.0f, 10.0f, 3844.0f},  // 34m small, 62m med
+    // 3: Low  (~50% draw dist — maximum Konoha FPS & lowest A19 heat)
+    {2.60f, 18.0f, 28.0f,  576.0f, 10.0f, 16.0f, 2025.0f},  // 24m small, 45m med
+};
+
+struct DrawDistTelemetry {
+  uint64_t win_start_ns = 0;
+  uint64_t calls = 0;
+  uint64_t orig_cull = 0;
+  uint64_t early_cull = 0;
+  uint64_t extra_cull = 0;
+  uint64_t soft_fade = 0;
+  uint64_t kept = 0;
+  uint64_t bv_small = 0;
+  uint64_t bv_med = 0;
+  uint64_t bv_big = 0;
+  uint64_t kept_px_sum = 0;
+  double kept_d_sum = 0.0;
+  uint64_t kept_sm_cnt = 0;
+  uint32_t sample_cnt = 0;
+};
+static thread_local DrawDistTelemetry g_dd_tel{};
+static thread_local int g_in_octree_vis = 0;
+
+static inline void MaybeFlushDrawDistTelemetry(DrawDistTelemetry& tel, uint8_t* base, int preset) noexcept {
+  if (__builtin_expect((++tel.sample_cnt & 4095u) != 0u, 1)) return;
+  const uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  if (tel.win_start_ns == 0) {
+    tel.win_start_ns = now_ns;
+    return;
+  }
+  if (now_ns - tel.win_start_ns < 5000000000ULL || tel.calls == 0) return;
+  const double dt = double(now_ns - tel.win_start_ns) * 1e-9;
+  const double inv_c = 100.0 / double(tel.calls);
+  const double avg_px = tel.kept_sm_cnt ? (double(tel.kept_px_sum) / double(tel.kept_sm_cnt)) : 0.0;
+  const double avg_d = tel.kept_sm_cnt ? (tel.kept_d_sum / double(tel.kept_sm_cnt)) : 0.0;
+  const uint32_t g_periph = LoadBEU32(base + 0x82C0EB30u);
+  std::fprintf(stderr,
+               "[ios_draw_dist] preset=%d calls=%.0f/s | origCull=%.0f%% earlyCull=%.0f%% extraCull=%.0f%% "
+               "softFade=%.0f%% kept=%.0f%% | bvS/M/B=%.0f/%.0f/%.0f%% keptSM(avgPx=%.1f,avgD=%.0fm) gPeriph=%u\n",
+               preset, double(tel.calls) / dt,
+               double(tel.orig_cull) * inv_c, double(tel.early_cull) * inv_c,
+               double(tel.extra_cull) * inv_c, double(tel.soft_fade) * inv_c,
+               double(tel.kept) * inv_c,
+               double(tel.bv_small) * inv_c, double(tel.bv_med) * inv_c, double(tel.bv_big) * inv_c,
+               avg_px, avg_d, g_periph);
+  tel.win_start_ns = now_ns;
+  tel.calls = tel.orig_cull = tel.early_cull = tel.extra_cull = tel.soft_fade = tel.kept = 0;
+  tel.bv_small = tel.bv_med = tel.bv_big = 0;
+  tel.kept_px_sum = 0;
+  tel.kept_d_sum = 0.0;
+  tel.kept_sm_cnt = 0;
+}
+
 }  // namespace
 
 REX_EXTERN(__imp__sub_8254EF68);
 REX_EXTERN(__imp__sub_825E2838);
 REX_EXTERN(__imp__sub_825E24C0);
+REX_EXTERN(__imp__sub_825E26B0);
 REX_EXTERN(__imp__sub_825E2298);
 REX_EXTERN(__imp__sub_825E1EF0);
+REX_EXTERN(__imp__sub_8267A970);
 
 // sub_8254EF68: 4x4 big-endian matrix multiply (affine fastpath in ARM64 NEON; projective falls back).
 REX_HOOK_RAW(sub_8254EF68) {
@@ -6031,6 +6247,7 @@ REX_HOOK_RAW(sub_825E2838) {
   const uint64_t arg2 = ctx.r5.u64;
   const uint8_t* const items = base + LoadBEU32(node_ptr + 4);
 
+  ++g_in_octree_vis;
   for (uint32_t i = 0; i < count; ++i) {
     const uint32_t item_va = LoadBEU32(items + i * 4u);
     uint8_t* const flags_ptr = base + item_va + 4u;
@@ -6043,6 +6260,20 @@ REX_HOOK_RAW(sub_825E2838) {
       __imp__sub_825E24C0(ctx, base);
     }
   }
+  --g_in_octree_vis;
+}
+
+// Lightweight TLS scope guards for Konoha octree visibility evaluators (elide_lr_stores-safe!).
+REX_HOOK_RAW(sub_825E24C0) {
+  ++g_in_octree_vis;
+  __imp__sub_825E24C0(ctx, base);
+  --g_in_octree_vis;
+}
+
+REX_HOOK_RAW(sub_825E26B0) {
+  ++g_in_octree_vis;
+  __imp__sub_825E26B0(ctx, base);
+  --g_in_octree_vis;
 }
 
 // sub_825E2298: Octree element traversal forwarding unflagged items to sub_825E1EF0.
@@ -6068,6 +6299,146 @@ REX_HOOK_RAW(sub_825E2298) {
       __imp__sub_825E1EF0(ctx, base);
     }
   }
+}
+
+// sub_8267A970: Per-object distance fade / LOD / visibility culling evaluator.
+// Called by sub_825E24C0 (partial frustum) & sub_825E26B0 (full frustum):
+//   r3 = SceneObject*, r5 = uint32_t* out_culled (stack slot), f1 = eff_dist_sq (meters^2).
+//   Object layout (RE-verified from sub_825E24C0 + sub_82659908):
+//     +0: flags0 (0x00400002 = renderable 3D visual with projected screen-size byte; 0x80000 = alt AABB offset +48)
+//     +4: flags1 (0x10000000 = always-visible/no-cull; 0x4 = culled bit)
+//     +16: uint8_t projected screen size (1..255, already written by sub_82659908 before this call)
+//     +24: BoundingVolume* (int32 at +20 == -1/-2 -> sphere radius at +12; else AABB min/max)
+//     +36: float LOD weight, +40: float fade opacity (culled by caller when <= 4/255 = 0.0156863f)
+REX_HOOK_RAW(sub_8267A970) {
+  const int preset = std::clamp(NarutoIosDrawDistPreset(), 0, 3);
+  if (__builtin_expect(preset <= 0 || g_in_octree_vis <= 0, 0)) {
+    __imp__sub_8267A970(ctx, base);
+    return;
+  }
+
+  const uint32_t obj_va = ctx.r3.u32;
+  const double orig_dist_sq = ctx.f1.f64;
+  if (__builtin_expect(obj_va < 0x10000u || obj_va >= 0xE0000000u ||
+                       !std::isfinite(orig_dist_sq) || orig_dist_sq <= 324.0, 0)) {
+    __imp__sub_8267A970(ctx, base);
+    return;
+  }
+
+  const uint32_t flags0 = LoadBEU32(base + obj_va + 0u);
+  const uint32_t flags1 = LoadBEU32(base + obj_va + 4u);
+  // Only touch real renderable 3D meshes (flags0 & 0x00400002); NEVER cull lights, triggers, sky, or terrain!
+  if (__builtin_expect((flags1 & 0x10000000u) != 0u || (flags0 & 0x00400002u) == 0u, 0)) {
+    __imp__sub_8267A970(ctx, base);
+    return;
+  }
+
+  // Compute squared 3D bounding diagonal (meters^2) directly without sqrt() on hot path
+  float diag_sq = 10000.0f;
+  const uint32_t bv_va = LoadBEU32(base + obj_va + 24u);
+  if (__builtin_expect(bv_va >= 0x10000u && bv_va < 0xE0000000u && (bv_va & 3u) == 0u, 1)) {
+    const int32_t bv_type = static_cast<int32_t>(LoadBEU32(base + bv_va + 20u));
+    if (bv_type == -1 || bv_type == -2) {
+      const float rad = LoadBEF32(base + bv_va + 12u);
+      if (std::isfinite(rad) && rad > 0.0f && rad < 10000.0f) {
+        diag_sq = rad * rad * 4.0f;
+      }
+    } else {
+      const uint32_t off = (flags0 & 0x80000u) ? 48u : 0u;
+      const float dx = LoadBEF32(base + bv_va + off + 12u) - LoadBEF32(base + bv_va + off + 0u);
+      const float dy = LoadBEF32(base + bv_va + off + 16u) - LoadBEF32(base + bv_va + off + 4u);
+      const float dz = LoadBEF32(base + bv_va + off + 20u) - LoadBEF32(base + bv_va + off + 8u);
+      const float d2 = dx * dx + dy * dy + dz * dz;
+      if (std::isfinite(d2) && d2 > 0.0f && d2 < 1e8f) {
+        diag_sq = d2;
+      }
+    }
+  }
+
+  auto& tel = g_dd_tel;
+  ++tel.calls;
+  if (diag_sq >= 784.0f) {  // >= 28m: large buildings, mountains, terrain -> 100% vanilla untouched
+    ++tel.bv_big;
+    __imp__sub_8267A970(ctx, base);
+    ++tel.kept;
+    MaybeFlushDrawDistTelemetry(tel, base, preset);
+    return;
+  }
+
+  const bool is_small = (diag_sq < 36.0f);   // < 6m
+  const bool is_med = (!is_small && diag_sq < 484.0f);  // 6m .. 22m
+  if (is_small) ++tel.bv_small;
+  else if (is_med) ++tel.bv_med;
+  else ++tel.bv_big;
+
+  const auto& P = kDrawDistPresets[preset];
+  const uint32_t out_cull_va = ctx.r5.u32;
+  const uint32_t sp_va = ctx.r1.u32;
+  const bool valid_out_cull = (out_cull_va >= sp_va && out_cull_va <= sp_va + 512u && (out_cull_va & 3u) == 0u);
+  const uint8_t screen_px = base[obj_va + 16u];
+
+  // Fast Early-Out BEFORE invoking guest sub_8267A970: saves both GPU draw calls AND guest CPU!
+  if ((is_small || is_med) && valid_out_cull) {
+    const float px_lo = is_small ? P.small_px_lo : P.med_px_lo;
+    const double min_d2 = is_small ? double(P.small_min_d2) : double(P.med_min_d2);
+    if (orig_dist_sq > min_d2 && float(screen_px) <= px_lo) {
+      StoreBEU32(base + out_cull_va, 1u);
+      StoreBEF32(base + obj_va + 40u, 0.0f);
+      StoreBEF32(base + obj_va + 36u, 0.0f);
+      ctx.r3.u64 = 0;
+      ++tel.early_cull;
+      MaybeFlushDrawDistTelemetry(tel, base, preset);
+      return;
+    }
+  }
+
+  // Stage 1: Smoothly scale eff_dist_sq for small & medium meshes beyond 18m (sqrt only in 14m..28m band)
+  if (P.dist_mult_sq > 1.01f) {
+    const float dist_ramp = std::clamp(float((orig_dist_sq - 324.0) * (1.0 / 900.0)), 0.0f, 1.0f);  // 18m -> 35m
+    const float size_ramp = (diag_sq <= 196.0f)
+        ? 1.0f
+        : std::clamp((28.0f - std::sqrt(diag_sq)) * (1.0f / 14.0f), 0.0f, 1.0f);
+    const float eff_mult = 1.0f + (P.dist_mult_sq - 1.0f) * dist_ramp * size_ramp;
+    ctx.f1.f64 = orig_dist_sq * double(eff_mult);
+  }
+
+  // Call the original engine distance/LOD/fade evaluator
+  __imp__sub_8267A970(ctx, base);
+
+  // Stage 2: Smooth screen-size alpha fade for distant small & medium 3D meshes (zero popping!)
+  const bool already_culled = valid_out_cull && (LoadBEU32(base + out_cull_va) != 0u);
+  const float cur_fade = LoadBEF32(base + obj_va + 40u);
+
+  if (already_culled || !std::isfinite(cur_fade) || cur_fade <= 0.0156863f) {
+    ++tel.orig_cull;
+  } else if (is_small || is_med) {
+    const float px_lo = is_small ? P.small_px_lo : P.med_px_lo;
+    const float px_hi = is_small ? P.small_px_hi : P.med_px_hi;
+    const double min_d2 = is_small ? double(P.small_min_d2) : double(P.med_min_d2);
+
+    if (orig_dist_sq > min_d2 && float(screen_px) < px_hi) {
+      const float t = (float(screen_px) - px_lo) / std::max(1.0f, px_hi - px_lo);
+      const float nf = cur_fade * std::clamp(t, 0.0f, 1.0f);
+      StoreBEF32(base + obj_va + 40u, nf);
+      if (nf <= 0.0156863f) {
+        if (valid_out_cull) StoreBEU32(base + out_cull_va, 1u);
+        ++tel.extra_cull;
+      } else {
+        ++tel.soft_fade;
+      }
+    } else {
+      ++tel.kept;
+      if ((tel.sample_cnt & 15u) == 0u) {
+        tel.kept_px_sum += screen_px;
+        tel.kept_d_sum += std::sqrt(orig_dist_sq);
+        ++tel.kept_sm_cnt;
+      }
+    }
+  } else {
+    ++tel.kept;
+  }
+
+  MaybeFlushDrawDistTelemetry(tel, base, preset);
 }
 
 #endif  // __APPLE__ && TARGET_OS_IPHONE
@@ -6798,7 +7169,7 @@ def hook_ios_math_hooks(pc: Path, sdk: Path) -> bool:
         print('[PATCH][MATH][SKIP] app/generated/default missing', flush=True)
         return False
 
-    required_syms = ('sub_8254EF68', 'sub_825E2838', 'sub_825E24C0', 'sub_825E2298', 'sub_825E1EF0')
+    required_syms = ('sub_8254EF68', 'sub_825E2838', 'sub_825E24C0', 'sub_825E26B0', 'sub_825E2298', 'sub_825E1EF0', 'sub_8267A970')
     found_syms: set[str] = set()
     for f in sorted(gen_default.glob('*_recomp.*.cpp')):
         txt = f.read_text(encoding='utf-8', errors='replace')
@@ -6812,7 +7183,7 @@ def hook_ios_math_hooks(pc: Path, sdk: Path) -> bool:
         print(f'[PATCH][MATH][SKIP] Missing expected guest symbols in default.xex: {missing}', flush=True)
         return False
 
-    hooked_targets = ('sub_8254EF68', 'sub_825E2838', 'sub_825E2298')
+    hooked_targets = ('sub_8254EF68', 'sub_825E2838', 'sub_825E24C0', 'sub_825E26B0', 'sub_825E2298', 'sub_8267A970')
     for src in iter_source_files(pc / 'app/src'):
         if src.name == 'ios_math_hooks.cpp':
             continue
@@ -6837,7 +7208,7 @@ def hook_ios_math_hooks(pc: Path, sdk: Path) -> bool:
         )
 
     patch_file(cmakelists, transform, tag='IOS_MATH_HOOKS_V1', is_cmake=True)
-    print('[PATCH][MATH][OK] Installed ARM64 NEON ios_math_hooks.cpp (sub_8254EF68, sub_825E2838, sub_825E2298)', flush=True)
+    print('[PATCH][MATH][OK] Installed ARM64 NEON + DrawDistance ios_math_hooks.cpp (sub_8254EF68, sub_825E2838, sub_825E24C0, sub_825E26B0, sub_825E2298, sub_8267A970)', flush=True)
     return True
 
 
@@ -7049,7 +7420,7 @@ def _post_codegen_direct_calls(pc: Path, sdk: Path, gen_dir: Path, recomp_files:
     so Apple Clang + Full LTO can inline past Darwin's weak musttail thunk."""
     addr_re = re.compile(r'(?<![0-9A-Fa-f])(8[28][0-9A-Fa-f]{6})(?![0-9A-Fa-f])')
     imp_re = re.compile(r'__imp__sub_[0-9A-Fa-f]{8}')
-    hooked: set[str] = {'sub_8254EF68', 'sub_825E2838', 'sub_825E2298'}
+    hooked: set[str] = {'sub_8254EF68', 'sub_825E2838', 'sub_825E24C0', 'sub_825E26B0', 'sub_825E2298', 'sub_8267A970'}
 
     scan_roots = [
         pc / 'app/src',
@@ -8736,7 +9107,7 @@ def apply_post_codegen_cpu_opts(pc: Path, sdk: Path, image_dir: Path | None = No
 
 
 def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
-    print('[PATCH] Applying iOS + Apple A19 patches (v23.16 FAST-FP16+DIRECT1X A19-CPU-FULL: PERM-FZ-DN + 64B-HEAP-BITMAP + 16MB-PHYS-POOL + NEON-MATH-HOOKS + INDIRECT-CACHE + CASE-SAVES + 1X-MSAA + SWIPE-1TO1 + IOS27-SAFE + SPIRV-MAXREG-CONST + DEAD-DRAW-CULL + FAST-FP16)...', flush=True)
+    print('[PATCH] Applying iOS + Apple A19 patches (v23.19 FINAL: KONOHA-DRAW-DIST + COMBAT-SAFE-30HZ + MIDPASS-KICK + LOSSLESS-AFBC + MTLHEAP + EARLYZ + RR-SH + A19-CPU-FULL)...', flush=True)
     patch_all_mach_vm(pc, sdk)
     patch_sdl_uikit_window(pc, sdk)
     patch_ios_prohibited_posix(pc)
@@ -8771,6 +9142,7 @@ def apply_ios_patches(root: Path, pc: Path, sdk: Path, plume: Path) -> dict:
     hook_ios_metal_backend(root, pc)
     patch_ios_menu_polish(pc)
     patch_ios_skip_sentry_and_clean_advanced(pc)
+    patch_ios_live_fps_tick(pc)
     patch_ios_native_settings(pc)
     math_hooks = hook_ios_math_hooks(pc, sdk)
     return {'perf_counters_stubbed': perf_stubbed, 'math_hooks_installed': math_hooks}

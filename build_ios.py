@@ -477,7 +477,7 @@ def run_re_draw_distance_dump(jobs: int):
         return res
 
     # --- SECTION 3: Octree / Visibility Cluster Map (0x825DF000..0x825E6000) ---
-    seeds = ['sub_825E1EF0', 'sub_825E2298', 'sub_825E24C0', 'sub_825E2838']
+    seeds = ['sub_825E1EF0', 'sub_825E2298', 'sub_825E24C0', 'sub_825E26B0', 'sub_825E2838', 'sub_8267A970']
     out.append('\n==================== 2. OCTREE CALL GRAPH & VTABLE XREFS ====================')
     for sd in seeds:
         c_up = callers.get(sd, [])

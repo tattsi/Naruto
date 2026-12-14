@@ -52,6 +52,10 @@ static void apply_toggles_file(const char *toggles_path) {
             setenv("NARUTO_IOS_FPS_HUD", val, 1);
         } else if (strcmp(key, "WIDE") == 0 && val[0]) {
             setenv("NARUTO_IOS_WIDE", val, 1);
+        } else if ((strcmp(key, "DRAW_DIST") == 0 || strcmp(key, "NARUTO_IOS_DRAW_DIST") == 0) && val[0]) {
+            setenv("NARUTO_IOS_DRAW_DIST", val, 1);
+        } else if ((strcmp(key, "FPS_CAP") == 0 || strcmp(key, "NARUTO_IOS_FPS_CAP") == 0) && val[0]) {
+            setenv("NARUTO_IOS_FPS_CAP", val, 1);
         }
     }
     fclose(f);
@@ -117,7 +121,7 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
         FILE *tmpl = fopen(env_path, "w");
         if (tmpl) {
             fputs(
-                "# Optional low-level overrides for Naruto Rise iOS (A19 v23.18 MIDPASS-KICK+LOSSLESS-AFBC+MTLHEAP+EARLYZ+RR-SH)\n"
+                "# Optional low-level overrides for Naruto Rise iOS (A19 v23.19 DRAW-DIST+30HZ-LOCK+MIDPASS-KICK+LOSSLESS-AFBC)\n"
                 "# Resolution, MSAA, MetalFX and Wide are controlled directly inside the game's DISPLAY / QUALITY menus.\n"
                 "# Remove '#' from any line and relaunch in LiveContainer (no IPA rebuild needed):\n"
                 "# NARUTO_IOS_BACKEND=vulkan      # uncomment to fall back to MoltenVK/Vulkan (default: metal)\n"
@@ -145,6 +149,8 @@ static void apply_ios_env_file(const char *env_path, const char *pipe_cache, con
                 "# NARUTO_IOS_SHADOW_HALFRATE=0   # v20 Legacy global 30Hz shadows OFF by default\n"
                 "# NARUTO_IOS_AUX_RT_SCALE=1      # v23.18 bloom/blur pyramid RT scaling, 720p/UI untouched (default: 1)\n"
                 "# NARUTO_IOS_AUX_SCALE=0.5       # v23.18 bloom pyramid scale factor (0.5..1.0, default: 0.5)\n"
+                "# NARUTO_IOS_DRAW_DIST=2         # v23.19 Konoha octree Draw Distance: 0=Ultra(100%), 1=High(80%), 2=Med(65%), 3=Low(50%)\n"
+                "# NARUTO_IOS_FPS_CAP=60          # v23.19 Live GPU frame rate lock: 60 (default) or 30 (cool mode, -50% GPU)\n"
                 "# NARUTO_IOS_DISTANT_LOD=1       # v23.18 adaptive mipmap LOD floor on large world textures under load (0=off)\n"
                 "# NARUTO_IOS_MIDPASS_KICK=1100   # v23.18 1x-MSAA mid-scene Konoha CB kick threshold (0=off, default: 1100)\n"
                 "# NARUTO_IOS_RESIDENCY_SET=1     # v23.12 Hybrid ResidencySet (static=rset, shadow/resolved=useResource; 0=full)\n"
@@ -462,7 +468,7 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         setvbuf(stdout, NULL, _IOFBF, 16384);
         setvbuf(stderr, NULL, _IOLBF, 0);
-        fprintf(stderr, "[ios_bootstrap] v23.18-MIDPASS-KICK+LOSSLESS-AFBC+MTLHEAP+EARLYZ+RR-SH lock60Hz=1(minDur14.5ms) mpKick=1100 auxScale=0.5 dLod=1 lossless=1 rtHeap=48MB shRR=1 earlyZ=1 batchRset=1 swapRes=multi fsSwap=1 preKick=1 trim16=1 msaaCap=1x shScale=0.5x bias24=1 af=4x swipe=CADL-xCloud ios27Safe=1 fp16=fast-color cpuFull=1 permFZ=1 heapBmp=1 physPool=1 mathHooks=1 roConst=1 cgFlavor=1 noStrictAlias=1 audio=48k/1024f\n");
+        fprintf(stderr, "[ios_bootstrap] v23.19-DRAW-DIST+30HZ-LOCK+MIDPASS-KICK+LOSSLESS-AFBC dd=Med(live) fpsCap=60(live30) lock60Hz=1 mpKick=1100 auxScale=0.5 dLod=1 lossless=1 rtHeap=48MB shRR=1 earlyZ=1 batchRset=1 swapRes=multi fsSwap=1 preKick=1 trim16=1 msaaCap=1x shScale=0.5x bias24=1 af=4x swipe=CADL-xCloud ios27Safe=1 fp16=fast-color cpuFull=1 permFZ=1 heapBmp=1 physPool=1 mathHooks=1 roConst=1 cgFlavor=1 noStrictAlias=1 audio=48k/1024f\n");
     }
 #if defined(NARUTO_IOS_PGO_GENERATE)
     {
