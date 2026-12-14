@@ -3837,9 +3837,9 @@ struct Backend::State {
       archive_save_queue = dispatch_queue_create("local.narutorise.metal.archive", attr);
     }
     if (auto* rt = rex::Runtime::instance(); rt && !rt->cache_root().empty()) {
-      archive_path = rt->cache_root() / "native-metal-pipelines-v25_0.metallib";
+      archive_path = rt->cache_root() / "native-metal-pipelines-v25_1.metallib";
     } else if (const char* home = std::getenv("HOME"); home && home[0]) {
-      archive_path = std::filesystem::path(home) / "Documents/user/cache/native-metal-pipelines-v25_0.metallib";
+      archive_path = std::filesystem::path(home) / "Documents/user/cache/native-metal-pipelines-v25_1.metallib";
     }
     MTLBinaryArchiveDescriptor* desc = [MTLBinaryArchiveDescriptor new];
     if (!archive_path.empty() && std::filesystem::exists(archive_path)) {
@@ -4881,7 +4881,7 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
 #else
     constexpr int kPgoGenActive = 0;
 #endif
-    std::fprintf(stderr, "[ios_metal] Native Metal 3 v25.0 FINAL-MAX-A19 (VS-INST+ASYNC-ENC+STAGE-EXACT+OPAQUE-EZ+64B-CONST) READY on %s (msaa=%u(cap=%u), fpsCap=%d, shScale=%.2f, auxScale=%.2f, dLod=%d, lossless=%d, rtHeap=%d, rset=%d, swapRes=%d, kick=%u/mp%u, lock60=%d, maxAf=%.0f, pgoGen=%d)\n",
+    std::fprintf(stderr, "[ios_metal] Native Metal 3 v25.1 SHADER-MAX-A19 (VS-INST+ASYNC-ENC+STAGE-EXACT+OPAQUE-EZ+64B-CONST) READY on %s (msaa=%u(cap=%u), fpsCap=%d, shScale=%.2f, auxScale=%.2f, dLod=%d, lossless=%d, rtHeap=%d, rset=%d, swapRes=%d, kick=%u/mp%u, lock60=%d, maxAf=%.0f, pgoGen=%d)\n",
                  dev_name.c_str(), state_->render_mode.msaa_samples, state_->eff_msaa_cap,
                  naruto_ios_get_fps_cap_mode(), state_->shadow_rt_scale,
                  state_->use_aux_rt_scale ? state_->aux_rt_scale : 1.0f,

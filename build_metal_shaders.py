@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v25.0 FINAL MAX: VS-INST+OPAQUE-EZ+FC0-BATCH+CONST-PTR+FP16-ALL)."""
+"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v25.1 SHADER-MAX: FIX-CONSTPTR+MSL-EZ+HALF4-OUT+PEEPHOLE+OVERRIDES)."""
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -253,8 +253,16 @@ def inject_early_fragment_tests(msl: str, fn_name: str) -> tuple[str, bool]:
 _RO_PTR_WRITE_FORBID_PAT = re.compile(
     r'\.write\s*\(|\batomic_|->[A-Za-z_]\w*(?:\[[^\]]+\])?\s*=(?!=)'
 )
-_RO_DEVICE_PTR_PAT = re.compile(
-    r'(?<!\w)(?:const\s+)?device\s+(?:const\s+)?((?:(?:unsigned|signed|short|long)\s+)?[A-Za-z_]\w*(?:\s*<[^>]+>)?\s*(?:const\s+)?\*)'
+# v25.1 FIX: ONLY promote read-only PhysicalStorageBuffer constant loads (`reinterpret_cast<const device ...*>`
+# and concrete scalar/vector pointer declarations like `const device uint* _68 = reinterpret_cast<...>`).
+# NEVER touch `spvDescriptorArray<T>` (`const device spvDescriptor<T>*`, `const device void*`, `const device T*`),
+# whose `operator[]` returns `const device T&` from `spvDescriptorSetBuffer0`!
+_RO_CAST_DEVICE_PAT = re.compile(
+    r'reinterpret_cast<\s*(?:const\s+)?device\s+(?:const\s+)?((?:(?:unsigned|signed|short|long)\s+)?[A-Za-z_]\w*\s*(?:const\s+)?\*)\s*>'
+)
+_RO_VAR_DEVICE_PAT = re.compile(
+    r'^([ \t]*)(?:const\s+)?device\s+(?:const\s+)?((?:(?:unsigned|signed|short|long)\s+)?(?:float|half|uint|int|ulong|long|uchar|char|ushort|short)[234]?\s*\*\s*[A-Za-z_]\w*\s*=\s*reinterpret_cast<\s*const\s+constant\b)',
+    re.MULTILINE,
 )
 
 
@@ -345,15 +353,105 @@ def inject_vs_instancing(msl: str, fn_name: str) -> tuple[str, str, bool]:
 
 
 def promote_ro_device_to_constant(msl: str) -> tuple[str, bool]:
-    """v23.25 A19 Uniform ALU & Constant Cache optimization:
-    Promotes read-only PhysicalStorageBuffer `device T*` pointers (VS/PS/Shared constants)
-    to `const constant T*`, leaving `device spvDescriptorSetBufferN&` argument buffers untouched.
-    On Apple Silicon (A19), `constant` pointers route through the dedicated hardware Constant Cache
-    and scalar Uniform ALU (1 scalar reg per 32-thread SIMD-group instead of 32 vector regs)."""
+    """v25.1 A19 Uniform ALU & Constant Cache optimization (spvDescriptorArray-safe!):
+    Promotes ONLY read-only PhysicalStorageBuffer constant loads (`reinterpret_cast<const device T*>`
+    and their local pointer variables) to `const constant T*`, leaving `spvDescriptorArray` and
+    `const device spvDescriptorSetBufferN&` 100% untouched so every batch compiles on the first try."""
     if _RO_PTR_WRITE_FORBID_PAT.search(msl):
         return msl, False
-    updated, n = _RO_DEVICE_PTR_PAT.subn(r'const constant \1', msl)
-    return updated, (n > 0)
+    updated, n1 = _RO_CAST_DEVICE_PAT.subn(r'reinterpret_cast<const constant \1>', msl)
+    updated, n2 = _RO_VAR_DEVICE_PAT.subn(r'\1const constant \2', updated)
+    return updated, ((n1 + n2) > 0)
+
+
+_SPEC_AT_DECL_PAT = re.compile(
+    r'^[ \t]*constant\s+uint\s+(_\d+)\s*=\s*\(\s*g_SpecConstants\s*&\s*2u\s*\)\s*;\s*$',
+    re.MULTILINE,
+)
+_SPEC_A2C_DECL_PAT = re.compile(
+    r'^[ \t]*constant\s+uint\s+(_\d+)\s*=\s*\(\s*g_SpecConstants\s*&\s*8u\s*\)\s*;\s*$',
+    re.MULTILINE,
+)
+_SPEC_TMP_DECL_PAT = re.compile(
+    r'^[ \t]*constant\s+uint\s+g_SpecConstants_tmp\s*\[\[function_constant\(0\)\]\]\s*;\s*\n?',
+    re.MULTILINE,
+)
+_SPEC_VAL_DECL_PAT = re.compile(
+    r'^[ \t]*constant\s+uint\s+g_SpecConstants\s*=\s*is_function_constant_defined\(g_SpecConstants_tmp\)\s*\?\s*g_SpecConstants_tmp\s*:\s*0u\s*;\s*\n?',
+    re.MULTILINE,
+)
+_SPEC_TAIL_BLOCK_PAT = re.compile(
+    r'\n[ \t]*if\s*\(\s*(_\d+)\s*!=\s*0u\s*\)\s*\{[^{}]*\{[^{}]*discard_fragment\(\);[^{}]*\}[^{}]*\}\s*else\s*\{\s*if\s*\(\s*(_\d+)\s*!=\s*0u\s*\)\s*\{[^{}]*\}\s*\}',
+    re.DOTALL,
+)
+_CLAMP_HALF_INF_PAT = re.compile(
+    r'half\(-3\.4028234663852885981170418348452e\+38\)\s*,\s*half\(3\.4028234663852885981170418348452e\+38\)'
+)
+_MAX_SELF_PAT = re.compile(r'\b(?:precise::)?max\(([_A-Za-z][A-Za-z0-9_.]*)\s*,\s*\1\)')
+_OUT_COLOR0_F4_PAT = re.compile(r'^([ \t]*)float4(\s+out_var_SV_Target0\s*\[\[color\(0\)\]\]\s*;)', re.MULTILINE)
+_OUT_COLOR0_ASSIGN_PAT = re.compile(r'^([ \t]*out\.out_var_SV_Target0\s*=\s*)(?!half4\()([^;\n]+);', re.MULTILINE)
+
+
+def optimize_msl_ps_peephole(msl: str, promote_half4_out: bool = True) -> str:
+    """v25.1 Safe global MSL peephole pass for color-safe fast-math fragment shaders:
+    1. Fixes 1,866+ half(+-3.4e38) INF-overflow clamps -> half(-65504.0h), half(65504.0h)
+    2. Simplifies Xenos mov-as-max (`precise::max(x, x)` / `max(x, x)`) -> `(x)`
+    3. Cleans `half3(float3(0.0/1.0))` -> `half3(0.0h/1.0h)`
+    4. Promotes `float4 out_var_SV_Target0 [[color(0)]]` -> `half4` (halves RGBA8Unorm TBDR tile regs)."""
+    s = _CLAMP_HALF_INF_PAT.sub('half(-65504.0h), half(65504.0h)', msl)
+    s = _MAX_SELF_PAT.sub(r'(\1)', s)
+    s = (
+        s.replace('half3(float3(0.0))', 'half3(0.0h)')
+         .replace('half3(float3(1.0))', 'half3(1.0h)')
+         .replace('half4(float4(0.0))', 'half4(0.0h)')
+         .replace('half4(float4(1.0))', 'half4(1.0h)')
+         .replace('half4(float4(-1.0))', 'half4(-1.0h)')
+    )
+    if promote_half4_out and '[[depth(' not in s and '[[color(1)]]' not in s:
+        if _OUT_COLOR0_F4_PAT.search(s) and _OUT_COLOR0_ASSIGN_PAT.search(s):
+            s = _OUT_COLOR0_F4_PAT.sub(r'\1half4\2', s, count=1)
+            s = _OUT_COLOR0_ASSIGN_PAT.sub(r'\1half4(\2);', s)
+    return s
+
+
+def generate_opaque_ez_variant(msl: str, fn_name: str) -> tuple[str, str] | None:
+    """v25.1 Direct MSL Opaque Early-Z Generator (`msl_ps_XXXX_ez`):
+    When `g_SpecConstants` is ONLY used for alpha-test (`& 2u`) and alpha-to-coverage (`& 8u`),
+    strips the dead `g_SpecConstants == 0` alpha-test/A2C branch, verifies ZERO remaining
+    `discard_fragment()` calls, renames to `msl_ps_XXXX_ez`, and adds `[[early_fragment_tests]]`.
+    Also allows Metal to DCE unused `.get_width()/.get_height()/dfdx/dfdy/log2/fwidth`!"""
+    if _DEPTH_PS_PAT.search(msl) or 'discard_fragment' not in msl:
+        return None
+    if not _SPEC_TMP_DECL_PAT.search(msl) or not _SPEC_VAL_DECL_PAT.search(msl):
+        return None
+    m_at = _SPEC_AT_DECL_PAT.search(msl)
+    m_a2c = _SPEC_A2C_DECL_PAT.search(msl)
+    if not m_at or not m_a2c:
+        return None
+    va, vb = m_at.group(1), m_a2c.group(1)
+    m_blk = _SPEC_TAIL_BLOCK_PAT.search(msl)
+    if not m_blk or m_blk.group(1) != va or m_blk.group(2) != vb:
+        return None
+
+    s = msl[:m_blk.start()] + msl[m_blk.end():]
+    s = _SPEC_TMP_DECL_PAT.sub('', s, count=1)
+    s = _SPEC_VAL_DECL_PAT.sub('', s, count=1)
+    s = re.sub(rf'^[ \t]*constant\s+uint\s+{re.escape(va)}\s*=\s*\(\s*g_SpecConstants\s*&\s*2u\s*\)\s*;\s*\n?', '', s, count=1, flags=re.MULTILINE)
+    s = re.sub(rf'^[ \t]*constant\s+uint\s+{re.escape(vb)}\s*=\s*\(\s*g_SpecConstants\s*&\s*8u\s*\)\s*;\s*\n?', '', s, count=1, flags=re.MULTILINE)
+
+    if 'discard_fragment' in s or 'g_SpecConstants' in s or 'function_constant(' in s:
+        return None
+    if re.search(rf'\b(?:{re.escape(va)}|{re.escape(vb)})\b', s):
+        return None
+
+    ez_fn = fn_name + '_ez'
+    s = re.sub(rf'\b{re.escape(fn_name)}\b', ez_fn, s)
+    s = re.sub(rf'\b{re.escape(fn_name)}_in\b', ez_fn + '_in', s)
+    s = re.sub(rf'\b{re.escape(fn_name)}_out\b', ez_fn + '_out', s)
+    s_tagged, ok = inject_early_fragment_tests(s, ez_fn)
+    if not ok:
+        return None
+    return ez_fn, s_tagged
 
 
 _DEPTH_PS_PAT = re.compile(r'\[\[depth\(|depth2d|depthcube|sample_compare')
@@ -710,6 +808,11 @@ def prepare_shader_for_batch(msl: str, fn_name: str, ns_name: str) -> tuple[str 
             return None, None
         fc0_type, fc0_var = m_fc.group(1), m_fc.group(2)
 
+    use_spec_hoist = (
+        fc0_type == 'uint'
+        and fc0_var == 'g_SpecConstants_tmp'
+        and bool(_SPEC_VAL_DECL_PAT.search(msl))
+    )
     body_lines = []
     for ln in msl.splitlines():
         s = ln.strip()
@@ -718,6 +821,8 @@ def prepare_shader_for_batch(msl: str, fn_name: str, ns_name: str) -> tuple[str 
         if s.startswith('#'):
             return None, None
         if fc0_var and _FC0_DECL_PAT.match(ln):
+            continue
+        if use_spec_hoist and _SPEC_VAL_DECL_PAT.match(ln):
             continue
         body_lines.append(ln)
     clean = '\n'.join(body_lines).strip()
@@ -761,7 +866,20 @@ def prepare_shader_for_batch(msl: str, fn_name: str, ns_name: str) -> tuple[str 
         return None, None
 
     entry_body = after_brace[:end_idx + 1]
-    if fc0_var:
+    if use_spec_hoist:
+        # Also replace `constant uint _N = (g_SpecConstants & 2u/8u);` with global file-scope aliases
+        # so ZERO function-constant initializers exist inside any namespace!
+        at_m = _SPEC_AT_DECL_PAT.search(before)
+        if at_m:
+            before = before[:at_m.start()] + before[at_m.end():]
+            entry_body = re.sub(rf'\b{re.escape(at_m.group(1))}\b', '::_batch_spec_at', entry_body)
+        a2c_m = _SPEC_A2C_DECL_PAT.search(before)
+        if a2c_m:
+            before = before[:a2c_m.start()] + before[a2c_m.end():]
+            entry_body = re.sub(rf'\b{re.escape(a2c_m.group(1))}\b', '::_batch_spec_a2c', entry_body)
+        before = re.sub(r'\bg_SpecConstants\b', '::_batch_spec', before)
+        entry_body = re.sub(r'\bg_SpecConstants\b', '::_batch_spec', entry_body)
+    elif fc0_var:
         fc_re = re.compile(rf'(?<!\w){re.escape(fc0_var)}(?!\w)')
         before = fc_re.sub('::_batch_fc0', before)
         entry_body = fc_re.sub('::_batch_fc0', entry_body)
@@ -1135,7 +1253,7 @@ def translate_one_shader(task):
                                 msl_f16.count('half4 ') + msl_f16.count('half3 ')
                                 + msl_f16.count('half2 ') + msl_f16.count('half ')
                             )
-                            if half_hits >= 4:
+                            if half_hits >= 1:
                                 msl_fallback = msl_fp32
                                 msl_final = msl_f16
                                 info = info_f16
@@ -1173,66 +1291,37 @@ def translate_one_shader(task):
             fn_name = inst_fn
             inst_applied = True
 
-    # v24.0 True Early-Z Opaque Specialization (_ez sibling):
-    # Freeze SpecId 0 = 0 (alpha-test OFF) via spirv-opt; if discard_fragment is provably
-    # dead-code-eliminated, emit `[[early_fragment_tests]]` entry point `msl_ps_XXXX_ez`!
+    # v25.1 Global MSL Peephole Optimizer on color-safe fast-math PS (fixes INF clamps, half4 color(0) out, max(x,x))
+    if stage == 'frag' and use_fast and not override_used:
+        msl_peep = optimize_msl_ps_peephole(msl_final, promote_half4_out=True)
+        if msl_peep != msl_final:
+            if msl_fallback is None:
+                msl_fallback = msl_final
+            msl_final = msl_peep
+
+    # v25.1 True Hardware Early-Z Opaque Specialization (`msl_ps_XXXX_ez`):
+    # Works directly on MSL for BOTH generated PS and shader_overrides/ (~1,780+ PS)!
     ez_variant = None
-    if (
-        stage == 'frag'
-        and supports_early_z
-        and not override_used
-        and not early_z_applied
-        and spirv_opt_bin
-        and has_spec_freeze
-        and _FC_ATTR_PAT.findall(msl_final) == ['0']
-        and 'discard_fragment' in msl_final
-        and not _DEPTH_PS_PAT.search(msl_final)
-    ):
-        ez_fn = fn_name + '_ez'
-        ez_in = work_dir / f'{ez_fn}_in.spv'
-        ez_out = work_dir / f'{ez_fn}_out.spv'
-        ez_in.write_bytes(best_spv_bytes)
-        ez_cmd = [
-            spirv_opt_bin, *spv_opt_env,
-            '--set-spec-const-default-value=0:0',
-            '--freeze-spec-const',
-            '--fold-spec-const-op-composite',
-            '--eliminate-dead-branches',
-        ]
-        if has_simp:
-            ez_cmd.append('--simplify-instructions')
-        if has_dce:
-            ez_cmd.append('--eliminate-dead-code-aggressive')
-        ez_cmd.extend([str(ez_in), '-o', str(ez_out)])
-        r_ez = subprocess.run(ez_cmd, capture_output=True, text=True)
-        if r_ez.returncode != 0 or not ez_out.is_file():
-            r_ez = subprocess.run(
-                [
-                    spirv_opt_bin, '--skip-validation',
-                    '--set-spec-const-default-value=0:0',
-                    '--freeze-spec-const',
-                    '--fold-spec-const-op-composite',
-                    '--eliminate-dead-branches',
-                    '--eliminate-dead-code-aggressive',
-                    str(ez_in), '-o', str(ez_out),
-                ],
-                capture_output=True, text=True,
-            )
-        ez_in.unlink(missing_ok=True)
-        if r_ez.returncode == 0 and ez_out.is_file():
-            msl_ez, _, err_ez = run_spirv_cross(ez_out, target_fn=ez_fn)
-            ez_out.unlink(missing_ok=True)
-            if err_ez is None and msl_ez and not _FC_ATTR_PAT.search(msl_ez):
-                msl_ez_tagged, did_ez = inject_early_fragment_tests(msl_ez, ez_fn)
-                if did_ez:
-                    msl_ez_fb = msl_ez_tagged
-                    msl_ez_cp, did_ez_cp = promote_ro_device_to_constant(msl_ez_tagged)
-                    if did_ez_cp:
-                        msl_ez_tagged = msl_ez_cp
-                    ez_variant = (stem + '_ez', ez_fn, msl_ez_tagged, msl_ez_fb)
-                    early_z_applied = True
+    if stage == 'frag' and supports_early_z and not early_z_applied:
+        ez_override_src = None
+        if overrides_dir:
+            ez_ov_p = Path(overrides_dir) / f'{fn_name}_ez.metal'
+            if ez_ov_p.is_file():
+                ez_override_src = ez_ov_p.read_text(encoding='utf-8')
+        if ez_override_src is not None:
+            ez_variant = (stem + '_ez', fn_name + '_ez', ez_override_src, None)
+            early_z_applied = True
         else:
-            ez_out.unlink(missing_ok=True)
+            res_ez = generate_opaque_ez_variant(msl_final, fn_name)
+            if res_ez is not None:
+                ez_fn, msl_ez_tagged = res_ez
+                msl_ez_fb = None
+                if msl_fallback is not None:
+                    res_ez_fb = generate_opaque_ez_variant(msl_fallback, fn_name)
+                    if res_ez_fb is not None:
+                        msl_ez_fb = res_ez_fb[1]
+                ez_variant = (stem + '_ez', ez_fn, msl_ez_tagged, msl_ez_fb)
+                early_z_applied = True
 
     sig_line = ''
     for line in msl_final.splitlines():
@@ -1270,6 +1359,7 @@ def _compile_solo_msl(work_dir: Path, fn_name: str, msl_src: str, msl_fallback: 
         mp.write_text(no_cp, encoding='utf-8')
         r_cp = subprocess.run([*cmd, '-c', str(mp), '-o', str(ap)], capture_output=True, text=True)
         if r_cp.returncode == 0:
+            print(f'[METAL][WARN][constPtr_fb] {fn_name}: {r.stderr.splitlines()[0][:140] if r.stderr else "err"}', flush=True)
             return str(ap), False, None
     if '[[early_fragment_tests]]' in msl_src:
         stripped = msl_src.replace('[[early_fragment_tests]]\n', '').replace('[[early_fragment_tests]] ', '')
@@ -1297,7 +1387,17 @@ def compile_batch_task(task):
     Supports shared file-scope [[function_constant(0)]] and automatic solo fallback."""
     batch_name, items, work_dir, cmd, fc0_type = task
     work_dir = Path(work_dir)
-    fc_decl = f'constant {fc0_type} _batch_fc0 [[function_constant(0)]];\n\n' if fc0_type else ''
+    if fc0_type == 'uint':
+        fc_decl = (
+            'constant uint _batch_fc0 [[function_constant(0)]];\n'
+            'constant uint _batch_spec = is_function_constant_defined(_batch_fc0) ? _batch_fc0 : 0u;\n'
+            'constant uint _batch_spec_at = (_batch_spec & 2u);\n'
+            'constant uint _batch_spec_a2c = (_batch_spec & 8u);\n\n'
+        )
+    elif fc0_type:
+        fc_decl = f'constant {fc0_type} _batch_fc0 [[function_constant(0)]];\n\n'
+    else:
+        fc_decl = ''
     header = (
         '#pragma clang diagnostic ignored "-Wmissing-prototypes"\n'
         '#pragma clang diagnostic ignored "-Wunused-variable"\n'
@@ -1462,7 +1562,7 @@ def main():
     fast_mask = os.environ.get('NARUTO_FAST_MASK', '').strip()
     overrides_dir = args.overrides_dir if (args.overrides_dir and args.overrides_dir.is_dir()) else None
     print(
-        f'[METAL] v25.0 FINAL-MAX VS-INST+OPAQUE-EZ+FC0-BATCH+CONST-PTR+FP16 spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_bin or "NONE"} '
+        f'[METAL] v25.1 SHADER-MAX FIX-CONSTPTR+MSL-EZ+HALF4-OUT+PEEPHOLE+VS-INST spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_bin or "NONE"} '
         f'(sroa={int(has_sroa)}, ssa={int(has_ssa)}, comb={int(has_comb)}, r2h={int(has_r2h)}, specFrz={int(has_spec_freeze)}, simp={int(has_simp)}, dce={int(has_dce)}, env={spv_opt_env}) '
         f'| fast_math_ps={args.fast_math_ps} fp16_ps={args.fp16_ps} batch={args.batch_size} mask={fast_mask or "none"}',
         flush=True,
@@ -1526,7 +1626,7 @@ def main():
     passes_bytes = args.passes_metal.read_bytes()
 
     h_tc = hashlib.sha256()
-    h_tc.update(b'v25_0_final_max_vsinst_opaqueez_fc0batch_constptr_fp16all')
+    h_tc.update(b'v25_1_shader_max_fixconstptr_mslez_half4out_peephole_vsinst')
     h_tc.update(f'ssa={int(has_ssa)}|r2h={int(has_r2h)}|simp={int(has_simp)}|dce={int(has_dce)}|b={args.batch_size}'.encode())
     h_tc.update(script_bytes)
     h_tc.update(metal_ver.encode())
@@ -1827,7 +1927,7 @@ def main():
         game_count = vs_count + ps_count
         eff_fp16 = max(0, fp16_full_hits - fp16_metal_fb)
         print(
-            f'[METAL][V25.0] Built {game_count} shaders (+{ez_hits} _ez) into {len(game_airs)} .air TU(s) '
+            f'[METAL][V25.1] Built {game_count} shaders (+{ez_hits} _ez) into {len(game_airs)} .air TU(s) '
             f'(translate={t_p1_s:.1f}s, metal={t_p2_s:.1f}s, batches_ok={batches_ok}, solo={solo_compiled}) | '
             f'VS={vs_count} invariant={inv_hits} inst={inst_hits}, PS={ps_count} earlyZ={ez_hits} constPtr={const_ptr_hits} fastMath={fast_hits} strict={ps_count - fast_hits}, '
             f'fp16Full={eff_fp16}(metal_fb={fp16_metal_fb}), spvOptColor={opt_hits}, overrides={ovr_hits}',

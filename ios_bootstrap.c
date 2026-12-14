@@ -12,7 +12,7 @@
 extern void __llvm_profile_set_filename(const char *Name);
 #endif
 
-static const char *kCurrentMetalCache = "native-metal-pipelines-v25_0.metallib";
+static const char *kCurrentMetalCache = "native-metal-pipelines-v25_1.metallib";
 
 static void ensure_dir(const char *path) {
     mkdir(path, 0755);
@@ -316,7 +316,7 @@ static void naruto_ios_a19_bootstrap(void) {
     snprintf(toggles_path, sizeof(toggles_path), "%s/ios_toggles.cfg", user_dir);
     snprintf(env_path, sizeof(env_path), "%s/ios_env.txt", user_dir);
     snprintf(stdio_log, sizeof(stdio_log), "%s/ios_stdio.log", logs_dir);
-    snprintf(metal_stamp, sizeof(metal_stamp), "%s/.metal_a19_v25_0", cache_dir);
+    snprintf(metal_stamp, sizeof(metal_stamp), "%s/.metal_a19_v25_1", cache_dir);
 
     ensure_dir(docs);
     ensure_dir(game_dir);
@@ -333,7 +333,7 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         setvbuf(stdout, NULL, _IOFBF, 16384);
         setvbuf(stderr, NULL, _IOLBF, 0);
-        fprintf(stderr, "[ios_bootstrap] v25.0-FINAL-MAX-A19 Metal3 fpsCap=60(live30) mpKick=1100 auxScale=0.5 shScale=0.5 dLod=1 lossless=1 rtHeap=48MB msaaCap=1x af=4x permFZ=1 heapBmp=1 physPool=1 mathHooks=1 audio=48k/1024f\n");
+        fprintf(stderr, "[ios_bootstrap] v25.1-SHADER-MAX-A19 Metal3 fpsCap=60(live30) mpKick=1100 auxScale=0.5 shScale=0.5 dLod=1 lossless=1 rtHeap=48MB msaaCap=1x af=4x permFZ=1 heapBmp=1 physPool=1 mathHooks=1 audio=48k/1024f\n");
     }
 #if defined(NARUTO_IOS_PGO_GENERATE)
     {
@@ -352,7 +352,7 @@ static void naruto_ios_a19_bootstrap(void) {
         prune_metal_caches(cache_dir, 1);
         FILE *ms = fopen(metal_stamp, "w");
         if (ms) {
-            fputs("v25_0\n", ms);
+            fputs("v25_1\n", ms);
             fclose(ms);
         }
     }
