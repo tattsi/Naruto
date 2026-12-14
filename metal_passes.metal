@@ -31,30 +31,30 @@ fragment half4 naruto_clear_color_ps(constant float4& color [[buffer(0)]]) {
 
 struct PresentParams {
     float2 origin;
-    float2 extent;
-    float2 src_origin;
-    float2 src_extent;
+    float2 max_xy;
+    float2 uv_scale;
+    float2 uv_bias;
     uint bypass_gamma;
     uint _pad;
 };
 
-static inline half3 apply_gamma_ramp(half3 rgb, constant uint4* ramp) {
+static inline half3 apply_gamma_ramp(half3 rgb, constant half4* ramp) {
     uint3 idx = min(uint3(rint(saturate(rgb) * half(255.0h))), uint3(255u));
-    return half3(half(ramp[idx.x].x), half(ramp[idx.y].y), half(ramp[idx.z].z)) * half(1.0h / 1023.0h);
+    return half3(ramp[idx.x].x, ramp[idx.y].y, ramp[idx.z].z);
 }
 
 fragment half4 naruto_present_ps(
     FullscreenOut in [[stage_in]],
     texture2d<half> source [[texture(0)]],
-    constant uint4* ramp [[buffer(0)]],
+    constant half4* ramp [[buffer(0)]],
     constant PresentParams& p [[buffer(1)]])
 {
-    float2 rel = in.position.xy - p.origin;
-    if (rel.x < 0.0f || rel.y < 0.0f || rel.x >= p.extent.x || rel.y >= p.extent.y) {
+    float2 pos = in.position.xy;
+    if (pos.x < p.origin.x || pos.y < p.origin.y || pos.x >= p.max_xy.x || pos.y >= p.max_xy.y) {
         return half4(0.0h, 0.0h, 0.0h, 1.0h);
     }
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-    float2 uv = p.src_origin + (rel / p.extent) * p.src_extent;
+    float2 uv = fma(pos, p.uv_scale, p.uv_bias);
     half3 rgb = source.sample(s, uv).rgb;
     if (p.bypass_gamma == 0u) {
         rgb = apply_gamma_ramp(rgb, ramp);
@@ -65,7 +65,7 @@ fragment half4 naruto_present_ps(
 fragment half4 naruto_present_gamma_ps(
     FullscreenOut in [[stage_in]],
     texture2d<half> source [[texture(0)]],
-    constant uint4* ramp [[buffer(0)]])
+    constant half4* ramp [[buffer(0)]])
 {
     uint2 coord = uint2(in.position.xy);
     half3 rgb = apply_gamma_ramp(source.read(coord, 0).rgb, ramp);
@@ -77,12 +77,12 @@ fragment half4 naruto_present_blit_ps(
     texture2d<half> source [[texture(0)]],
     constant PresentParams& p [[buffer(1)]])
 {
-    float2 rel = in.position.xy - p.origin;
-    if (rel.x < 0.0f || rel.y < 0.0f || rel.x >= p.extent.x || rel.y >= p.extent.y) {
+    float2 pos = in.position.xy;
+    if (pos.x < p.origin.x || pos.y < p.origin.y || pos.x >= p.max_xy.x || pos.y >= p.max_xy.y) {
         return half4(0.0h, 0.0h, 0.0h, 1.0h);
     }
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-    float2 uv = p.src_origin + (rel / p.extent) * p.src_extent;
+    float2 uv = fma(pos, p.uv_scale, p.uv_bias);
     return half4(source.sample(s, uv).rgb, 1.0h);
 }
 
@@ -169,8 +169,4 @@ fragment half4 naruto_ui_ps(
     sampler smp [[sampler(0)]])
 {
     return tex.sample(smp, in.uv) * in.color;
-}
-
-fragment half4 naruto_diag_null_ps() {
-    return half4(0.5h, 0.5h, 0.5h, 1.0h);
 }

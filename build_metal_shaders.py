@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v23.17 FAST-FP16+EARLY-Z)."""
+"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v25.0 FINAL MAX: VS-INST+OPAQUE-EZ+FC0-BATCH+CONST-PTR+FP16-ALL)."""
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -12,6 +12,134 @@ import shutil
 import struct
 import subprocess
 import time
+import zipfile
+
+
+KONOHA_KNOWN_PS = (
+    'ps-00303895', 'ps-002FB46D', 'ps-00301499', 'ps-002DCFAD',
+    'ps-002C5939', 'ps-002C5601', 'ps-002C5E01', 'ps-002C5899',
+)
+
+
+def parse_dump_spec(spec: str) -> tuple[int, set[str]]:
+    """Parses --dump-shaders spec: 'top20', 'konoha', or comma-separated names like 'ps-00303895,ps-002FB46D'."""
+    top_n = 0
+    wanted: set[str] = set()
+    for raw in re.split(r'[\s,;]+', (spec or '').strip()):
+        tok = raw.strip()
+        if not tok:
+            continue
+        low = tok.lower()
+        m_top = re.fullmatch(r'top(\d+)', low)
+        if m_top:
+            top_n = max(top_n, min(200, int(m_top.group(1))))
+        elif low == 'konoha':
+            top_n = max(top_n, 15)
+            for k in KONOHA_KNOWN_PS:
+                wanted.add(k.lower())
+        else:
+            # Strip optional "+specN" or ".metal" / "msl_" prefix so user can paste straight from SHADER_AUDIT
+            base = tok.split('+', 1)[0]
+            if base.lower().endswith('.metal'):
+                base = base[:-6]
+            if base.lower().endswith('_ez'):
+                base = base[:-3]
+            if base.lower().startswith('msl_'):
+                base = base[4:]
+            wanted.add(base.lower().replace('_', '-'))
+            wanted.add(base.lower())
+    return top_n, wanted
+
+
+def stem_matches_wanted(stem: str, fn_name: str, wanted: set[str]) -> bool:
+    if not wanted:
+        return False
+    sl = stem.lower()
+    fl = fn_name.lower()
+    return (
+        sl in wanted
+        or sl.replace('_', '-') in wanted
+        or fl in wanted
+        or (fl[4:] if fl.startswith('msl_') else fl) in wanted
+    )
+
+
+def save_spv_backup(spv_files: list[Path], store_dir: Path | None):
+    if not store_dir or not spv_files:
+        return
+    store_dir.mkdir(parents=True, exist_ok=True)
+    bp = store_dir / 'spv_backup.zip'
+    if bp.is_file() and bp.stat().st_size > 100000:
+        return
+    tmp = store_dir / 'spv_backup.zip.tmp'
+    with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for p in spv_files:
+            zf.write(p, arcname=p.name)
+    shutil.move(str(tmp), str(bp))
+    print(f'[METAL][DUMP] Saved SPIR-V backup ({len(spv_files)} shaders, {bp.stat().st_size / 1024 / 1024:.1f} MB) -> {bp.name}', flush=True)
+
+
+def extract_spv_from_backup(store_dir: Path | None, work_dir: Path, wanted: set[str], need_all: bool) -> list[Path]:
+    if not store_dir:
+        return []
+    bp = store_dir / 'spv_backup.zip'
+    if not bp.is_file():
+        return []
+    out_dir = work_dir / '_spv_extracted'
+    out_dir.mkdir(parents=True, exist_ok=True)
+    extracted: list[Path] = []
+    with zipfile.ZipFile(bp, 'r') as zf:
+        for info in zf.infolist():
+            if not info.filename.endswith('.spv'):
+                continue
+            stem = Path(info.filename).stem
+            fn_name = sanitize_fn_name(stem)
+            if need_all or stem_matches_wanted(stem, fn_name, wanted):
+                target = out_dir / Path(info.filename).name
+                target.write_bytes(zf.read(info.filename))
+                extracted.append(target)
+    return sorted(extracted)
+
+
+def write_dumped_shaders(dump_dir: Path, records: list[dict], top_n: int, wanted: set[str]):
+    dump_dir.mkdir(parents=True, exist_ok=True)
+    selected: list[dict] = []
+    seen_stems: set[str] = set()
+    for rec in records:
+        if stem_matches_wanted(rec['stem'], rec['fn_name'], wanted):
+            if rec['stem'] not in seen_stems:
+                seen_stems.add(rec['stem'])
+                selected.append(rec)
+    if top_n > 0:
+        ps_recs = [r for r in records if r['stage'] == 'frag']
+        ps_recs.sort(key=lambda r: r['score'], reverse=True)
+        for rec in ps_recs[:top_n]:
+            if rec['stem'] not in seen_stems:
+                seen_stems.add(rec['stem'])
+                selected.append(rec)
+
+    manifest_lines = [
+        '# Dumped Metal shaders for manual optimization (place tuned files in shader_overrides/<fn_name>.metal)',
+        f'# Selected: {len(selected)} shader(s)',
+    ]
+    written = 0
+    for rec in selected:
+        fn = rec['fn_name']
+        (dump_dir / f'{fn}.metal').write_text(rec['msl_src'], encoding='utf-8')
+        written += 1
+        if rec.get('ez_msl'):
+            (dump_dir / f'{fn}_ez.metal').write_text(rec['ez_msl'], encoding='utf-8')
+            written += 1
+        if rec.get('msl_orig') and rec['msl_orig'] != rec['msl_src']:
+            (dump_dir / f'{fn}_fp32_ref.metal').write_text(rec['msl_orig'], encoding='utf-8')
+            written += 1
+        manifest_lines.append(
+            f"{rec['stem']} ({fn}) stage={rec['stage']} score={rec['score']} "
+            f"samples={rec['samples']} disc={int(rec['disc'])} f4={rec['f4']} h4={rec['h4']} "
+            f"fast={int(rec['fast'])} fp16={rec['fp16']} ez={int(bool(rec.get('ez_msl')))}"
+        )
+    (dump_dir / 'MANIFEST.txt').write_text('\n'.join(manifest_lines) + '\n', encoding='utf-8')
+    print(f'[METAL][DUMP] Exported {len(selected)} shader(s) ({written} .metal files) -> {dump_dir}', flush=True)
 
 
 def sanitize_fn_name(stem: str) -> str:
@@ -119,6 +247,112 @@ def inject_early_fragment_tests(msl: str, fn_name: str) -> tuple[str, bool]:
         re.MULTILINE,
     )
     updated, n = pat.subn(r'\1[[early_fragment_tests]]\n\1\2', msl, count=1)
+    return updated, (n > 0)
+
+
+_RO_PTR_WRITE_FORBID_PAT = re.compile(
+    r'\.write\s*\(|\batomic_|->[A-Za-z_]\w*(?:\[[^\]]+\])?\s*=(?!=)'
+)
+_RO_DEVICE_PTR_PAT = re.compile(
+    r'(?<!\w)(?:const\s+)?device\s+(?:const\s+)?((?:(?:unsigned|signed|short|long)\s+)?[A-Za-z_]\w*(?:\s*<[^>]+>)?\s*(?:const\s+)?\*)'
+)
+
+
+def _compute_push_struct_size(body: str) -> int | None:
+    """Computes exact byte size of SPIRV-Cross PushConstants struct; returns None if non-standard."""
+    cur = 0
+    max_align = 1
+    for raw in body.split(';'):
+        stmt = re.sub(r'//[^\n]*', '', raw).strip()
+        if not stmt:
+            continue
+        m_pad = re.fullmatch(r'(?:unsigned\s+)?(?:char|uchar|int8_t|uint8_t)\s+[A-Za-z_]\w*\s*\[\s*(\d+)\s*\]', stmt)
+        if m_pad:
+            cur += int(m_pad.group(1))
+            continue
+        if '*' in stmt or re.match(r'^(?:uint64_t|int64_t|ulong|long|uint2|int2|float2)\b', stmt):
+            align, sz = 8, 8
+        elif re.match(r'^(?:uint|int|float|uint32_t|int32_t)\b', stmt):
+            align, sz = 4, 4
+        else:
+            return None
+        max_align = max(max_align, align)
+        cur = (cur + align - 1) & ~(align - 1)
+        cur += sz
+    if cur == 0 or max_align > 8:
+        return None
+    final_sz = (cur + max_align - 1) & ~(max_align - 1)
+    return final_sz
+
+
+def inject_vs_instancing(msl: str, fn_name: str) -> tuple[str, str, bool]:
+    """v25.0 Hardware Instancing transform for Vertex Shaders:
+    Pads PushConstants struct to exact 24 bytes (verified by static_assert), indexes buffer(4)
+    by [[instance_id]], and renames entry point `msl_vs_XXXX` -> `msl_vs_XXXX_i`.
+    Works identically for instanceCount==1 and instanceCount==N (N<=64)."""
+    if 'instance_id' in msl or 'function_constant(' in msl:
+        return msl, fn_name, False
+    sig_pat = re.compile(
+        rf'(vertex\s+[A-Za-z0-9_<>:*\s]+?\b){re.escape(fn_name)}(\s*\()([\s\S]*?)(\)\s*\{{)',
+        re.MULTILINE,
+    )
+    ms = sig_pat.search(msl)
+    if not ms:
+        return msl, fn_name, False
+    params = ms.group(3)
+    pc_pat = re.compile(r'constant\s+([A-Za-z_]\w*)\s*&\s*([A-Za-z_]\w*)\s*\[\[buffer\(4\)\]\]')
+    mp = pc_pat.search(params)
+    if not mp:
+        return msl, fn_name, False
+    pc_type, pc_var = mp.group(1), mp.group(2)
+
+    st_pat = re.compile(rf'(struct\s+{re.escape(pc_type)}\s*\{{)([\s\S]*?)(\}};)', re.MULTILINE)
+    mst = st_pat.search(msl)
+    if not mst:
+        return msl, fn_name, False
+    sz = _compute_push_struct_size(mst.group(2))
+    if sz not in (8, 16, 24):
+        return msl, fn_name, False
+
+    pad_fields = ''
+    if sz == 8:
+        pad_fields = '    uint64_t _naruto_pc_pad1;\n    uint64_t _naruto_pc_pad2;\n'
+    elif sz == 16:
+        pad_fields = '    uint64_t _naruto_pc_pad2;\n'
+
+    inst_fn = fn_name + '_i'
+    new_params = (
+        params[:mp.start()]
+        + f'constant {pc_type}* _naruto_pc_arr [[buffer(4)]], uint _naruto_iid [[instance_id]]'
+        + params[mp.end():]
+    )
+    inst_msl = (
+        msl[:ms.start()]
+        + ms.group(1) + inst_fn + ms.group(2) + new_params + ms.group(4)
+        + f'\n    constant {pc_type}& {pc_var} = _naruto_pc_arr[_naruto_iid];'
+        + msl[ms.end():]
+    )
+    mst2 = st_pat.search(inst_msl)
+    if not mst2:
+        return msl, fn_name, False
+    inst_msl = (
+        inst_msl[:mst2.start()]
+        + mst2.group(1) + mst2.group(2) + pad_fields + mst2.group(3)
+        + f'\nstatic_assert(sizeof({pc_type}) == 24, "naruto_pc24");'
+        + inst_msl[mst2.end():]
+    )
+    return inst_msl, inst_fn, True
+
+
+def promote_ro_device_to_constant(msl: str) -> tuple[str, bool]:
+    """v23.25 A19 Uniform ALU & Constant Cache optimization:
+    Promotes read-only PhysicalStorageBuffer `device T*` pointers (VS/PS/Shared constants)
+    to `const constant T*`, leaving `device spvDescriptorSetBufferN&` argument buffers untouched.
+    On Apple Silicon (A19), `constant` pointers route through the dedicated hardware Constant Cache
+    and scalar Uniform ALU (1 scalar reg per 32-thread SIMD-group instead of 32 vector regs)."""
+    if _RO_PTR_WRITE_FORBID_PAT.search(msl):
+        return msl, False
+    updated, n = _RO_DEVICE_PTR_PAT.subn(r'const constant \1', msl)
     return updated, (n > 0)
 
 
@@ -453,19 +687,38 @@ def inject_spirv_relaxed_precision(spv_bytes: bytes, tier: str = 'full') -> tupl
     return struct.pack(f'<{len(out_words)}I', *out_words), len(to_decorate), alu_dec
 
 
-def prepare_shader_for_batch(msl: str, fn_name: str, ns_name: str) -> str | None:
+_FC_ATTR_PAT = re.compile(r'\[\[function_constant\((\d+)\)\]\]')
+_FC0_DECL_PAT = re.compile(
+    r'^[ \t]*constant\s+(uint|int|bool)\s+([A-Za-z_]\w*)\s*\[\[function_constant\(0\)\]\]\s*;\s*$',
+    re.MULTILINE,
+)
+
+
+def prepare_shader_for_batch(msl: str, fn_name: str, ns_name: str) -> tuple[str | None, str | None]:
     """Isolates a shader's helper structs/templates/functions inside `namespace <ns_name>` while
     keeping the vertex/fragment entry point at global scope with its exact `msl_*` symbol name.
-    Returns None for shaders with function_constant() or non-standard structure (compiled solo)."""
-    if 'function_constant(' in msl:
-        return None
+    v24.0: Supports shaders with a single [[function_constant(0)]] scalar by hoisting it to a
+    shared file-scope `_batch_fc0`, cutting metallib link from 21 min down to ~1 min."""
+    fc_indices = _FC_ATTR_PAT.findall(msl)
+    fc0_type: str | None = None
+    fc0_var: str | None = None
+    if fc_indices:
+        if fc_indices != ['0']:
+            return None, None
+        m_fc = _FC0_DECL_PAT.search(msl)
+        if not m_fc:
+            return None, None
+        fc0_type, fc0_var = m_fc.group(1), m_fc.group(2)
+
     body_lines = []
     for ln in msl.splitlines():
         s = ln.strip()
         if s.startswith(('#pragma clang diagnostic', '#include <metal_stdlib>', '#include <simd/simd.h>')) or s == 'using namespace metal;':
             continue
         if s.startswith('#'):
-            return None
+            return None, None
+        if fc0_var and _FC0_DECL_PAT.match(ln):
+            continue
         body_lines.append(ln)
     clean = '\n'.join(body_lines).strip()
 
@@ -475,7 +728,7 @@ def prepare_shader_for_batch(msl: str, fn_name: str, ns_name: str) -> str | None
     )
     m = pat.search(clean)
     if not m:
-        return None
+        return None, None
 
     before = clean[:m.start()].strip()
     stage_kw, ret_ty, name_open, params, close_brace = m.groups()
@@ -505,7 +758,13 @@ def prepare_shader_for_batch(msl: str, fn_name: str, ns_name: str) -> str | None
                 end_idx = idx
                 break
     if end_idx is None or after_brace[end_idx + 1:].strip():
-        return None
+        return None, None
+
+    entry_body = after_brace[:end_idx + 1]
+    if fc0_var:
+        fc_re = re.compile(rf'(?<!\w){re.escape(fc0_var)}(?!\w)')
+        before = fc_re.sub('::_batch_fc0', before)
+        entry_body = fc_re.sub('::_batch_fc0', entry_body)
 
     local_types = set(re.findall(r'\b(?:struct|enum(?:\s+class)?|using)\s+([A-Za-z_]\w*)\b', before))
     if local_types:
@@ -516,8 +775,7 @@ def prepare_shader_for_batch(msl: str, fn_name: str, ns_name: str) -> str | None
         ret_ty_q = ret_ty
         params_q = params
 
-    entry_body = after_brace[:end_idx + 1]
-    return (
+    wrapped = (
         f'namespace {ns_name} {{\n'
         f'{before}\n'
         f'}} // namespace {ns_name}\n\n'
@@ -525,6 +783,7 @@ def prepare_shader_for_batch(msl: str, fn_name: str, ns_name: str) -> str | None
         f'    using namespace {ns_name};\n'
         f'{entry_body}\n'
     )
+    return wrapped, fc0_type
 
 
 def resolve_metal_tool(tool: str) -> list[str]:
@@ -711,7 +970,7 @@ def translate_one_shader(task):
                 override_used = True
                 break
 
-    def run_spirv_cross(src_spv: Path):
+    def run_spirv_cross(src_spv: Path, target_fn: str = fn_name):
         cmd = [
             spirv_cross,
             str(src_spv),
@@ -727,7 +986,7 @@ def translate_one_shader(task):
             '--msl-force-active-argument-buffer-resources',
             '--msl-decoration-binding',
             *extra_sc_flags,
-            '--rename-entry-point', 'main', fn_name, stage,
+            '--rename-entry-point', 'main', target_fn, stage,
         ]
         if stage == 'vert':
             cmd.append('--flip-vert-y')
@@ -737,7 +996,7 @@ def translate_one_shader(task):
         if res.returncode != 0:
             return None, None, f'spirv-cross failed: {res.stderr.strip()}'
         try:
-            msl_s, inf = normalize_entry_point_buffers(res.stdout, fn_name)
+            msl_s, inf = normalize_entry_point_buffers(res.stdout, target_fn)
         except Exception as exc:
             return None, None, f'normalize failed: {exc}'
         return msl_s, inf, None
@@ -761,7 +1020,8 @@ def translate_one_shader(task):
     elif override_used and stage == 'frag' and '/* FAST_MATH */' in msl_fp32:
         use_fast, fm_reason = True, 'override'
 
-    has_sroa, has_ssa, has_r2h, has_simp, has_dce, has_comb, spv_opt_env = fp16_opt_flags
+    has_sroa, has_ssa, has_r2h, has_simp, has_dce, has_comb, has_spec_freeze, spv_opt_env = fp16_opt_flags
+    best_spv_bytes = spv_bytes
     spv_optimized = False
     fp16_tier = 0
     fp16_diag = 'skip'
@@ -811,6 +1071,7 @@ def translate_one_shader(task):
                     msl_fp32 = msl_opt
                     msl_final = msl_opt
                     info = info_opt
+                    best_spv_bytes = base_spv_for_fp16
                     spv_optimized = True
                     # Re-check shadow/depth safety AFTER SSA rewrite reveals direct sample->compare chains
                     if use_fast:
@@ -829,6 +1090,7 @@ def translate_one_shader(task):
             msl_fp32 = msl_orig_fp32
             msl_final = msl_orig_fp32
             info = info_orig
+            best_spv_bytes = spv_bytes
             spv_optimized = False
             fp16_diag = 'shadow_revert'
         if post_ssa_safe_fp16 and fp16_ps_mode != 'off' and has_r2h:
@@ -862,6 +1124,7 @@ def translate_one_shader(task):
                         )
                     tmp_spv.unlink(missing_ok=True)
                     if r_f16.returncode == 0 and f16_spv.is_file():
+                        f16_spv_bytes = f16_spv.read_bytes()
                         msl_f16, info_f16, err_f16 = run_spirv_cross(f16_spv)
                         f16_spv.unlink(missing_ok=True)
                         if err_f16 is not None or not msl_f16:
@@ -876,6 +1139,7 @@ def translate_one_shader(task):
                                 msl_fallback = msl_fp32
                                 msl_final = msl_f16
                                 info = info_f16
+                                best_spv_bytes = f16_spv_bytes
                                 fp16_tier = 2
                                 fp16_diag = 'ok_r2h'
                             else:
@@ -891,6 +1155,85 @@ def translate_one_shader(task):
         if msl_fallback is not None:
             msl_fallback, _ = inject_early_fragment_tests(msl_fallback, fn_name)
 
+    const_ptr_applied = False
+    if not override_used:
+        msl_const, did_const = promote_ro_device_to_constant(msl_final)
+        if did_const:
+            if msl_fallback is None:
+                msl_fallback = msl_final
+            msl_final = msl_const
+            const_ptr_applied = True
+
+    inst_applied = False
+    if stage == 'vert' and not override_used:
+        msl_inst, inst_fn, did_inst = inject_vs_instancing(msl_final, fn_name)
+        if did_inst:
+            msl_fallback = msl_final
+            msl_final = msl_inst
+            fn_name = inst_fn
+            inst_applied = True
+
+    # v24.0 True Early-Z Opaque Specialization (_ez sibling):
+    # Freeze SpecId 0 = 0 (alpha-test OFF) via spirv-opt; if discard_fragment is provably
+    # dead-code-eliminated, emit `[[early_fragment_tests]]` entry point `msl_ps_XXXX_ez`!
+    ez_variant = None
+    if (
+        stage == 'frag'
+        and supports_early_z
+        and not override_used
+        and not early_z_applied
+        and spirv_opt_bin
+        and has_spec_freeze
+        and _FC_ATTR_PAT.findall(msl_final) == ['0']
+        and 'discard_fragment' in msl_final
+        and not _DEPTH_PS_PAT.search(msl_final)
+    ):
+        ez_fn = fn_name + '_ez'
+        ez_in = work_dir / f'{ez_fn}_in.spv'
+        ez_out = work_dir / f'{ez_fn}_out.spv'
+        ez_in.write_bytes(best_spv_bytes)
+        ez_cmd = [
+            spirv_opt_bin, *spv_opt_env,
+            '--set-spec-const-default-value=0:0',
+            '--freeze-spec-const',
+            '--fold-spec-const-op-composite',
+            '--eliminate-dead-branches',
+        ]
+        if has_simp:
+            ez_cmd.append('--simplify-instructions')
+        if has_dce:
+            ez_cmd.append('--eliminate-dead-code-aggressive')
+        ez_cmd.extend([str(ez_in), '-o', str(ez_out)])
+        r_ez = subprocess.run(ez_cmd, capture_output=True, text=True)
+        if r_ez.returncode != 0 or not ez_out.is_file():
+            r_ez = subprocess.run(
+                [
+                    spirv_opt_bin, '--skip-validation',
+                    '--set-spec-const-default-value=0:0',
+                    '--freeze-spec-const',
+                    '--fold-spec-const-op-composite',
+                    '--eliminate-dead-branches',
+                    '--eliminate-dead-code-aggressive',
+                    str(ez_in), '-o', str(ez_out),
+                ],
+                capture_output=True, text=True,
+            )
+        ez_in.unlink(missing_ok=True)
+        if r_ez.returncode == 0 and ez_out.is_file():
+            msl_ez, _, err_ez = run_spirv_cross(ez_out, target_fn=ez_fn)
+            ez_out.unlink(missing_ok=True)
+            if err_ez is None and msl_ez and not _FC_ATTR_PAT.search(msl_ez):
+                msl_ez_tagged, did_ez = inject_early_fragment_tests(msl_ez, ez_fn)
+                if did_ez:
+                    msl_ez_fb = msl_ez_tagged
+                    msl_ez_cp, did_ez_cp = promote_ro_device_to_constant(msl_ez_tagged)
+                    if did_ez_cp:
+                        msl_ez_tagged = msl_ez_cp
+                    ez_variant = (stem + '_ez', ez_fn, msl_ez_tagged, msl_ez_fb)
+                    early_z_applied = True
+        else:
+            ez_out.unlink(missing_ok=True)
+
     sig_line = ''
     for line in msl_final.splitlines():
         if fn_name in line and ('vertex ' in line or 'fragment ' in line):
@@ -904,9 +1247,11 @@ def translate_one_shader(task):
 
     meta = {
         'info': info, 'sig': sig_line, 'structs': set_structs,
-        'opt': spv_optimized, 'inv': inv_applied, 'early_z': early_z_applied, 'fast': use_fast, 'ovr': override_used,
+        'opt': spv_optimized, 'inv': inv_applied, 'inst': inst_applied, 'early_z': early_z_applied, 'const_ptr': const_ptr_applied, 'fast': use_fast, 'ovr': override_used,
         'fp16': fp16_tier, 'fm_reason': fm_reason, 'fp16_diag': fp16_diag, 'fp16_err': fp16_err_sample,
         'samples': samples_cnt, 'disc': has_disc, 'f4': f4_cnt, 'h4': h4_cnt,
+        'ez_variant': ez_variant,
+        'msl_orig': msl_orig_fp32,
     }
     return (stem, fn_name, stage, msl_final, msl_fallback, use_fast, None, meta)
 
@@ -920,6 +1265,12 @@ def _compile_solo_msl(work_dir: Path, fn_name: str, msl_src: str, msl_fallback: 
     r = subprocess.run([*cmd, '-c', str(mp), '-o', str(ap)], capture_output=True, text=True)
     if r.returncode == 0:
         return str(ap), False, None
+    if 'const constant ' in msl_src:
+        no_cp = msl_src.replace('const constant ', 'const device ')
+        mp.write_text(no_cp, encoding='utf-8')
+        r_cp = subprocess.run([*cmd, '-c', str(mp), '-o', str(ap)], capture_output=True, text=True)
+        if r_cp.returncode == 0:
+            return str(ap), False, None
     if '[[early_fragment_tests]]' in msl_src:
         stripped = msl_src.replace('[[early_fragment_tests]]\n', '').replace('[[early_fragment_tests]] ', '')
         mp.write_text(stripped, encoding='utf-8')
@@ -943,15 +1294,17 @@ def _compile_solo_msl(work_dir: Path, fn_name: str, msl_src: str, msl_fallback: 
 
 def compile_batch_task(task):
     """Phase 2 worker: compiles a batch of up to 48 namespace-isolated shaders into a single .air.
-    If the batch fails for any reason, transparently falls back to individual shader compilation."""
-    batch_name, items, work_dir, cmd = task
+    Supports shared file-scope [[function_constant(0)]] and automatic solo fallback."""
+    batch_name, items, work_dir, cmd, fc0_type = task
     work_dir = Path(work_dir)
+    fc_decl = f'constant {fc0_type} _batch_fc0 [[function_constant(0)]];\n\n' if fc0_type else ''
     header = (
         '#pragma clang diagnostic ignored "-Wmissing-prototypes"\n'
         '#pragma clang diagnostic ignored "-Wunused-variable"\n'
         '#include <metal_stdlib>\n'
         '#include <simd/simd.h>\n'
         'using namespace metal;\n\n'
+        + fc_decl
     )
     if len(items) == 1 and items[0][4] is None:
         stem, fn_name, msl_src, msl_fb, _ = items[0]
@@ -1042,8 +1395,13 @@ def main():
     parser.add_argument('--enable-spirv-opt', action='store_true',
                         help='Legacy flag (safe SSA+DCE spirv-opt on color-PS is now automatic in v23.9)')
     parser.add_argument('--fast-math-ps', choices=('safe', 'strict', 'off', 'all'), default='safe')
-    parser.add_argument('--fp16-ps', choices=('heavy', 'medium', 'all', 'off'), default='medium')
+    parser.add_argument('--fp16-ps', choices=('heavy', 'medium', 'all', 'off'), default='all')
     parser.add_argument('--overrides-dir', type=Path, default=None)
+    parser.add_argument('--dump-shaders', type=str, default='',
+                        help='Export translated .metal sources: top20, konoha, or comma-separated names')
+    parser.add_argument('--dump-dir', type=Path, default=None)
+    parser.add_argument('--dump-only', action='store_true',
+                        help='Only translate and dump requested .metal shaders without compiling metallib')
     parser.add_argument('--batch-size', type=int, default=48,
                         help='Shaders per namespace-isolated .metal TU (cuts metallib link 40x)')
     parser.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
@@ -1069,7 +1427,7 @@ def main():
     elif shutil.which('spirv-opt'):
         spirv_opt_bin = shutil.which('spirv-opt')
     spv_opt_ver = 'none'
-    has_sroa = has_ssa = has_r2h = has_simp = has_dce = has_comb = False
+    has_sroa = has_ssa = has_r2h = has_simp = has_dce = has_comb = has_spec_freeze = False
     if spirv_opt_bin:
         spv_opt_ver = subprocess.run([spirv_opt_bin, '--version'], capture_output=True, text=True).stdout.strip()
         opt_help = subprocess.run([spirv_opt_bin, '--help'], capture_output=True, text=True).stdout
@@ -1079,20 +1437,33 @@ def main():
         has_simp = '--simplify-instructions' in opt_help
         has_dce = '--eliminate-dead-code-aggressive' in opt_help
         has_comb = '--combine-access-chains' in opt_help
+        has_spec_freeze = (
+            '--set-spec-const-default-value' in opt_help
+            and '--freeze-spec-const' in opt_help
+            and '--eliminate-dead-branches' in opt_help
+        )
 
     metal_bin = resolve_metal_tool('metal')
     metal_ar_bin = resolve_metal_tool('metal-ar')
     metallib_bin = resolve_metal_tool('metallib')
 
+    dump_top_n, dump_wanted = parse_dump_spec(args.dump_shaders)
+    want_dump = bool(args.dump_dir) and (dump_top_n > 0 or bool(dump_wanted))
     spv_files = sorted(args.spv_dir.glob('*.spv')) if args.spv_dir.is_dir() else []
+    if spv_files:
+        save_spv_backup(spv_files, args.store)
+    elif want_dump:
+        spv_files = extract_spv_from_backup(args.store, args.work, dump_wanted, need_all=(dump_top_n > 0))
+        if spv_files:
+            print(f'[METAL][DUMP] Restored {len(spv_files)} .spv file(s) from shader-store spv_backup.zip', flush=True)
     sample_spv = spv_files[0] if spv_files else None
     spv_opt_env = detect_spirv_opt_target_flags(spirv_opt_bin, sample_spv, args.work, has_ssa)
-    fp16_opt_flags = (has_sroa, has_ssa, has_r2h, has_simp, has_dce, has_comb, spv_opt_env)
+    fp16_opt_flags = (has_sroa, has_ssa, has_r2h, has_simp, has_dce, has_comb, has_spec_freeze, spv_opt_env)
     fast_mask = os.environ.get('NARUTO_FAST_MASK', '').strip()
     overrides_dir = args.overrides_dir if (args.overrides_dir and args.overrides_dir.is_dir()) else None
     print(
-        f'[METAL] v23.17 FAST-FP16+EARLY-Z A19-MAX-CPU+GPU spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_bin or "NONE"} '
-        f'(sroa={int(has_sroa)}, ssa={int(has_ssa)}, comb={int(has_comb)}, r2h={int(has_r2h)}, simp={int(has_simp)}, dce={int(has_dce)}, env={spv_opt_env}) '
+        f'[METAL] v25.0 FINAL-MAX VS-INST+OPAQUE-EZ+FC0-BATCH+CONST-PTR+FP16 spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_bin or "NONE"} '
+        f'(sroa={int(has_sroa)}, ssa={int(has_ssa)}, comb={int(has_comb)}, r2h={int(has_r2h)}, specFrz={int(has_spec_freeze)}, simp={int(has_simp)}, dce={int(has_dce)}, env={spv_opt_env}) '
         f'| fast_math_ps={args.fast_math_ps} fp16_ps={args.fp16_ps} batch={args.batch_size} mask={fast_mask or "none"}',
         flush=True,
     )
@@ -1101,11 +1472,61 @@ def main():
         metal_cmd_strict, metal_cmd_fast, msl_ver, extra_sc_flags, metal_ver, supports_invariant, supports_early_z,
     ) = detect_metal_toolchain_flags(args.work, spirv_cross, metal_bin, sample_spv)
 
+    if args.dump_only:
+        if not want_dump:
+            raise SystemExit('[METAL][DUMP][FATAL] --dump-only requires --dump-shaders and --dump-dir!')
+        if not spv_files:
+            raise SystemExit(
+                '[METAL][DUMP][FATAL] No .spv files found in spv_dir or shader-store/spv_backup.zip! '
+                'Run one normal v24.1 build first (you can set dump_shaders=konoha on that first build).'
+            )
+        target_spvs = spv_files if dump_top_n > 0 else [
+            p for p in spv_files if stem_matches_wanted(p.stem, sanitize_fn_name(p.stem), dump_wanted)
+        ]
+        if not target_spvs:
+            raise SystemExit(f'[METAL][DUMP][FATAL] None of {sorted(dump_wanted)} matched any .spv shader!')
+        t_d0 = time.monotonic()
+        dump_tasks = [
+            (
+                str(p), str(args.work), spirv_cross, spirv_opt_bin,
+                fp16_opt_flags, msl_ver, extra_sc_flags,
+                supports_invariant, supports_early_z, args.fast_math_ps, fast_mask, args.fp16_ps,
+                str(overrides_dir) if overrides_dir else None,
+            )
+            for p in target_spvs
+        ]
+        dump_records = []
+        with ProcessPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            for fut in as_completed([pool.submit(translate_one_shader, t) for t in dump_tasks]):
+                stem, fn_name, stage, msl_src, msl_fb, use_fast, err, meta = fut.result()
+                if err or not msl_src:
+                    if err:
+                        print(f'[METAL][DUMP][WARN] {stem}: {err}', flush=True)
+                    continue
+                tot_v4 = (meta.get('f4', 0) + meta.get('h4', 0)) if meta else 0
+                score = (meta.get('samples', 0) * 10 + (25 if meta.get('disc') else 0) + tot_v4) if meta else 0
+                ez_v = meta.get('ez_variant') if meta else None
+                dump_records.append({
+                    'stem': stem, 'fn_name': fn_name, 'stage': stage, 'score': score,
+                    'samples': meta.get('samples', 0) if meta else 0,
+                    'disc': meta.get('disc', False) if meta else False,
+                    'f4': meta.get('f4', 0) if meta else 0,
+                    'h4': meta.get('h4', 0) if meta else 0,
+                    'fast': bool(use_fast),
+                    'fp16': meta.get('fp16', 0) if meta else 0,
+                    'msl_src': msl_src,
+                    'ez_msl': ez_v[2] if ez_v else None,
+                    'msl_orig': meta.get('msl_orig') if meta else None,
+                })
+        write_dumped_shaders(args.dump_dir, dump_records, dump_top_n, dump_wanted)
+        print(f'[METAL][DUMP] Completed dump-only in {time.monotonic() - t_d0:.1f}s', flush=True)
+        return
+
     script_bytes = Path(__file__).read_bytes()
     passes_bytes = args.passes_metal.read_bytes()
 
     h_tc = hashlib.sha256()
-    h_tc.update(b'v23_17_fast_color_fp16_earlyz_lossless')
+    h_tc.update(b'v25_0_final_max_vsinst_opaqueez_fc0batch_constptr_fp16all')
     h_tc.update(f'ssa={int(has_ssa)}|r2h={int(has_r2h)}|simp={int(has_simp)}|dce={int(has_dce)}|b={args.batch_size}'.encode())
     h_tc.update(script_bytes)
     h_tc.update(metal_ver.encode())
@@ -1154,11 +1575,53 @@ def main():
     game_sig = h_spv.hexdigest()[:16]
     full_sig = hashlib.sha256((game_sig + passes_sig).encode()).hexdigest()[:16]
 
+    def run_targeted_dump_if_needed():
+        if not want_dump or not spv_files:
+            return
+        target_spvs = spv_files if dump_top_n > 0 else [
+            p for p in spv_files if stem_matches_wanted(p.stem, sanitize_fn_name(p.stem), dump_wanted)
+        ]
+        if not target_spvs:
+            print(f'[METAL][DUMP][WARN] No shaders matched {sorted(dump_wanted)}', flush=True)
+            return
+        dtasks = [
+            (
+                str(p), str(args.work), spirv_cross, spirv_opt_bin,
+                fp16_opt_flags, msl_ver, extra_sc_flags,
+                supports_invariant, supports_early_z, args.fast_math_ps, fast_mask, args.fp16_ps,
+                str(overrides_dir) if overrides_dir else None,
+            )
+            for p in target_spvs
+        ]
+        drecs = []
+        with ProcessPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            for fut in as_completed([pool.submit(translate_one_shader, t) for t in dtasks]):
+                stem, fn_name, stage, msl_src, msl_fb, use_fast, err, meta = fut.result()
+                if err or not msl_src:
+                    continue
+                tot_v4 = (meta.get('f4', 0) + meta.get('h4', 0)) if meta else 0
+                score = (meta.get('samples', 0) * 10 + (25 if meta.get('disc') else 0) + tot_v4) if meta else 0
+                ez_v = meta.get('ez_variant') if meta else None
+                drecs.append({
+                    'stem': stem, 'fn_name': fn_name, 'stage': stage, 'score': score,
+                    'samples': meta.get('samples', 0) if meta else 0,
+                    'disc': meta.get('disc', False) if meta else False,
+                    'f4': meta.get('f4', 0) if meta else 0,
+                    'h4': meta.get('h4', 0) if meta else 0,
+                    'fast': bool(use_fast),
+                    'fp16': meta.get('fp16', 0) if meta else 0,
+                    'msl_src': msl_src,
+                    'ez_msl': ez_v[2] if ez_v else None,
+                    'msl_orig': meta.get('msl_orig') if meta else None,
+                })
+        write_dumped_shaders(args.dump_dir, drecs, dump_top_n, dump_wanted)
+
     cached = (args.store / f'NarutoShaders-{full_sig}.metallib') if args.store else None
     if cached and cached.is_file() and game_ar_cache and game_ar_cache.is_file():
         args.out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(cached, args.out)
         print(f'[METAL][CACHE] Reused {cached.name} ({args.out.stat().st_size / 1024:.1f} KB)', flush=True)
+        run_targeted_dump_if_needed()
         return
 
     passes_air = args.work / 'naruto_passes.air'
@@ -1170,6 +1633,7 @@ def main():
             and game_ar_sig_file.read_text().strip() == game_sig:
         print(f'[METAL][FAST-RELINK] Game shaders unchanged ({game_sig}), relinking with fresh {args.passes_metal.name}', flush=True)
         shutil.copy2(game_ar_cache, game_ar_work)
+        run_targeted_dump_if_needed()
         game_count = -1
     else:
         t_phase1 = time.monotonic()
@@ -1185,11 +1649,12 @@ def main():
         errors = []
         translated_strict = []
         translated_fast = []
-        aux_hits = opt_hits = inv_hits = ez_hits = fast_hits = fp16_full_hits = ovr_hits = 0
+        aux_hits = opt_hits = inv_hits = inst_hits = ez_hits = const_ptr_hits = fast_hits = fp16_full_hits = ovr_hits = 0
         vs_count = ps_count = 0
         vs_samples = []
         ps_samples = []
         heavy_ps = []
+        dump_records = []
         fm_reasons = Counter()
         fp16_diags = Counter()
         fp16_err_samples: list[str] = []
@@ -1203,7 +1668,26 @@ def main():
                     continue
                 if not msl_src:
                     continue
-                (translated_fast if use_fast else translated_strict).append((stem, fn_name, msl_src, msl_fb))
+                target_list = translated_fast if use_fast else translated_strict
+                target_list.append((stem, fn_name, msl_src, msl_fb))
+                if meta and meta.get('ez_variant'):
+                    target_list.append(meta['ez_variant'])
+                if want_dump:
+                    tot_v4_d = (meta.get('f4', 0) + meta.get('h4', 0)) if meta else 0
+                    score_d = (meta.get('samples', 0) * 10 + (25 if meta.get('disc') else 0) + tot_v4_d) if meta else 0
+                    ez_v_d = meta.get('ez_variant') if meta else None
+                    dump_records.append({
+                        'stem': stem, 'fn_name': fn_name, 'stage': stage, 'score': score_d,
+                        'samples': meta.get('samples', 0) if meta else 0,
+                        'disc': meta.get('disc', False) if meta else False,
+                        'f4': meta.get('f4', 0) if meta else 0,
+                        'h4': meta.get('h4', 0) if meta else 0,
+                        'fast': bool(use_fast),
+                        'fp16': meta.get('fp16', 0) if meta else 0,
+                        'msl_src': msl_src,
+                        'ez_msl': ez_v_d[2] if ez_v_d else None,
+                        'msl_orig': meta.get('msl_orig') if meta else None,
+                    })
                 if stage == 'vert':
                     vs_count += 1
                 elif stage == 'frag':
@@ -1220,8 +1704,12 @@ def main():
                         opt_hits += 1
                     if meta.get('inv'):
                         inv_hits += 1
+                    if meta.get('inst'):
+                        inst_hits += 1
                     if meta.get('early_z'):
                         ez_hits += 1
+                    if meta.get('const_ptr'):
+                        const_ptr_hits += 1
                     if meta.get('fast'):
                         fast_hits += 1
                     if stage == 'frag':
@@ -1250,6 +1738,8 @@ def main():
                         else:
                             ps_samples.append(entry)
 
+        if want_dump and dump_records:
+            write_dumped_shaders(args.dump_dir, dump_records, dump_top_n, dump_wanted)
         if errors:
             print(f'[METAL][FATAL] {len(errors)}/{len(spv_files)} shaders failed translation:', flush=True)
             for e in errors[:20]:
@@ -1268,23 +1758,37 @@ def main():
         def enqueue_group(items_list, prefix: str, cmd: list[str]):
             nonlocal batched_shaders, solo_pre
             items_list.sort(key=lambda x: x[0])
-            cur_batch = []
-            bidx = 0
+            buckets: dict[str | None, list] = {}
+            bidx_map: dict[str | None, int] = {}
             for stem, fn_name, msl_src, msl_fb in items_list:
-                ns = f'_s_{prefix}_{bidx}_{len(cur_batch)}'
-                wrapped = prepare_shader_for_batch(msl_src, fn_name, ns) if batch_size > 1 else None
+                fc_guess = None
+                if batch_size > 1:
+                    fcs = _FC_ATTR_PAT.findall(msl_src)
+                    if fcs == ['0']:
+                        m_fc = _FC0_DECL_PAT.search(msl_src)
+                        fc_guess = m_fc.group(1) if m_fc else '__solo__'
+                    elif fcs:
+                        fc_guess = '__solo__'
+                cur = buckets.get(fc_guess, [])
+                bidx = bidx_map.get(fc_guess, 0)
+                tag = fc_guess or 'nofc'
+                ns = f'_s_{prefix}_{tag}_{bidx}_{len(cur)}'
+                wrapped, fc0_ty = prepare_shader_for_batch(msl_src, fn_name, ns) if (batch_size > 1 and fc_guess != '__solo__') else (None, None)
                 if wrapped is None:
                     solo_pre += 1
-                    tasks2.append((f'solo_{fn_name}', [(stem, fn_name, msl_src, msl_fb, None)], str(args.work), cmd))
+                    tasks2.append((f'solo_{fn_name}', [(stem, fn_name, msl_src, msl_fb, None)], str(args.work), cmd, None))
                 else:
-                    cur_batch.append((stem, fn_name, msl_src, msl_fb, wrapped))
+                    cur = buckets.setdefault(fc0_ty, [])
+                    cur.append((stem, fn_name, msl_src, msl_fb, wrapped))
                     batched_shaders += 1
-                    if len(cur_batch) >= batch_size:
-                        tasks2.append((f'batch_{prefix}_{bidx:03d}', cur_batch, str(args.work), cmd))
-                        cur_batch = []
-                        bidx += 1
-            if cur_batch:
-                tasks2.append((f'batch_{prefix}_{bidx:03d}', cur_batch, str(args.work), cmd))
+                    if len(cur) >= batch_size:
+                        tasks2.append((f'batch_{prefix}_{fc0_ty or "nofc"}_{bidx:03d}', cur, str(args.work), cmd, fc0_ty))
+                        buckets[fc0_ty] = []
+                        bidx_map[fc0_ty] = bidx + 1
+            for fc0_ty, cur in buckets.items():
+                if cur:
+                    bidx = bidx_map.get(fc0_ty, 0)
+                    tasks2.append((f'batch_{prefix}_{fc0_ty or "nofc"}_{bidx:03d}', cur, str(args.work), cmd, fc0_ty))
 
         enqueue_group(translated_strict, 'strict', metal_cmd_strict)
         enqueue_group(translated_fast, 'fast', metal_cmd_fast)
@@ -1323,9 +1827,9 @@ def main():
         game_count = vs_count + ps_count
         eff_fp16 = max(0, fp16_full_hits - fp16_metal_fb)
         print(
-            f'[METAL][V23.17] Built {game_count} shaders into {len(game_airs)} .air TU(s) '
+            f'[METAL][V25.0] Built {game_count} shaders (+{ez_hits} _ez) into {len(game_airs)} .air TU(s) '
             f'(translate={t_p1_s:.1f}s, metal={t_p2_s:.1f}s, batches_ok={batches_ok}, solo={solo_compiled}) | '
-            f'VS={vs_count} invariant={inv_hits}, PS={ps_count} earlyZ={ez_hits} fastMath={fast_hits} strict={ps_count - fast_hits}, '
+            f'VS={vs_count} invariant={inv_hits} inst={inst_hits}, PS={ps_count} earlyZ={ez_hits} constPtr={const_ptr_hits} fastMath={fast_hits} strict={ps_count - fast_hits}, '
             f'fp16Full={eff_fp16}(metal_fb={fp16_metal_fb}), spvOptColor={opt_hits}, overrides={ovr_hits}',
             flush=True,
         )

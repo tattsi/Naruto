@@ -253,369 +253,6 @@ def run_audit():
     AUDIT_OUT.write_text('\n'.join(out) + '\n', encoding='utf-8')
     print(f'[AUDIT] Written {AUDIT_OUT} ({AUDIT_OUT.stat().st_size / 1024:.1f} KB)', flush=True)
 
-RE_DRAW_DIST_OUT = ROOT / 'dist/re_draw_distance.txt'
-
-
-def run_re_draw_distance_dump(jobs: int):
-    """Fast (~35s) Reverse-Engineering dumper for Naruto: Rise of a Ninja (default.xex).
-    Extracts:
-      1) Upstream camera/projection/transform hooks (ultrawide.cpp, interpolation/transforms.cpp, tick.cpp)
-      2) Full call graph, vtable xrefs, and annotated C++ of the Konoha Octree/Visibility cluster
-         (sub_825E1EF0, sub_825E2298, sub_825E24C0, sub_825E2838 + callers + callees)
-      3) Resolved big-endian .rdata float/double/u32/ASCII constants from default_image.bin
-      4) Engine culling/LOD/DrawDistance string xrefs
-    """
-    import struct
-
-    RE_DRAW_DIST_OUT.parent.mkdir(parents=True, exist_ok=True)
-    prepare_game_files()
-
-    has_ninja = bool(shutil.which('ninja'))
-    gen = ['-G', 'Ninja'] if has_ninja else []
-    ccache_flags = []
-    if shutil.which('ccache'):
-        ccache_flags = [
-            '-DCMAKE_C_COMPILER_LAUNCHER=ccache',
-            '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache',
-        ]
-
-    # Ensure host rexglue (with REXGLUE_DUMP_IMAGE) is ready — uses cached binary if available
-    patch_host_sdk_dump_image(SDK)
-    rexglue_bin = BUILD / 'sdk-host-install/bin/rexglue'
-    rexglue_has_dump = rexglue_bin.is_file() and (b'REXGLUE_DUMP_IMAGE' in rexglue_bin.read_bytes())
-    if not rexglue_has_dump:
-        run('git', '-C', SDK, 'submodule', 'update', '--init', '--depth', '1', '--jobs', jobs)
-        if rexglue_bin.is_file():
-            shutil.rmtree(BUILD / 'sdk-host', ignore_errors=True)
-            shutil.rmtree(BUILD / 'sdk-host-install', ignore_errors=True)
-        run('cmake', *gen, '-S', SDK, '-B', BUILD / 'sdk-host', '-DCMAKE_BUILD_TYPE=Release',
-            '-DCMAKE_OSX_ARCHITECTURES=arm64', *ccache_flags,
-            f'-DCMAKE_INSTALL_PREFIX={BUILD / "sdk-host-install"}',
-            f'-DCPM_SOURCE_CACHE={BUILD / "dependencies"}', '-DREXGLUE_ENABLE_TRACY=OFF',
-            '-DREXGLUE_ENABLE_FIDELITYFX=OFF', '-DREXGLUE_ENABLE_PERF_COUNTERS=OFF')
-        run('cmake', '--build', BUILD / 'sdk-host', '--target', 'rexglue', '--parallel', jobs)
-        built_host_out = SDK / 'out/mac-arm64'
-        built_rex = built_host_out / 'rexglue'
-        if built_rex.is_file():
-            (BUILD / 'sdk-host-install/bin').mkdir(parents=True, exist_ok=True)
-            (BUILD / 'sdk-host-install/lib').mkdir(parents=True, exist_ok=True)
-            shutil.copy2(built_rex, rexglue_bin)
-            rexglue_bin.chmod(0o755)
-            for hlib in built_host_out.glob('librex*.dylib'):
-                if hlib.is_file() and not hlib.is_symlink():
-                    shutil.copy2(hlib, BUILD / 'sdk-host-install/lib' / hlib.name)
-            subprocess.run(['install_name_tool', '-add_rpath', '@executable_path/../lib', str(rexglue_bin)], env=ENV, check=False)
-        else:
-            run('cmake', '--build', BUILD / 'sdk-host', '--target', 'install', '--parallel', jobs)
-    else:
-        print(f'[RE][CACHE] Reusing host rexglue: {rexglue_bin}', flush=True)
-
-    manifest_path = build_manifest({})
-    dump_image_path = BUILD / 'default_image.bin'
-    gen_default = PC / 'app/generated/default'
-    need_cg = (not dump_image_path.is_file()) or (not gen_default.is_dir()) or (not list(gen_default.glob('*_recomp.*.cpp')))
-    if need_cg:
-        for old_st in (PC / 'app/generated').glob('*/codegen.stamp'):
-            old_st.unlink(missing_ok=True)
-        cg_env = {**ENV, 'REXGLUE_DUMP_IMAGE': str(dump_image_path)}
-        print(f'+ [RE] REXGLUE_DUMP_IMAGE={dump_image_path} {rexglue_bin} codegen {manifest_path}', flush=True)
-        subprocess.run([str(rexglue_bin), 'codegen', str(manifest_path)], cwd=PC / 'app', env=cg_env, check=True)
-
-    out: list[str] = []
-    out.append('====================================================================')
-    out.append('NARUTO: RISE OF A NINJA (555307E5) — DRAW DISTANCE / CULLING RE DUMP')
-    out.append('====================================================================')
-
-    # --- SECTION 1: Upstream known guest hooks (camera, projection, transforms, tick) ---
-    out.append('\n==================== 1. UPSTREAM GUEST HOOKS ====================')
-    for rel in (
-        'app/src/ultrawide.cpp',
-        'app/src/gpu/interpolation/transforms.cpp',
-        'app/src/gpu/interpolation/tick.cpp',
-        'app/src/gpu/interpolation/wind.cpp',
-        'app/src/gpu/host/guest_hooks.cpp',
-    ):
-        fp = PC / rel
-        if fp.is_file():
-            lines = fp.read_text(encoding='utf-8', errors='replace').splitlines()
-            out.append(f'\n--- FILE: {rel} ({len(lines)} lines) ---')
-            for idx, ln in enumerate(lines[:260], 1):
-                out.append(f'{idx:4d}: {ln}')
-            if len(lines) > 260:
-                out.append(f'... <truncated {len(lines) - 260} lines>')
-
-    # --- Parse image base & sections from default_image.bin ---
-    img = dump_image_path.read_bytes() if dump_image_path.is_file() else b''
-    img_base = 0x82000000
-    pch_files = sorted(gen_default.glob('*_pch.h'))
-    if pch_files:
-        m_b = re.search(r'#define REX_IMAGE_BASE (0x[0-9A-Fa-f]+)', pch_files[0].read_text(encoding='utf-8', errors='replace'))
-        if m_b:
-            img_base = int(m_b.group(1), 16)
-    out.append(f'\n[IMAGE] default_image.bin: size=0x{len(img):X} ({len(img)/1024/1024:.2f} MB), base=0x{img_base:08X}')
-
-    def read_img_be32(va: int):
-        off = va - img_base
-        if 0 <= off <= len(img) - 4:
-            return struct.unpack_from('>I', img, off)[0]
-        return None
-
-    def read_img_f32(va: int):
-        off = va - img_base
-        if 0 <= off <= len(img) - 4:
-            return struct.unpack_from('>f', img, off)[0]
-        return None
-
-    def read_img_f64(va: int):
-        off = va - img_base
-        if 0 <= off <= len(img) - 8:
-            return struct.unpack_from('>d', img, off)[0]
-        return None
-
-    def read_img_cstr(va: int, maxlen: int = 64):
-        off = va - img_base
-        if not (0 <= off < len(img)):
-            return None
-        end = img.find(b'\x00', off, min(len(img), off + maxlen))
-        if end <= off + 2:
-            return None
-        raw = img[off:end]
-        if all(32 <= b < 127 for b in raw):
-            return raw.decode('ascii')
-        return None
-
-    # --- SECTION 2: Parse all functions & build Call Graph ---
-    recomp_files = sorted(gen_default.glob('*_recomp.*.cpp'))
-    print(f'[RE] Parsing {len(recomp_files)} recomp files...', flush=True)
-    fn_def_re = re.compile(r'^DEFINE_REX_FUNC\((sub_[0-9A-Fa-f]{8})\)')
-    call_re = re.compile(r'\b(?:__imp__)?(sub_[0-9A-Fa-f]{8})\s*\(')
-    func_bodies: dict[str, list[str]] = {}
-    callees: dict[str, list[str]] = {}
-    callers: dict[str, list[str]] = {}
-
-    for rf in recomp_files:
-        lines = rf.read_text(encoding='utf-8', errors='replace').splitlines()
-        i = 0
-        n = len(lines)
-        while i < n:
-            m = fn_def_re.match(lines[i])
-            if not m:
-                i += 1
-                continue
-            name = m.group(1)
-            j = i + 1
-            while j < n and lines[j] != '}':
-                j += 1
-            body = lines[i:min(n, j + 1)]
-            func_bodies[name] = body
-            seen_c: list[str] = []
-            seen_set: set[str] = set()
-            for bl in body[1:]:
-                for cm in call_re.finditer(bl):
-                    tgt = cm.group(1)
-                    if tgt != name and tgt not in seen_set:
-                        seen_set.add(tgt)
-                        seen_c.append(tgt)
-                        callers.setdefault(tgt, []).append(name)
-            callees[name] = seen_c
-            i = j + 1
-
-    print(f'[RE] Indexed {len(func_bodies)} functions', flush=True)
-
-    # Helper: annotate constants (lis/addi/ori + REX_LOAD_U32/U64) inside a function body
-    def annotate_body(body: list[str]) -> list[str]:
-        reg_val: dict[str, int] = {}
-        const_re = re.compile(r'^\t((?:ctx\.)?r\d+)\.s64\s*=\s*(-?\d+);')
-        addi_re = re.compile(r'^\t((?:ctx\.)?r\d+)\.s64\s*=\s*((?:ctx\.)?r\d+)\.s64\s*\+\s*(-?\d+);')
-        ori_re = re.compile(r'^\t((?:ctx\.)?r\d+)\.u64\s*=\s*((?:ctx\.)?r\d+)\.u64\s*\|\s*(\d+);')
-        load_re = re.compile(r'REX_LOAD(?:_D)?_(U32|U64|F32)\(((?:ctx\.)?r\d+)\.u32(?:\s*\+\s*(-?\d+)|\s*-\s*(\d+)|,\s*(-?\d+))?\)')
-        res = []
-        for ln in body:
-            note = ''
-            mc = const_re.match(ln)
-            ma = addi_re.match(ln) if not mc else None
-            mo = ori_re.match(ln) if not mc and not ma else None
-            if mc:
-                reg_val[mc.group(1)] = int(mc.group(2)) & 0xFFFFFFFF
-            elif ma and ma.group(2) in reg_val:
-                val = (reg_val[ma.group(2)] + int(ma.group(3))) & 0xFFFFFFFF
-                reg_val[ma.group(1)] = val
-                if img_base <= val < img_base + len(img):
-                    s = read_img_cstr(val)
-                    if s:
-                        note = f'  // -> 0x{val:08X} "{s}"'
-                    else:
-                        u32 = read_img_be32(val)
-                        f32 = read_img_f32(val)
-                        if u32 is not None:
-                            note = f'  // -> 0x{val:08X} u32=0x{u32:08X} f32={f32:.6g}'
-            elif mo and mo.group(2) in reg_val:
-                val = (reg_val[mo.group(2)] | int(mo.group(3))) & 0xFFFFFFFF
-                reg_val[mo.group(1)] = val
-            else:
-                ml = load_re.search(ln)
-                if ml and ml.group(2) in reg_val:
-                    disp = 0
-                    if ml.group(3) is not None:
-                        disp = int(ml.group(3))
-                    elif ml.group(4) is not None:
-                        disp = -int(ml.group(4))
-                    elif ml.group(5) is not None:
-                        disp = int(ml.group(5))
-                    va = (reg_val[ml.group(2)] + disp) & 0xFFFFFFFF
-                    if img_base <= va < img_base + len(img):
-                        if ml.group(1) == 'U64':
-                            f64 = read_img_f64(va)
-                            note = f'  // @0x{va:08X} f64={f64:.6g}'
-                        else:
-                            u32 = read_img_be32(va)
-                            f32 = read_img_f32(va)
-                            note = f'  // @0x{va:08X} u32=0x{u32:08X} f32={f32:.6g}'
-            if ln.startswith('loc_') or '(ctx, base' in ln or 'REX_CALL_INDIRECT' in ln:
-                reg_val.clear()
-            res.append(ln + note)
-        return res
-
-    # --- SECTION 3: Octree / Visibility Cluster Map (0x825DF000..0x825E6000) ---
-    seeds = ['sub_825E1EF0', 'sub_825E2298', 'sub_825E24C0', 'sub_825E26B0', 'sub_825E2838', 'sub_8267A970']
-    out.append('\n==================== 2. OCTREE CALL GRAPH & VTABLE XREFS ====================')
-    for sd in seeds:
-        c_up = callers.get(sd, [])
-        c_dn = callees.get(sd, [])
-        out.append(f'SEED {sd} ({len(func_bodies.get(sd, []))} lines):')
-        out.append(f'  callers ({len(c_up)}): {", ".join(c_up[:20])}')
-        for up1 in c_up[:8]:
-            up2 = callers.get(up1, [])
-            out.append(f'    caller-of-{up1} ({len(up2)}): {", ".join(up2[:12])}')
-        out.append(f'  callees ({len(c_dn)}): {", ".join(c_dn[:20])}')
-        # Search for 32-bit BE pointer to this function in default_image.bin (vtable / func-ptr refs)
-        va = int(sd[4:], 16)
-        needle = struct.pack('>I', va)
-        vxrefs = []
-        pos = 0
-        while len(vxrefs) < 12:
-            idx = img.find(needle, pos)
-            if idx < 0:
-                break
-            vxrefs.append(f'0x{img_base + idx:08X}')
-            pos = idx + 4
-        if vxrefs:
-            out.append(f'  image ptr/vtable xrefs: {", ".join(vxrefs)}')
-
-    out.append('\n--- NEIGHBOR FUNCTIONS IN 0x825DF000..0x825E6000 ---')
-    for fn in sorted(func_bodies.keys()):
-        va = int(fn[4:], 16)
-        if 0x825DF000 <= va <= 0x825E6000:
-            body = func_bodies[fn]
-            fp_ops = sum(1 for l in body if ('.f32' in l or '.f64' in l or 'simde_mm_' in l))
-            c_up = callers.get(fn, [])
-            c_dn = callees.get(fn, [])
-            out.append(
-                f'  {fn}: lines={len(body):4d} fp={fp_ops:3d} '
-                f'in={len(c_up):2d}({",".join(c_up[:3])}) '
-                f'out={len(c_dn):2d}({",".join(c_dn[:4])})'
-            )
-
-    # --- SECTION 4: Full Annotated C++ of Seeds + Callers + Callees ---
-    dump_order: list[tuple[str, str]] = []
-    added: set[str] = set()
-
-    def enqueue(fn: str, role: str, max_lines: int = 320):
-        if fn in added or fn not in func_bodies:
-            return
-        added.add(fn)
-        dump_order.append((fn, role))
-
-    for sd in seeds:
-        enqueue(sd, 'SEED')
-    for sd in seeds:
-        for up in callers.get(sd, [])[:8]:
-            enqueue(up, f'CALLER_OF_{sd}')
-    for sd in ('sub_825E2298', 'sub_825E2838', 'sub_825E1EF0'):
-        for up in callers.get(sd, [])[:6]:
-            for up2 in callers.get(up, [])[:4]:
-                if len(func_bodies.get(up2, [])) <= 450:
-                    enqueue(up2, f'CALLER2_OF_{up}')
-    for sd in ('sub_825E1EF0', 'sub_825E24C0'):
-        for dn in callees.get(sd, [])[:8]:
-            if len(func_bodies.get(dn, [])) <= 350:
-                enqueue(dn, f'CALLEE_OF_{sd}')
-
-    out.append(f'\n==================== 3. ANNOTATED DECOMPILED FUNCTIONS ({len(dump_order)}) ====================')
-    for fn, role in dump_order:
-        body = func_bodies[fn]
-        out.append(f'\n>>> {fn} [{role}] (lines={len(body)}, callers={callers.get(fn, [])[:8]}, callees={callees.get(fn, [])[:10]}) <<<')
-        ann = annotate_body(body)
-        limit = 340 if role == 'SEED' else 240
-        out.extend(ann[:limit])
-        if len(ann) > limit:
-            out.append(f'... <truncated {len(ann) - limit} lines>')
-
-    # --- SECTION 5: String & XRef Search for DrawDistance / LOD / Culling / FarClip ---
-    out.append('\n==================== 4. ENGINE CULLING / LOD / DRAW-DISTANCE STRINGS ====================')
-    str_re = re.compile(
-        rb'[ -~]{0,30}(?:octree|drawdist|draw_dist|viewdist|view_dist|clipdist|farclip|far_clip|farplane|far_plane|'
-        rb'cull|frustum|loddist|lod_dist|lodbias|lod_bias|shadowdist|shadow_dist|maxdist|max_dist|fadedist|fade_dist|'
-        rb'visibility|renderrange|render_range)[ -~]{0,30}',
-        re.IGNORECASE,
-    )
-    found_strs: list[tuple[int, str]] = []
-    seen_s: set[str] = set()
-    for sm in str_re.finditer(img):
-        # Backtrack to NUL-terminated string start
-        s0 = img.rfind(b'\x00', max(0, sm.start() - 48), sm.start())
-        s0 = 0 if s0 < 0 else s0 + 1
-        s1 = img.find(b'\x00', sm.end(), min(len(img), sm.end() + 48))
-        if s1 < 0:
-            s1 = sm.end()
-        raw = img[s0:s1]
-        if not (4 <= len(raw) <= 96) or not all(32 <= b < 127 for b in raw):
-            continue
-        txt = raw.decode('ascii', errors='ignore')
-        if txt in seen_s:
-            continue
-        seen_s.add(txt)
-        found_strs.append((img_base + s0, txt))
-        if len(found_strs) >= 120:
-            break
-
-    # Cross-reference string VAs in generated C++ (search hi16 + lo16 pairs)
-    str_va_set = {va for va, _ in found_strs}
-    str_xrefs: dict[int, list[str]] = {va: [] for va in str_va_set}
-    if found_strs:
-        const_r = re.compile(r'^\t((?:ctx\.)?r\d+)\.s64\s*=\s*(-?\d+);')
-        add_r = re.compile(r'^\t((?:ctx\.)?r\d+)\.s64\s*=\s*((?:ctx\.)?r\d+)\.s64\s*\+\s*(-?\d+);')
-        or_r = re.compile(r'^\t((?:ctx\.)?r\d+)\.u64\s*=\s*((?:ctx\.)?r\d+)\.u64\s*\|\s*(\d+);')
-        for fn, body in func_bodies.items():
-            rv: dict[str, int] = {}
-            for ln in body:
-                m1 = const_r.match(ln)
-                if m1:
-                    rv[m1.group(1)] = int(m1.group(2)) & 0xFFFFFFFF
-                    continue
-                m2 = add_r.match(ln)
-                if m2 and m2.group(2) in rv:
-                    v = (rv[m2.group(2)] + int(m2.group(3))) & 0xFFFFFFFF
-                    rv[m2.group(1)] = v
-                    if v in str_xrefs and len(str_xrefs[v]) < 8 and fn not in str_xrefs[v]:
-                        str_xrefs[v].append(fn)
-                    continue
-                m3 = or_r.match(ln)
-                if m3 and m3.group(2) in rv:
-                    v = (rv[m3.group(2)] | int(m3.group(3))) & 0xFFFFFFFF
-                    rv[m3.group(1)] = v
-                    if v in str_xrefs and len(str_xrefs[v]) < 8 and fn not in str_xrefs[v]:
-                        str_xrefs[v].append(fn)
-
-    for va, txt in found_strs:
-        xr = str_xrefs.get(va, [])
-        xr_s = f'  <- xrefs: {", ".join(xr)}' if xr else ''
-        out.append(f'  0x{va:08X}: "{txt}"{xr_s}')
-
-    RE_DRAW_DIST_OUT.write_text('\n'.join(out) + '\n', encoding='utf-8')
-    print(f'[RE][OK] Written {RE_DRAW_DIST_OUT} ({RE_DRAW_DIST_OUT.stat().st_size / 1024:.1f} KB, {len(out)} lines)', flush=True)
-
-
 
 def build_host_shader_tools(gen, ccache_flags, jobs):
     """Собирает shader_compress и smolv_encode как хостовые macOS-утилиты для шага шейдер-кэша."""
@@ -1097,8 +734,11 @@ def build_metal_shader_library(jobs: int, spirv_opt: Path | None = None) -> Path
     if overrides_dir.is_dir():
         extra_args.extend(['--overrides-dir', overrides_dir])
     fast_ps = ENV.get('NARUTO_FAST_MATH_PS', 'safe').strip() or 'safe'
-    fp16_ps = ENV.get('NARUTO_FP16_PS', 'medium').strip() or 'medium'
+    fp16_ps = ENV.get('NARUTO_FP16_PS', 'all').strip() or 'all'
     extra_args.extend(['--fast-math-ps', fast_ps, '--fp16-ps', fp16_ps])
+    dump_spec = ENV.get('NARUTO_DUMP_SHADERS', '').strip()
+    if dump_spec:
+        extra_args.extend(['--dump-shaders', dump_spec, '--dump-dir', ROOT / 'dist/dumped_shaders'])
     run(
         'python3', script,
         '--spv-dir', spv_dir,
@@ -1256,8 +896,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
     parser.add_argument('--audit-only', action='store_true')
-    parser.add_argument('--re-draw-distance', action='store_true',
-                        help='Быстрый RE-дамп октодерева, камеры, LOD и дальности прорисовки (~35 сек)')
+    parser.add_argument('--dump-shaders-only', type=str, default='',
+                        help='Быстрая выгрузка .metal исходников из кэша shader-store без сборки IPA (~25 сек)')
     parser.add_argument('--fast-dev', action='store_true',
                         help='Отключает -flto=thin для ускорения линковки при отладке')
     parser.add_argument('--full-lto', action='store_true',
@@ -1274,6 +914,31 @@ def main():
                         help='Отключает автодетект флагов codegen_flavor.toml (cr/ctr/xer/non_volatile_as_local, skip_msr и др.)')
     args = parser.parse_args()
 
+    if args.dump_shaders_only:
+        opt_bin = BUILD / 'spirv-tools/tools/spirv-opt'
+        extra_d = ['--spirv-opt', opt_bin] if opt_bin.is_file() else []
+        ov_dir = ROOT / 'shader_overrides'
+        if ov_dir.is_dir():
+            extra_d.extend(['--overrides-dir', ov_dir])
+        fast_ps = ENV.get('NARUTO_FAST_MATH_PS', 'safe').strip() or 'safe'
+        fp16_ps = ENV.get('NARUTO_FP16_PS', 'all').strip() or 'all'
+        run(
+            'python3', ROOT / 'build_metal_shaders.py',
+            '--spv-dir', BUILD / 'app-ios/shader_cache/work/spirv/spirv',
+            '--passes-metal', ROOT / 'metal_passes.metal',
+            '--out', BUILD / 'app-ios/NarutoShaders.metallib',
+            '--work', BUILD / 'metal-shaders-work',
+            '--store', BUILD / 'shader-store',
+            '--fast-math-ps', fast_ps,
+            '--fp16-ps', fp16_ps,
+            '--dump-shaders', args.dump_shaders_only,
+            '--dump-dir', ROOT / 'dist/dumped_shaders',
+            '--dump-only',
+            *extra_d,
+            '--jobs', str(args.jobs),
+        )
+        return
+
     checkout(MACOS_PORT, 'https://github.com/QRMods/naruto-rise-macos.git')
     sources = json.loads((MACOS_PORT / 'sources.json').read_text())
     checkout(PC, sources['pc']['url'], sources['pc']['commit'])
@@ -1287,9 +952,6 @@ def main():
 
     if args.audit_only:
         run_audit()
-        return
-    if args.re_draw_distance:
-        run_re_draw_distance_dump(args.jobs)
         return
 
     prepare_game_files()
@@ -1475,7 +1137,7 @@ def main():
     h_sdk = hashlib.sha256()
     h_sdk.update((ROOT / 'ios_patcher.py').read_bytes())
     h_sdk.update(best_cpu.encode())
-    h_sdk.update(b'perf_v23_9_ultra_zero_fpcr_phys_pool_v2')
+    h_sdk.update(b'perf_v25_0_icache256_zero_fpcr_phys_pool')
     h_sdk.update(b'fz_on' if use_perm_fz else b'fz_off')
     h_sdk.update(pgo_tag.encode())
     h_sdk.update(b'fast_dev' if args.fast_dev else (b'full_lto' if use_full_lto else b'thin_lto'))
