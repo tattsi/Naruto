@@ -21,7 +21,7 @@
 
 namespace {
 
-constexpr int kVPadConfigVersion = 15;
+constexpr int kVPadConfigVersion = 16;
 
 enum VPadControlId {
     VPAD_CTL_LSTICK = 0,
@@ -176,8 +176,8 @@ static VPadItemConfig defaultItemFor(int idx) {
     switch (idx) {
         case VPAD_CTL_LB:     c.nx = 0.076; c.ny = 0.355; c.scale = 1.00; break;
         case VPAD_CTL_LT:     c.nx = 0.180; c.ny = 0.355; c.scale = 1.00; break;
-        case VPAD_CTL_LSTICK: c.nx = 0.104; c.ny = 0.735; c.scale = 1.00; break;
-        case VPAD_CTL_DPAD:   c.nx = 0.275; c.ny = 0.725; c.scale = 1.00; break;
+        case VPAD_CTL_LSTICK: c.nx = 0.165; c.ny = 0.755; c.scale = 1.00; break;
+        case VPAD_CTL_DPAD:   c.nx = 0.305; c.ny = 0.755; c.scale = 1.00; break;
 
         case VPAD_CTL_RT:     c.nx = 0.815; c.ny = 0.320; c.scale = 1.00; break;
         case VPAD_CTL_RB:     c.nx = 0.918; c.ny = 0.320; c.scale = 1.00; break;
@@ -416,8 +416,20 @@ static void loadAllLocked() {
         parseProfileDictLocked(profDict);
     }
     if (ver < kVPadConfigVersion) {
-        // v14 -> v15: keep user's button positions/scales, enforce R-Stick visible + gray theme except ABXY
-        vpadState().profile.items[VPAD_CTL_RSTICK].hidden = false;
+        if (ver < 15) {
+            // v14 -> v15: keep user's button positions/scales, enforce R-Stick visible + gray theme except ABXY
+            vpadState().profile.items[VPAD_CTL_RSTICK].hidden = false;
+        }
+        if (ver < 16) {
+            // v15 -> v16: match L-Stick size to R-Stick (112pt) & shift L-Stick inward for thumb ergonomics
+            VPadItemConfig defL = defaultItemFor(VPAD_CTL_LSTICK);
+            vpadState().profile.items[VPAD_CTL_LSTICK].nx = defL.nx;
+            vpadState().profile.items[VPAD_CTL_LSTICK].ny = defL.ny;
+            vpadState().profile.items[VPAD_CTL_LSTICK].scale = defL.scale;
+            VPadItemConfig defD = defaultItemFor(VPAD_CTL_DPAD);
+            vpadState().profile.items[VPAD_CTL_DPAD].nx = defD.nx;
+            vpadState().profile.items[VPAD_CTL_DPAD].ny = defD.ny;
+        }
         saveAllLocked();
     }
 }
@@ -1721,7 +1733,7 @@ void naruto_ios_pause_sdl_audio(bool pause) {
         }
         _selectedCtl = VPAD_CTL_LT;
         // Pro Large Ergonomic Size Hierarchy v10 (pt) for iPhone 17 landscape
-        _baseSizes[VPAD_CTL_LSTICK] = CGSizeMake(140, 140);
+        _baseSizes[VPAD_CTL_LSTICK] = CGSizeMake(112, 112);
         _baseSizes[VPAD_CTL_RSTICK] = CGSizeMake(112, 112);
         _baseSizes[VPAD_CTL_DPAD]   = CGSizeMake(104, 104);
         _baseSizes[VPAD_CTL_X]      = CGSizeMake(62,  62); // Main Attack

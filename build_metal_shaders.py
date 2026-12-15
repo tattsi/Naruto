@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v25.2 ULTIMATE-MAX: HALF-TEX+A2C-SINK+MSL-EZ+HALF4-OUT+FAST-OVR)."""
+"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v25.5 FINAL-A19: CLEAN-MSL+VS-OPT+VSC-CSE+HALF4-REGS+EARLY-DISCARD+PSC-CSE+FP16-SFU+26OVR)."""
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -389,17 +389,18 @@ _SPEC_TAIL_BLOCK_PAT = re.compile(
 _CLAMP_HALF_INF_PAT = re.compile(
     r'half\(-3\.4028234663852885981170418348452e\+38\)\s*,\s*half\(3\.4028234663852885981170418348452e\+38\)'
 )
-_MAX_SELF_PAT = re.compile(r'\b(?:precise::)?max\(([_A-Za-z][A-Za-z0-9_.]*)\s*,\s*\1\)')
+_MAX_SELF_PAT = re.compile(
+    r'\b(?:precise::)?max\(((?:half[234]?\([_A-Za-z0-9_.]+\)(?:\.[xyzw]{1,4})?|[_A-Za-z][A-Za-z0-9_.]*))\s*,\s*\1\)'
+)
 _OUT_COLOR0_F4_PAT = re.compile(r'^([ \t]*)float4(\s+out_var_SV_Target0\s*\[\[color\(0\)\]\]\s*;)', re.MULTILINE)
 _OUT_COLOR0_ASSIGN_PAT = re.compile(r'^([ \t]*out\.out_var_SV_Target0\s*=\s*)(?!half4\()([^;\n]+);', re.MULTILINE)
-
 
 _GETW_A2C_BLOCK_PAT = re.compile(
     r'^[ \t]*uint2\s+(_\d+)\s*=\s*uint2\((g_Texture2DDescriptorHeap\[[^\]]+\])\.get_width\(\),\s*\2\.get_height\(\)\);\n'
     r'[ \t]*uint2\s+(_\d+);\n'
     r'[ \t]*\3\.x\s*=\s*\1\.x;\n'
     r'[ \t]*\3\.y\s*=\s*\1\.y;\n'
-    r'[ \t]*float2\s+(_\d+)\s*=\s*float2\(\3\)\s*\*\s*(in\.in_var_[A-Za-z0-9_]+\.[xyzw]{2});\n',
+    r'[ \t]*float2\s+(_\d+)\s*=\s*float2\(\3\)\s*\*\s*((?:in\.in_var_[A-Za-z0-9_]+|_\d+)\.[xyzw]{2});\n',
     re.MULTILINE,
 )
 _BARE_F4_SAMPLE_PAT = re.compile(
@@ -407,12 +408,30 @@ _BARE_F4_SAMPLE_PAT = re.compile(
     re.MULTILINE,
 )
 _SAMPLE_CALL_CHECK_PAT = re.compile(r'g_Texture(?:2D|Cube)DescriptorHeap\[[^\]]+\]\.sample\(')
+_PSC_F4_LOAD_PAT = re.compile(
+    r'^(    )float4 (_\d+) = \*\(reinterpret_cast<const constant float4\*>\(g_PushConstants\.PixelShaderConstants(?:\s*\+\s*(\d+)ul)?\)\);$'
+)
+_PSC_PTR0_PAT = re.compile(
+    r'^(    )const constant float4\* (_\d+) = reinterpret_cast<const constant float4\*>\(g_PushConstants\.PixelShaderConstants\);$',
+    re.MULTILINE,
+)
+_RO_F4_LIT_VEC_PAT = re.compile(
+    r'^    float4 (_\d+) = float4\((-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\);$',
+    re.MULTILINE,
+)
+_F4_WRAP_SAMPLE_PAT = re.compile(
+    r'^    float4 (_\d+) = float4\((g_Texture(?:2D|Cube)DescriptorHeap\[[^\]]+\]\.sample\([^;\n]+\))\);$',
+    re.MULTILINE,
+)
+_FP16_RSQRT_PAT = re.compile(r'half\(rsqrt\(float\(abs\((half\([^()]+\))\)\)\)\)')
+_FP16_SQRT_PAT = re.compile(r'(?<!r)sqrt\(float\(abs\((half\([^()]+\))\)\)\)')
+_FP16_LOG2_PAT = re.compile(r'half\(log2\(float\(abs\((half\([^()]+\))\)\)\)\)')
+_HALF_FLOAT_LIT_PAT = re.compile(r'\bhalf([234]?)\(float\1\((-?\d+(?:\.\d+)?)\)\)')
 
 
 def _sink_get_width_into_a2c(msl: str) -> str:
-    """v25.2 A2C Sinking: moves unconditional `.get_width()/.get_height()` texture dimension queries
-    strictly inside the `if (_a2c != 0u)` branch so alpha-test foliage (`spec2`, 1,200+ draws/frame
-    in Konoha) and opaque pixels NEVER waste TMU dimension reads."""
+    """v25.3 A2C Sinking v2: moves unconditional `.get_width()/.get_height()` texture dimension queries
+    (both `in.in_var_*` and immutable local `_N.xy` UVs) strictly inside `if (_a2c != 0u)`."""
     if '.get_width()' not in msl:
         return msl
     m_a2c = _SPEC_A2C_DECL_PAT.search(msl)
@@ -423,7 +442,6 @@ def _sink_get_width_into_a2c(msl: str) -> str:
     if not m_gw:
         return msl
     tex_expr, var_d, uv_expr = m_gw.group(2), m_gw.group(4), m_gw.group(5)
-    # Verify var_d is ONLY used in dfdx(var_d) and dfdy(var_d) inside the A2C block
     if len(re.findall(rf'\b{re.escape(var_d)}\b', msl)) != 3:
         return msl
     a2c_pat = re.compile(
@@ -432,9 +450,18 @@ def _sink_get_width_into_a2c(msl: str) -> str:
     m_if = a2c_pat.search(msl)
     if not m_if:
         return msl
+    between = msl[m_gw.end():m_if.start()]
+    if uv_expr.startswith('_'):
+        uv_base = uv_expr.split('.')[0]
+        if re.search(rf'\b{re.escape(uv_base)}(?:\.[xyzw]+)?\s*=(?!=)', between):
+            return msl
+    idx_m = re.search(r'\[(\*?_\d+)\]', tex_expr)
+    if idx_m:
+        idx_var = idx_m.group(1).lstrip('*')
+        if re.search(rf'\b{re.escape(idx_var)}\s*=(?!=)', between):
+            return msl
     indent = m_if.group(2)
     sunk_decl = f'{indent}float2 {var_d} = float2({tex_expr}.get_width(), {tex_expr}.get_height()) * {uv_expr};\n'
-    # Remove original 5-line block, then inject 1-line sunk_decl inside if (_a2c != 0u)
     s = msl[:m_gw.start()] + msl[m_gw.end():]
     s, n = a2c_pat.subn(lambda mo: mo.group(1) + sunk_decl + mo.group(2) + mo.group(3), s, count=1)
     return s if n == 1 else msl
@@ -447,8 +474,6 @@ def _upgrade_textures_to_half(msl: str) -> str:
         return msl
     if '.read(' in msl or '.gather(' in msl or '.sample_compare(' in msl or 'depth2d' in msl or 'depthcube' in msl:
         return msl
-    # Safety guard: ensure EVERY `.sample(` call is either already inside `half4(...)` / `float4(...)`
-    # or is a standalone `float4 _N = g_Texture...sample(...);` assignment!
     for ln in msl.splitlines():
         if _SAMPLE_CALL_CHECK_PAT.search(ln):
             if 'half4(g_Texture' in ln or 'float4(g_Texture' in ln or _BARE_F4_SAMPLE_PAT.match(ln):
@@ -464,32 +489,539 @@ def _upgrade_textures_to_half(msl: str) -> str:
     return s
 
 
-def optimize_msl_ps_peephole(msl: str, promote_half4_out: bool = True, promote_half_tex: bool = True) -> str:
-    """v25.2 Global MSL Peephole Optimizer for all ~1,791 color-safe fast-math fragment shaders:
-    1. Fixes 1,866+ half(+-3.4e38) INF-overflow clamps -> half(-65504.0h), half(65504.0h)
-    2. Simplifies Xenos mov-as-max (`precise::max(x, x)` / `max(x, x)`) -> `(x)`
-    3. Cleans `half3(float3(0.0/1.0))` -> `half3(0.0h/1.0h)`
-    4. Sinks `.get_width()/.get_height()` inside `if (_a2c != 0u)` (huge win for alpha-test foliage!)
-    5. Upgrades `texture2d<float>` / `texturecube<float>` -> `<half>` (native 16-bit TMU sampling)
-    6. Promotes `float4 out_var_SV_Target0 [[color(0)]]` -> `half4` (halves RGBA8Unorm TBDR tile regs)."""
-    s = _CLAMP_HALF_INF_PAT.sub('half(-65504.0h), half(65504.0h)', msl)
-    s = _MAX_SELF_PAT.sub(r'(\1)', s)
-    s = (
-        s.replace('half3(float3(0.0))', 'half3(0.0h)')
-         .replace('half3(float3(1.0))', 'half3(1.0h)')
-         .replace('half4(float4(0.0))', 'half4(0.0h)')
-         .replace('half4(float4(1.0))', 'half4(1.0h)')
-         .replace('half4(float4(-1.0))', 'half4(-1.0h)')
+def _cse_and_half_promote_psc(msl: str) -> str:
+    """v25.3 PixelShaderConstants CSE & FP16 Constant Promotion:
+    1. Eliminates ~13,150 redundant identical top-level PixelShaderConstants loads across 1,708 PS.
+    2. Promotes top-level float4 constant loads (and base ptr +0) used solely via `half4(_N)` / `half4(*_N)`
+       directly to `const half4`, halving constant-buffer register footprint on Apple A19."""
+    if 'PixelShaderConstants' not in msl:
+        return msl
+    lines = msl.splitlines()
+    first_for_offset: dict[str, str] = {}
+    dup_replacements: dict[str, str] = {}
+    remove_indices: set[int] = set()
+    seen_branch = False
+
+    for idx, ln in enumerate(lines):
+        if ln.startswith(('    if ', '    if(', '    for ', '    for(', '    while ', '    while(', '    switch ')):
+            seen_branch = True
+        if seen_branch:
+            continue
+        m = _PSC_F4_LOAD_PAT.match(ln)
+        if not m:
+            continue
+        var, off = m.group(2), (m.group(3) or '0')
+        tail_txt = '\n'.join(lines[idx + 1:])
+        if re.search(rf'\b{re.escape(var)}(?:\.[xyzw]+)?\s*=(?!=)', tail_txt):
+            continue
+        if re.search(rf'&\s*{re.escape(var)}\b', tail_txt):
+            continue
+        if off in first_for_offset:
+            dup_replacements[var] = first_for_offset[off]
+            remove_indices.add(idx)
+        else:
+            first_for_offset[off] = var
+
+    if dup_replacements:
+        dup_pat = re.compile(r'\b(' + '|'.join(re.escape(k) for k in sorted(dup_replacements, key=len, reverse=True)) + r')\b')
+        lines = [dup_pat.sub(lambda mo: dup_replacements[mo.group(1)], ln) for idx, ln in enumerate(lines) if idx not in remove_indices]
+
+    full_txt = '\n'.join(lines)
+    for var in list(first_for_offset.values()):
+        decl_pat = re.compile(
+            rf'^    float4 {re.escape(var)} = (\*\(reinterpret_cast<const constant float4\*>\(g_PushConstants\.PixelShaderConstants(?:\s*\+\s*\d+ul)?\)\));$',
+            re.MULTILINE,
+        )
+        md = decl_pat.search(full_txt)
+        if not md:
+            continue
+        rest = full_txt[md.end():]
+        bare_cnt = len(re.findall(rf'\b{re.escape(var)}\b', rest))
+        h4_cnt = len(re.findall(rf'\bhalf4\({re.escape(var)}\)', rest))
+        if bare_cnt > 0 and bare_cnt == h4_cnt:
+            new_decl = f'    const half4 {var} = half4({md.group(1)});'
+            rest_new = re.sub(rf'\bhalf4\({re.escape(var)}\)', var, rest)
+            full_txt = full_txt[:md.start()] + new_decl + rest_new
+
+    for mp in list(_PSC_PTR0_PAT.finditer(full_txt)):
+        var = mp.group(2)
+        m_cur = re.search(
+            rf'^    const constant float4\* {re.escape(var)} = reinterpret_cast<const constant float4\*>\(g_PushConstants\.PixelShaderConstants\);$',
+            full_txt,
+            re.MULTILINE,
+        )
+        if not m_cur:
+            continue
+        rest = full_txt[m_cur.end():]
+        bare_cnt = len(re.findall(rf'\b{re.escape(var)}\b', rest))
+        h4_cnt = len(re.findall(rf'\bhalf4\(\*{re.escape(var)}\)', rest))
+        if bare_cnt > 0 and bare_cnt == h4_cnt:
+            new_decl = f'    const half4 {var} = half4(*(reinterpret_cast<const constant float4*>(g_PushConstants.PixelShaderConstants)));'
+            rest_new = re.sub(rf'\bhalf4\(\*{re.escape(var)}\)', var, rest)
+            full_txt = full_txt[:m_cur.start()] + new_decl + rest_new
+
+    if msl.endswith('\n') and not full_txt.endswith('\n'):
+        full_txt += '\n'
+    return full_txt
+
+
+def _promote_ro_f4_to_half(msl: str) -> str:
+    """v25.3 Promotes immutable float4 literal vectors and float4(half_tex.sample(...)) temporaries
+    directly to `const half4` when every use is strictly `half(...)` / `half4(...)`."""
+    s = msl
+    for m in list(_RO_F4_LIT_VEC_PAT.finditer(s)):
+        var = m.group(1)
+        m_cur = re.search(
+            rf'^    float4 {re.escape(var)} = float4\((-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\);$',
+            s,
+            re.MULTILINE,
+        )
+        if not m_cur:
+            continue
+        raw_vals = [m_cur.group(k) for k in (1, 2, 3, 4)]
+        if any(abs(float(rv)) > 65504.0 for rv in raw_vals):
+            continue
+        rest = s[m_cur.end():]
+        if re.search(rf'\b{re.escape(var)}(?:\.[xyzw]+)?\s*=(?!=)', rest):
+            continue
+        bare_cnt = len(re.findall(rf'\b{re.escape(var)}\b', rest))
+        h_comp_cnt = len(re.findall(rf'\bhalf\({re.escape(var)}\.[xyzw]\)', rest))
+        h4_cnt = len(re.findall(rf'\bhalf4\({re.escape(var)}\)', rest))
+        if bare_cnt > 0 and bare_cnt == (h_comp_cnt + h4_cnt):
+            vals = ', '.join(f'{rv}h' for rv in raw_vals)
+            new_decl = f'    const half4 {var} = half4({vals});'
+            rest_new = re.sub(rf'\bhalf\(({re.escape(var)}\.[xyzw])\)', r'\1', rest)
+            rest_new = re.sub(rf'\bhalf4\({re.escape(var)}\)', var, rest_new)
+            s = s[:m_cur.start()] + new_decl + rest_new
+
+    if 'texture2d<half>' in s or 'texturecube<half>' in s:
+        for m in list(_F4_WRAP_SAMPLE_PAT.finditer(s)):
+            var = m.group(1)
+            m_cur = re.search(
+                rf'^    float4 {re.escape(var)} = float4\((g_Texture(?:2D|Cube)DescriptorHeap\[[^\]]+\]\.sample\([^;\n]+\))\);$',
+                s,
+                re.MULTILINE,
+            )
+            if not m_cur:
+                continue
+            rest = s[m_cur.end():]
+            if re.search(rf'\b{re.escape(var)}(?:\.[xyzw]+)?\s*=(?!=)', rest):
+                continue
+            bare_cnt = len(re.findall(rf'\b{re.escape(var)}\b', rest))
+            h4_cnt = len(re.findall(rf'\bhalf4\({re.escape(var)}\)', rest))
+            if bare_cnt > 0 and bare_cnt == h4_cnt:
+                new_decl = f'    const half4 {var} = {m_cur.group(1)};'
+                rest_new = re.sub(rf'\bhalf4\({re.escape(var)}\)', var, rest)
+                s = s[:m_cur.start()] + new_decl + rest_new
+    return s
+
+
+def _rewrite_clamp01_to_saturate(msl: str) -> str:
+    """v25.3 Rewrites balanced `clamp(X, halfN(0.0h?), halfN(1.0h?))` -> `saturate(X)` (0-cycle ALU mod on A19)."""
+    if 'clamp(' not in msl:
+        return msl
+    out: list[str] = []
+    i = 0
+    n = len(msl)
+    while i < n:
+        idx = msl.find('clamp(', i)
+        if idx == -1:
+            out.append(msl[i:])
+            break
+        if idx > 0 and (msl[idx - 1].isalnum() or msl[idx - 1] == '_'):
+            out.append(msl[i:idx + 6])
+            i = idx + 6
+            continue
+        depth = 1
+        j = idx + 6
+        while j < n and depth > 0:
+            ch = msl[j]
+            if ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth -= 1
+            j += 1
+        if depth != 0:
+            out.append(msl[i:])
+            break
+        inner_opt = _rewrite_clamp01_to_saturate(msl[idx + 6:j - 1])
+        args: list[str] = []
+        d2 = 0
+        s0 = 0
+        for k, ch in enumerate(inner_opt):
+            if ch == '(':
+                d2 += 1
+            elif ch == ')':
+                d2 -= 1
+            elif ch == ',' and d2 == 0:
+                args.append(inner_opt[s0:k])
+                s0 = k + 1
+        args.append(inner_opt[s0:])
+        if len(args) == 3:
+            a1, a2 = args[1].strip(), args[2].strip()
+            m1 = re.fullmatch(r'half([234]?)\(0\.0h?\)', a1)
+            m2 = re.fullmatch(r'half([234]?)\(1\.0h?\)', a2)
+            if m1 and m2 and m1.group(1) == m2.group(1):
+                out.append(msl[i:idx])
+                out.append(f'saturate({args[0].strip()})')
+                i = j
+                continue
+        out.append(msl[i:idx])
+        out.append(f'clamp({inner_opt})')
+        i = j
+    return ''.join(out)
+
+
+
+_VSC_F4_LOAD_PAT = re.compile(
+    r'^(    )float4 (_\d+) = \*\(reinterpret_cast<const constant float4\*>\(g_PushConstants\.VertexShaderConstants(?:\s*\+\s*(\d+)ul)?\)\);$'
+)
+_LOCAL_F4_DECL_PAT = re.compile(r'^    float4 (_\d+) = ([^;\n]+);$')
+_LOCAL_F4_COPY_PAT = re.compile(r'^    float4 (_\d+) = (_\d+);$')
+_EARLY_OC0_W_PAT = re.compile(
+    r'^(    float4 param_var_oC0;\n    param_var_oC0\.w = [^;\n]+;\n)',
+    re.MULTILINE,
+)
+_STD_TAIL_SPLIT_PAT = re.compile(
+    r'\n(    if \((_\d+) != 0u\)\n    \{\n        float (_\d+) = \*\(reinterpret_cast<const constant float\*>\(g_PushConstants\.SharedConstants \+ 272ul\)\);\n        if \(\(param_var_oC0\.w - \3\) < 0\.0\)\n        \{\n            discard_fragment\(\);\n        \}\n    \}\n    else\n    \{\n)(        if \((_\d+) != 0u\)\n        \{[^{}]*\}\n)(    \})',
+    re.DOTALL,
+)
+
+
+def _strip_outer_call(expr: str, prefix: str) -> str | None:
+    if not (expr.startswith(prefix) and expr.endswith(')')):
+        return None
+    depth = 0
+    for k in range(len(prefix) - 1, len(expr)):
+        ch = expr[k]
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth == 0:
+                return expr[len(prefix):-1] if k == len(expr) - 1 else None
+    return None
+
+
+_HALF4_FLOAT4_LIT4_PAT = re.compile(
+    r'\bhalf4\(float4\((-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\)\)'
+)
+
+
+def _clean_redundant_half_casts(msl: str) -> str:
+    """v25.5 Collapses redundant `half4(half4(X))` -> `half4(X)`, `half(half(X))` -> `half(X)`,
+    and `half4(float4(a, b, c, d))` literal vectors -> `half4(ah, bh, ch, dh)` with exact paren balancing."""
+    def _repl_lit4(m):
+        vals = [m.group(k) for k in (1, 2, 3, 4)]
+        if any(abs(float(v)) > 65504.0 for v in vals):
+            return m.group(0)
+        return 'half4(' + ', '.join(f'{v}h' for v in vals) + ')'
+    s = _HALF4_FLOAT4_LIT4_PAT.sub(_repl_lit4, msl)
+    for outer, inner in (('half4(', 'half4('), ('half(', 'half(')):
+        needle = outer + inner
+        while needle in s:
+            out: list[str] = []
+            i = 0
+            n = len(s)
+            changed = False
+            while i < n:
+                idx = s.find(needle, i)
+                if idx == -1:
+                    out.append(s[i:])
+                    break
+                if idx > 0 and (s[idx - 1].isalnum() or s[idx - 1] == '_'):
+                    out.append(s[i:idx + len(outer)])
+                    i = idx + len(outer)
+                    continue
+                # Find matching close paren for outer call
+                d = 0
+                j = idx + len(outer) - 1
+                while j < n:
+                    if s[j] == '(':
+                        d += 1
+                    elif s[j] == ')':
+                        d -= 1
+                        if d == 0:
+                            break
+                    j += 1
+                if d != 0:
+                    out.append(s[i:])
+                    break
+                inner_str = s[idx + len(outer):j]
+                # Strip outer only if inner call spans the entire inner_str!
+                if _strip_outer_call(inner_str, inner) is not None:
+                    out.append(s[i:idx])
+                    out.append(inner_str)
+                    i = j + 1
+                    changed = True
+                else:
+                    out.append(s[i:idx + len(outer)])
+                    i = idx + len(outer)
+            s = ''.join(out)
+            if not changed:
+                break
+    return s
+
+
+def _cse_vs_constants(msl: str) -> tuple[str, int]:
+    """v25.4 Bit-exact VertexShaderConstants CSE (strict FP32, preserves [[position, invariant]]):
+    Deduplicates identical top-level float4 VertexShaderConstants loads across all 1,513 VS."""
+    if 'VertexShaderConstants' not in msl:
+        return msl, 0
+    lines = msl.splitlines()
+    first_for_offset: dict[str, str] = {}
+    dup_replacements: dict[str, str] = {}
+    remove_indices: set[int] = set()
+    seen_branch = False
+
+    for idx, ln in enumerate(lines):
+        if ln.startswith(('    if ', '    if(', '    for ', '    for(', '    while ', '    while(', '    switch ')):
+            seen_branch = True
+        if seen_branch:
+            continue
+        m = _VSC_F4_LOAD_PAT.match(ln)
+        if not m:
+            continue
+        var, off = m.group(2), (m.group(3) or '0')
+        tail_txt = '\n'.join(lines[idx + 1:])
+        if re.search(rf'\b{re.escape(var)}(?:\.[xyzw]+)?\s*=(?!=)', tail_txt):
+            continue
+        if re.search(rf'&\s*{re.escape(var)}\b', tail_txt):
+            continue
+        if off in first_for_offset:
+            dup_replacements[var] = first_for_offset[off]
+            remove_indices.add(idx)
+        else:
+            first_for_offset[off] = var
+
+    if not dup_replacements:
+        return msl, 0
+    dup_pat = re.compile(r'\b(' + '|'.join(re.escape(k) for k in sorted(dup_replacements, key=len, reverse=True)) + r')\b')
+    out_lines = [
+        dup_pat.sub(lambda mo: dup_replacements[mo.group(1)], ln)
+        for idx, ln in enumerate(lines)
+        if idx not in remove_indices
+    ]
+    out = '\n'.join(out_lines)
+    if msl.endswith('\n'):
+        out += '\n'
+    return out, len(dup_replacements)
+
+
+def _promote_pure_half_f4_regs(msl: str) -> tuple[str, int]:
+    """v25.4 Fixed-Point Pure-Half Scratch Register Promotion:
+    Promotes local `float4 _N` scratch registers & copy aliases to native `half4 _N` whenever
+    EVERY write is `float4(...)`/`float(...)` and EVERY read is strictly `half4(_N)`/`half(_N.c)`
+    or a copy to another promoted `half4` variable. Eliminates ~24,185 FP32 scratch regs across 1,714 PS!"""
+    lines = msl.splitlines()
+    fn_start = -1
+    for idx, ln in enumerate(lines):
+        if ln.startswith('fragment '):
+            fn_start = idx
+            break
+    if fn_start < 0:
+        return msl, 0
+
+    candidates: dict[str, tuple[int, str]] = {}
+    seen_vars: Counter = Counter()
+    for idx in range(fn_start + 1, len(lines)):
+        m = _LOCAL_F4_DECL_PAT.match(lines[idx])
+        if m:
+            v, rhs = m.group(1), m.group(2)
+            seen_vars[v] += 1
+            candidates[v] = (idx, rhs)
+
+    cand_set = {
+        v for v, (idx, rhs) in candidates.items()
+        if seen_vars[v] == 1 and '&' not in rhs
+    }
+    if not cand_set:
+        return msl, 0
+
+    var_lines: dict[str, list[int]] = {v: [] for v in cand_set}
+    tok_re = re.compile(r'\b_\d+\b')
+    for idx in range(fn_start + 1, len(lines)):
+        for tok in set(tok_re.findall(lines[idx])):
+            if tok in var_lines:
+                var_lines[tok].append(idx)
+
+    changed = True
+    while changed:
+        changed = False
+        to_drop: set[str] = set()
+        for v in cand_set:
+            decl_idx, _ = candidates[v]
+            for idx in var_lines[v]:
+                if idx == decl_idx:
+                    continue
+                if idx < decl_idx:
+                    to_drop.add(v)
+                    break
+                ln = lines[idx]
+                s = ln.strip()
+                mc = _LOCAL_F4_COPY_PAT.match(ln)
+                if mc and mc.group(2) == v:
+                    if mc.group(1) not in cand_set:
+                        to_drop.add(v)
+                        break
+                    continue
+                if re.match(rf'^{re.escape(v)}\s*=\s*', s):
+                    if not re.match(rf'^{re.escape(v)}\s*=\s*float4\(', s):
+                        to_drop.add(v)
+                        break
+                    rhs_part = s[s.index('=') + 1:]
+                    cleaned = re.sub(rf'\bhalf4\({re.escape(v)}\)', '', rhs_part)
+                    cleaned = re.sub(rf'\bhalf\({re.escape(v)}\.[xyzw]\)', '', cleaned)
+                    if re.search(rf'\b{re.escape(v)}\b', cleaned):
+                        to_drop.add(v)
+                        break
+                    continue
+                if re.match(rf'^{re.escape(v)}\.[xyzw]\s*=\s*', s):
+                    if not re.match(rf'^{re.escape(v)}\.[xyzw]\s*=\s*float\(', s):
+                        to_drop.add(v)
+                        break
+                    rhs_part = s[s.index('=') + 1:]
+                    cleaned = re.sub(rf'\bhalf4\({re.escape(v)}\)', '', rhs_part)
+                    cleaned = re.sub(rf'\bhalf\({re.escape(v)}\.[xyzw]\)', '', cleaned)
+                    if re.search(rf'\b{re.escape(v)}\b', cleaned):
+                        to_drop.add(v)
+                        break
+                    continue
+                if re.match(rf'^{re.escape(v)}\.[xyzw]+\s*=', s):
+                    to_drop.add(v)
+                    break
+                cleaned = re.sub(rf'\bhalf4\({re.escape(v)}\)', '', s)
+                cleaned = re.sub(rf'\bhalf\({re.escape(v)}\.[xyzw]\)', '', cleaned)
+                if re.search(rf'\b{re.escape(v)}\b', cleaned):
+                    to_drop.add(v)
+                    break
+        if to_drop:
+            cand_set -= to_drop
+            changed = True
+
+    if not cand_set:
+        return msl, 0
+
+    alt = '|'.join(re.escape(v) for v in sorted(cand_set, key=len, reverse=True))
+    re_h4_use = re.compile(rf'\bhalf4\(({alt})\)')
+    re_h1_use = re.compile(rf'\bhalf\(({alt})\.([xyzw])\)')
+    re_whole_assign = re.compile(rf'^([ \t]*)(({alt})\s*=\s*)float4\(')
+    re_comp_assign = re.compile(rf'^([ \t]*)(({alt})\.[xyzw]\s*=\s*)float\(')
+
+    new_lines = list(lines)
+    for idx in range(fn_start + 1, len(new_lines)):
+        ln = new_lines[idx]
+        md = _LOCAL_F4_DECL_PAT.match(ln)
+        if md and md.group(1) in cand_set:
+            v, rhs = md.group(1), md.group(2)
+            rhs = re_h4_use.sub(r'\1', rhs)
+            rhs = re_h1_use.sub(r'\1.\2', rhs)
+            stripped = _strip_outer_call(rhs, 'float4(')
+            if rhs == 'float4(0.0)':
+                new_lines[idx] = f'    half4 {v} = half4(0.0h);'
+            elif rhs in cand_set:
+                new_lines[idx] = f'    half4 {v} = {rhs};'
+            elif stripped is not None and stripped.startswith('half4(') and stripped.endswith(')'):
+                new_lines[idx] = f'    half4 {v} = {stripped};'
+            elif stripped is not None:
+                new_lines[idx] = f'    half4 {v} = half4({stripped});'
+            else:
+                new_lines[idx] = f'    half4 {v} = half4({rhs});'
+            continue
+        ln = re_h4_use.sub(r'\1', ln)
+        ln = re_h1_use.sub(r'\1.\2', ln)
+        ln = re_whole_assign.sub(r'\1\2half4(', ln)
+        ln = re_comp_assign.sub(r'\1\2half(', ln)
+        new_lines[idx] = ln
+
+    out = '\n'.join(new_lines)
+    if msl.endswith('\n'):
+        out += '\n'
+    return out, len(cand_set)
+
+
+def _hoist_early_discard(msl: str) -> tuple[str, bool]:
+    """v25.4 Automatic Early-Discard Hoisting for Alpha-Test Foliage (`spec == 2`):
+    Runs AFTER `_ez` generation so opaque `_ez` shaders keep `[[early_fragment_tests]]`, while
+    alpha-test foliage shaders discard transparent pixels right after `param_var_oC0.w` is computed —
+    skipping ~89 lines of lighting/normals/fog ALU and extra texture samples on discarded quads!"""
+    if 'discard_fragment' not in msl:
+        return msl, False
+    m_at = _SPEC_AT_DECL_PAT.search(msl)
+    m_a2c = _SPEC_A2C_DECL_PAT.search(msl)
+    m_tail = _STD_TAIL_SPLIT_PAT.search(msl)
+    if not (m_at and m_a2c and m_tail):
+        return msl, False
+    va, vb = m_at.group(1), m_a2c.group(1)
+    if m_tail.group(2) != va or m_tail.group(5) != vb:
+        return msl, False
+    m_w = _EARLY_OC0_W_PAT.search(msl)
+    if not m_w:
+        return msl, False
+    between = msl[m_w.end():m_tail.start()]
+    if 'discard_fragment' in between:
+        return msl, False
+    oc0_writes = re.findall(r'^[ \t]*param_var_oC0(?:\.[xyzw]+)?\s*=\s*[^;\n]+;', between, re.M)
+    for wr in oc0_writes:
+        if 'param_var_oC0).w))' in wr or 'param_var_oC0.w)' in wr:
+            continue
+        return msl, False
+    b_lines = len(between.splitlines())
+    b_samples = between.count('.sample(') + between.count('.read(')
+    if b_lines < 5 and b_samples < 1:
+        return msl, False
+
+    ref_var = m_tail.group(3)
+    early_at = (
+        f'    if ({va} != 0u)\n'
+        f'    {{\n'
+        f'        float {ref_var} = *(reinterpret_cast<const constant float*>(g_PushConstants.SharedConstants + 272ul));\n'
+        f'        if ((param_var_oC0.w - {ref_var}) < 0.0)\n'
+        f'        {{\n'
+        f'            discard_fragment();\n'
+        f'        }}\n'
+        f'    }}\n'
     )
+    a2c_inner = m_tail.group(4)
+    a2c_lines = [ln[4:] if ln.startswith('    ') else ln for ln in a2c_inner.splitlines()]
+    if not a2c_lines or a2c_lines[0] != f'    if ({vb} != 0u)':
+        return msl, False
+    a2c_lines[0] = f'    if ({va} == 0u && {vb} != 0u)'
+    tail_a2c = '\n' + '\n'.join(a2c_lines)
+    out = msl[:m_w.end()] + early_at + msl[m_w.end():m_tail.start()] + tail_a2c + msl[m_tail.end():]
+    return out, True
+
+
+def optimize_msl_ps_peephole(msl: str, promote_half4_out: bool = True, promote_half_tex: bool = True) -> str:
+    """v25.3 CLEAN-A19 Global MSL Peephole Optimizer for all ~1,785 color-safe fast-math fragment shaders:
+    1. Fixes half(+-3.4e38) INF-overflow clamps -> half(-65504.0h), half(65504.0h)
+    2. Sinks `.get_width()/.get_height()` inside `if (_a2c != 0u)` (including local UV vars)
+    3. Upgrades `texture2d<float>` / `texturecube<float>` -> `<half>` (native 16-bit TMU sampling)
+    4. Deduplicates top-level PixelShaderConstants loads (CSE) and promotes half4-only loads to `const half4`
+    5. Promotes read-only float4 literal vectors and half4-only texture samples to `const half4`
+    6. Promotes `rsqrt/sqrt/log2` on already-half values to native Apple A19 FP16 SFU instructions
+    7. Folds `clamp(X, 0, 1)` -> 0-cycle `saturate(X)` and eliminates redundant Xenos `max(X, X)`
+    8. Cleans redundant `halfN(floatN(lit))` casts -> `halfN(lith)`
+    9. Promotes `float4 out_var_SV_Target0 [[color(0)]]` -> `half4` (halves RGBA8Unorm TBDR tile regs)."""
+    s = _CLAMP_HALF_INF_PAT.sub('half(-65504.0h), half(65504.0h)', msl)
     s = _sink_get_width_into_a2c(s)
     if promote_half_tex:
         s = _upgrade_textures_to_half(s)
+    s = _cse_and_half_promote_psc(s)
+    s = _promote_ro_f4_to_half(s)
+    s = _FP16_RSQRT_PAT.sub(r'rsqrt(abs(\1))', s)
+    s = _FP16_SQRT_PAT.sub(r'float(sqrt(abs(\1)))', s)
+    s = _FP16_LOG2_PAT.sub(r'log2(abs(\1))', s)
+    s = _rewrite_clamp01_to_saturate(s)
+    s = _MAX_SELF_PAT.sub(r'(\1)', s)
+    s = _HALF_FLOAT_LIT_PAT.sub(lambda m: f'half{m.group(1)}({m.group(2)}h)' if m.group(1) else f'half({m.group(2)}h)', s)
+    s, _ = _promote_pure_half_f4_regs(s)
+    s = _clean_redundant_half_casts(s)
     if promote_half4_out and '[[depth(' not in s and '[[color(1)]]' not in s:
         if _OUT_COLOR0_F4_PAT.search(s) and _OUT_COLOR0_ASSIGN_PAT.search(s):
             s = _OUT_COLOR0_F4_PAT.sub(r'\1half4\2', s, count=1)
             s = _OUT_COLOR0_ASSIGN_PAT.sub(r'\1half4(\2);', s)
     return s
-
 
 def generate_opaque_ez_variant(msl: str, fn_name: str) -> tuple[str, str] | None:
     """v25.1 Direct MSL Opaque Early-Z Generator (`msl_ps_XXXX_ez`):
@@ -1215,8 +1747,7 @@ def translate_one_shader(task):
     elif override_used and stage == 'frag' and '/* STRICT_MATH */' not in msl_fp32:
         use_fast, fm_reason = True, 'override'
 
-    has_sroa, has_ssa, has_r2h, has_simp, has_dce, has_comb, has_spec_freeze, spv_opt_env = fp16_opt_flags
-    best_spv_bytes = spv_bytes
+    has_sroa, has_ssa, has_r2h, has_simp, has_dce, has_comb, spv_opt_env = fp16_opt_flags
     spv_optimized = False
     fp16_tier = 0
     fp16_diag = 'skip'
@@ -1225,6 +1756,39 @@ def translate_one_shader(task):
     info_orig = info
     msl_final = msl_fp32
     msl_fallback = None
+
+    # v25.4 Bit-Exact Vertex Shader Optimization (1,513 VS):
+    # Runs non-reordering SSA/SROA/combine/DCE spirv-opt passes ONLY (NO --simplify-instructions, NO FP16,
+    # strictly -fno-fast-math + [[position, invariant]]) so depth/color passes remain 100% bit-identical!
+    vs_spv_opt = False
+    if stage == 'vert' and not override_used and spirv_opt_bin:
+        vs_passes: list[str] = []
+        if has_sroa:
+            vs_passes.append('--scalar-replacement=100')
+        if has_ssa:
+            vs_passes.append('--ssa-rewrite')
+        if has_comb:
+            vs_passes.append('--combine-access-chains')
+        if has_dce:
+            vs_passes.append('--eliminate-dead-code-aggressive')
+        if vs_passes:
+            vs_spv = work_dir / f'{fn_name}_vssa.spv'
+            r_vs = subprocess.run(
+                [spirv_opt_bin, *spv_opt_env, *vs_passes, str(spv_path), '-o', str(vs_spv)],
+                capture_output=True, text=True,
+            )
+            if r_vs.returncode == 0 and vs_spv.is_file():
+                msl_vopt, info_vopt, err_vopt = run_spirv_cross(vs_spv)
+                if err_vopt is None and msl_vopt:
+                    if supports_invariant:
+                        msl_vopt, inv_v = inject_invariant_position(msl_vopt)
+                        inv_applied = inv_v or inv_applied
+                    msl_fallback = msl_final
+                    msl_final = msl_vopt
+                    msl_fp32 = msl_vopt
+                    info = info_vopt
+                    vs_spv_opt = True
+            vs_spv.unlink(missing_ok=True)
 
     # v23.10 SHADOW-FIX: Safe SSA+DCE+combine pass on ALL safe color-PS (reduces register pressure even in FP32!)
     # followed by real UV-safe FP16 promotion via --convert-relaxed-to-half -> native MSL half4.
@@ -1266,7 +1830,6 @@ def translate_one_shader(task):
                     msl_fp32 = msl_opt
                     msl_final = msl_opt
                     info = info_opt
-                    best_spv_bytes = base_spv_for_fp16
                     spv_optimized = True
                     # Re-check shadow/depth safety AFTER SSA rewrite reveals direct sample->compare chains
                     if use_fast:
@@ -1285,7 +1848,6 @@ def translate_one_shader(task):
             msl_fp32 = msl_orig_fp32
             msl_final = msl_orig_fp32
             info = info_orig
-            best_spv_bytes = spv_bytes
             spv_optimized = False
             fp16_diag = 'shadow_revert'
         if post_ssa_safe_fp16 and fp16_ps_mode != 'off' and has_r2h:
@@ -1319,7 +1881,6 @@ def translate_one_shader(task):
                         )
                     tmp_spv.unlink(missing_ok=True)
                     if r_f16.returncode == 0 and f16_spv.is_file():
-                        f16_spv_bytes = f16_spv.read_bytes()
                         msl_f16, info_f16, err_f16 = run_spirv_cross(f16_spv)
                         f16_spv.unlink(missing_ok=True)
                         if err_f16 is not None or not msl_f16:
@@ -1334,7 +1895,6 @@ def translate_one_shader(task):
                                 msl_fallback = msl_fp32
                                 msl_final = msl_f16
                                 info = info_f16
-                                best_spv_bytes = f16_spv_bytes
                                 fp16_tier = 2
                                 fp16_diag = 'ok_r2h'
                             else:
@@ -1360,13 +1920,22 @@ def translate_one_shader(task):
             const_ptr_applied = True
 
     inst_applied = False
+    vs_cse_dups = 0
     if stage == 'vert' and not override_used:
-        msl_inst, inst_fn, did_inst = inject_vs_instancing(msl_final, fn_name)
+        orig_vs_fn = fn_name
+        msl_inst, inst_fn, did_inst = inject_vs_instancing(msl_final, orig_vs_fn)
         if did_inst:
-            msl_fallback = msl_final
+            fb_src = msl_fallback if msl_fallback is not None else msl_final
+            msl_fb_inst, _, ok_fb_inst = inject_vs_instancing(fb_src, orig_vs_fn)
+            msl_fallback = msl_fb_inst if ok_fb_inst else msl_inst
             msl_final = msl_inst
             fn_name = inst_fn
             inst_applied = True
+        msl_vcse, vs_cse_dups = _cse_vs_constants(msl_final)
+        if vs_cse_dups > 0:
+            if msl_fallback is None:
+                msl_fallback = msl_final
+            msl_final = msl_vcse
 
     # v25.1 Global MSL Peephole Optimizer on color-safe fast-math PS (fixes INF clamps, half4 color(0) out, max(x,x))
     if stage == 'frag' and use_fast and not override_used:
@@ -1400,6 +1969,17 @@ def translate_one_shader(task):
                 ez_variant = (stem + '_ez', ez_fn, msl_ez_tagged, msl_ez_fb)
                 early_z_applied = True
 
+    # v25.4 Automatic Early-Discard Hoisting (runs AFTER _ez so opaque _ez keeps [[early_fragment_tests]]
+    # while alpha-test foliage spec2 discards transparent pixels right after param_var_oC0.w is computed!)
+    early_disc_applied = False
+    if stage == 'frag' and use_fast and not override_used:
+        msl_ed, did_ed = _hoist_early_discard(msl_final)
+        if did_ed:
+            if msl_fallback is None:
+                msl_fallback = msl_final
+            msl_final = msl_ed
+            early_disc_applied = True
+
     sig_line = ''
     for line in msl_final.splitlines():
         if fn_name in line and ('vertex ' in line or 'fragment ' in line):
@@ -1413,7 +1993,7 @@ def translate_one_shader(task):
 
     meta = {
         'info': info, 'sig': sig_line, 'structs': set_structs,
-        'opt': spv_optimized, 'inv': inv_applied, 'inst': inst_applied, 'early_z': early_z_applied, 'const_ptr': const_ptr_applied, 'fast': use_fast, 'ovr': override_used,
+        'opt': spv_optimized, 'vs_opt': vs_spv_opt, 'vs_cse': vs_cse_dups, 'early_disc': early_disc_applied, 'inv': inv_applied, 'inst': inst_applied, 'early_z': early_z_applied, 'const_ptr': const_ptr_applied, 'fast': use_fast, 'ovr': override_used,
         'fp16': fp16_tier, 'fm_reason': fm_reason, 'fp16_diag': fp16_diag, 'fp16_err': fp16_err_sample,
         'samples': samples_cnt, 'disc': has_disc, 'f4': f4_cnt, 'h4': h4_cnt,
         'ez_variant': ez_variant,
@@ -1604,7 +2184,7 @@ def main():
     elif shutil.which('spirv-opt'):
         spirv_opt_bin = shutil.which('spirv-opt')
     spv_opt_ver = 'none'
-    has_sroa = has_ssa = has_r2h = has_simp = has_dce = has_comb = has_spec_freeze = False
+    has_sroa = has_ssa = has_r2h = has_simp = has_dce = has_comb = False
     if spirv_opt_bin:
         spv_opt_ver = subprocess.run([spirv_opt_bin, '--version'], capture_output=True, text=True).stdout.strip()
         opt_help = subprocess.run([spirv_opt_bin, '--help'], capture_output=True, text=True).stdout
@@ -1614,11 +2194,6 @@ def main():
         has_simp = '--simplify-instructions' in opt_help
         has_dce = '--eliminate-dead-code-aggressive' in opt_help
         has_comb = '--combine-access-chains' in opt_help
-        has_spec_freeze = (
-            '--set-spec-const-default-value' in opt_help
-            and '--freeze-spec-const' in opt_help
-            and '--eliminate-dead-branches' in opt_help
-        )
 
     metal_bin = resolve_metal_tool('metal')
     metal_ar_bin = resolve_metal_tool('metal-ar')
@@ -1635,12 +2210,12 @@ def main():
             print(f'[METAL][DUMP] Restored {len(spv_files)} .spv file(s) from shader-store spv_backup.zip', flush=True)
     sample_spv = spv_files[0] if spv_files else None
     spv_opt_env = detect_spirv_opt_target_flags(spirv_opt_bin, sample_spv, args.work, has_ssa)
-    fp16_opt_flags = (has_sroa, has_ssa, has_r2h, has_simp, has_dce, has_comb, has_spec_freeze, spv_opt_env)
+    fp16_opt_flags = (has_sroa, has_ssa, has_r2h, has_simp, has_dce, has_comb, spv_opt_env)
     fast_mask = os.environ.get('NARUTO_FAST_MASK', '').strip()
     overrides_dir = args.overrides_dir if (args.overrides_dir and args.overrides_dir.is_dir()) else None
     print(
-        f'[METAL] v25.2 ULTIMATE-MAX HALF-TEX+A2C-SINK+MSL-EZ+HALF4-OUT+FAST-OVR spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_bin or "NONE"} '
-        f'(sroa={int(has_sroa)}, ssa={int(has_ssa)}, comb={int(has_comb)}, r2h={int(has_r2h)}, specFrz={int(has_spec_freeze)}, simp={int(has_simp)}, dce={int(has_dce)}, env={spv_opt_env}) '
+        f'[METAL] v25.5 FINAL-A19 CLEAN-MSL+VS-OPT+VSC-CSE+HALF4-REGS+EARLY-DISCARD+PSC-CSE+FP16-SFU+26OVR spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_bin or "NONE"} '
+        f'(sroa={int(has_sroa)}, ssa={int(has_ssa)}, comb={int(has_comb)}, r2h={int(has_r2h)}, simp={int(has_simp)}, dce={int(has_dce)}, env={spv_opt_env}) '
         f'| fast_math_ps={args.fast_math_ps} fp16_ps={args.fp16_ps} batch={args.batch_size} mask={fast_mask or "none"}',
         flush=True,
     )
@@ -1703,7 +2278,7 @@ def main():
     passes_bytes = args.passes_metal.read_bytes()
 
     h_tc = hashlib.sha256()
-    h_tc.update(b'v25_2_ultimate_max_halftex_a2csink_mslez_half4out_fastovr')
+    h_tc.update(b'v25_5_final_a19_cleanmsl_vsopt_vsccse_h4regs_earlydisc_psccse_fp16sfu_26ovr')
     h_tc.update(f'ssa={int(has_ssa)}|r2h={int(has_r2h)}|simp={int(has_simp)}|dce={int(has_dce)}|b={args.batch_size}'.encode())
     h_tc.update(script_bytes)
     h_tc.update(metal_ver.encode())
@@ -1826,7 +2401,7 @@ def main():
         errors = []
         translated_strict = []
         translated_fast = []
-        aux_hits = opt_hits = inv_hits = inst_hits = ez_hits = const_ptr_hits = fast_hits = fp16_full_hits = ovr_hits = 0
+        aux_hits = opt_hits = vs_opt_hits = vs_cse_hits = ed_hits = inv_hits = inst_hits = ez_hits = const_ptr_hits = fast_hits = fp16_full_hits = ovr_hits = 0
         vs_count = ps_count = 0
         vs_samples = []
         ps_samples = []
@@ -1879,6 +2454,11 @@ def main():
                 if meta:
                     if meta.get('opt'):
                         opt_hits += 1
+                    if meta.get('vs_opt'):
+                        vs_opt_hits += 1
+                    vs_cse_hits += int(meta.get('vs_cse', 0))
+                    if meta.get('early_disc'):
+                        ed_hits += 1
                     if meta.get('inv'):
                         inv_hits += 1
                     if meta.get('inst'):
@@ -1929,11 +2509,7 @@ def main():
         # Phase 2: Build namespace-isolated batches (strict & fast kept strictly separate!)
         batch_size = max(1, args.batch_size)
         tasks2 = []
-        batched_shaders = 0
-        solo_pre = 0
-
         def enqueue_group(items_list, prefix: str, cmd: list[str]):
-            nonlocal batched_shaders, solo_pre
             items_list.sort(key=lambda x: x[0])
             buckets: dict[str | None, list] = {}
             bidx_map: dict[str | None, int] = {}
@@ -1952,12 +2528,10 @@ def main():
                 ns = f'_s_{prefix}_{tag}_{bidx}_{len(cur)}'
                 wrapped, fc0_ty = prepare_shader_for_batch(msl_src, fn_name, ns) if (batch_size > 1 and fc_guess != '__solo__') else (None, None)
                 if wrapped is None:
-                    solo_pre += 1
                     tasks2.append((f'solo_{fn_name}', [(stem, fn_name, msl_src, msl_fb, None)], str(args.work), cmd, None))
                 else:
                     cur = buckets.setdefault(fc0_ty, [])
                     cur.append((stem, fn_name, msl_src, msl_fb, wrapped))
-                    batched_shaders += 1
                     if len(cur) >= batch_size:
                         tasks2.append((f'batch_{prefix}_{fc0_ty or "nofc"}_{bidx:03d}', cur, str(args.work), cmd, fc0_ty))
                         buckets[fc0_ty] = []
@@ -2004,9 +2578,9 @@ def main():
         game_count = vs_count + ps_count
         eff_fp16 = max(0, fp16_full_hits - fp16_metal_fb)
         print(
-            f'[METAL][V25.2] Built {game_count} shaders (+{ez_hits} _ez) into {len(game_airs)} .air TU(s) '
+            f'[METAL][V25.5] Built {game_count} shaders (+{ez_hits} _ez) into {len(game_airs)} .air TU(s) '
             f'(translate={t_p1_s:.1f}s, metal={t_p2_s:.1f}s, batches_ok={batches_ok}, solo={solo_compiled}) | '
-            f'VS={vs_count} invariant={inv_hits} inst={inst_hits}, PS={ps_count} earlyZ={ez_hits} constPtr={const_ptr_hits} fastMath={fast_hits} strict={ps_count - fast_hits}, '
+            f'VS={vs_count} invariant={inv_hits} inst={inst_hits} vsOpt={vs_opt_hits} vsCse={vs_cse_hits}, PS={ps_count} earlyZ={ez_hits} earlyDisc={ed_hits} constPtr={const_ptr_hits} fastMath={fast_hits} strict={ps_count - fast_hits}, '
             f'fp16Full={eff_fp16}(metal_fb={fp16_metal_fb}), spvOptColor={opt_hits}, overrides={ovr_hits}',
             flush=True,
         )

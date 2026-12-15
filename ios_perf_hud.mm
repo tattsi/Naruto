@@ -1,4 +1,4 @@
-// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v25.0 FINAL MAX A19 METAL 3).
+// Native iOS A19 Quick-Control & Metrics Overlay for Naruto: Rise of a Ninja (v25.5 FINAL A19 METAL 3).
 // Self-contained, ARC-enabled, zero CAMetalLayer swizzle, zero background timer when FPS is OFF.
 // Synchronized with backend_metal.mm (SETTINGS -> DISPLAY) via ios_toggles.cfg.
 #import <Foundation/Foundation.h>

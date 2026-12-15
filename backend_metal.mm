@@ -216,7 +216,7 @@ void PersistIosTogglesLocked() {
   }
   const std::string tmp = path + ".tmp";
   if (FILE* f = std::fopen(tmp.c_str(), "w")) {
-    std::fprintf(f, "# Managed by NarutoRise iOS v25.2 CLEAN (unified toggles)\n");
+    std::fprintf(f, "# Managed by NarutoRise iOS v25.5 FINAL (unified toggles)\n");
     for (const auto& l : preserved) std::fprintf(f, "%s\n", l.c_str());
     std::fprintf(f, "WIDE=%d\n", g_ios_wide_mode.load(std::memory_order_relaxed) ? 1 : 0);
     std::fprintf(f, "FPS=%d\n", g_ios_fps_meter_on.load(std::memory_order_relaxed) ? 1 : 0);
@@ -1862,7 +1862,7 @@ struct Backend::State {
   uint64_t tier_up_since_ns = 0;
   uint64_t tier_down_since_ns = 0;
   uint32_t midframe_kick_draws = 500;  // v23.12: pass-boundary GPU kick threshold
-  uint32_t midpass_kick_draws = 1400;  // v24.0: single mid-scene CB kick (saves 14.8 MB/frame 720p TBDR spill)
+  uint32_t midpass_kick_draws = 950;   // v25.3: mid-scene CB kick at 950 draws (fixes 1241-1387 draw forest frames)
   uint32_t frame_kicks = 0;
   uint32_t frame_midpass_kicks = 0;
   uint32_t frame_draws_count = 0;
@@ -1890,6 +1890,8 @@ struct Backend::State {
   std::atomic<uint64_t> archive_added{0};
   std::atomic<uint64_t> archive_saved{0};
   std::atomic<bool> archive_save_in_flight{false};
+  std::atomic<bool> memory_pressure_pending{false};
+  id<NSObject> mem_warning_obs = nil;
 
   std::mutex dss_mtx;
   std::unordered_map<DssKey, id<MTLDepthStencilState>, DssKeyHash> dss_cache;
@@ -3174,47 +3176,80 @@ struct Backend::State {
         free_batches.push_back(std::move(done));
       }
     }
-    std::erase_if(retired_surfaces, [&](const Surface& s) {
-      if (s.last_use > completed) return false;
-      UntrackResidency(s.texture);
-      return true;
-    });
-    std::vector<id<MTLTexture>> retired_owned_to_untrack;
-    std::erase_if(retired_textures, [&](const Texture& t) {
-      if (t.last_use > completed) return false;
-      if (t.owned_texture) {
-        retired_owned_to_untrack.push_back(t.owned_texture);
-        ++textures_released;
-      }
-      UntrackSwizzleViews(t.views);
-      return true;
-    });
-    for (id<MTLTexture> tex : retired_owned_to_untrack) {
-      UntrackOwnedTextureIfUnused(tex);
+    if (!retired_surfaces.empty()) {
+      std::erase_if(retired_surfaces, [&](const Surface& s) {
+        if (s.last_use > completed) return false;
+        UntrackResidency(s.texture);
+        return true;
+      });
     }
-    std::erase_if(retired_sampled, [&](const Sampled& s) {
-      if (s.last_use > completed) return false;
-      UntrackResidency(s.texture);
-      UntrackSwizzleViews(s.views);
-      for (const auto& sl : s.ring) {
-        UntrackResidency(sl.texture);
-        UntrackSwizzleViews(sl.views);
+    if (!retired_textures.empty()) {
+      std::vector<id<MTLTexture>> retired_owned_to_untrack;
+      std::erase_if(retired_textures, [&](const Texture& t) {
+        if (t.last_use > completed) return false;
+        if (t.owned_texture) {
+          retired_owned_to_untrack.push_back(t.owned_texture);
+          ++textures_released;
+        }
+        UntrackSwizzleViews(t.views);
+        return true;
+      });
+      for (id<MTLTexture> tex : retired_owned_to_untrack) {
+        UntrackOwnedTextureIfUnused(tex);
       }
-      ++sampled_released;
-      return true;
-    });
-    std::erase_if(retired_buffers, [&](const Buffer& b) {
-      if (b.last_use > completed) return false;
-      ++buffers_released;
-      return true;
-    });
-    std::erase_if(retired_ui_textures, [&](const UiTexture& t) { return t.last_use <= completed; });
-    if (free_rt_pool.size() > 48u || free_rt_pool_bytes > (size_t(36) << 20)) {
+    }
+    if (!retired_sampled.empty()) {
+      std::erase_if(retired_sampled, [&](const Sampled& s) {
+        if (s.last_use > completed) return false;
+        UntrackResidency(s.texture);
+        UntrackSwizzleViews(s.views);
+        for (const auto& sl : s.ring) {
+          UntrackResidency(sl.texture);
+          UntrackSwizzleViews(sl.views);
+        }
+        ++sampled_released;
+        return true;
+      });
+    }
+    if (!retired_buffers.empty()) {
+      std::erase_if(retired_buffers, [&](const Buffer& b) {
+        if (b.last_use > completed) return false;
+        ++buffers_released;
+        return true;
+      });
+    }
+    if (!retired_ui_textures.empty()) {
+      std::erase_if(retired_ui_textures, [&](const UiTexture& t) { return t.last_use <= completed; });
+    }
+    if (__builtin_expect(memory_pressure_pending.exchange(false, std::memory_order_acq_rel), 0)) {
+      if (!free_rt_pool.empty()) {
+        std::erase_if(free_rt_pool, [&](const FreeRtEntry& e) {
+          if (e.last_use > completed) return false;
+          const size_t sz = size_t(e.w) * e.h * 4u;
+          free_rt_pool_bytes = (free_rt_pool_bytes >= sz) ? (free_rt_pool_bytes - sz) : 0u;
+          UntrackResidency(e.texture);
+          return true;
+        });
+      }
+      while (free_pages.size() > 1u) {
+        UntrackResidency(free_pages.back().buffer);
+        free_pages.pop_back();
+      }
+      while (free_batches.size() > 1u) {
+        free_batches.pop_back();
+      }
+      if (bc_decode_scratch.capacity() > (size_t(256) << 10)) {
+        std::vector<uint8_t>().swap(bc_decode_scratch);
+      }
+      std::fprintf(stderr, "[ios_metal][MEM] Trimmed idle pools (rtPool=%zu/%zuKB, pages=%zu, batches=%zu)\n",
+                   free_rt_pool.size(), free_rt_pool_bytes >> 10, free_pages.size(), free_batches.size());
+    } else if (free_rt_pool.size() > 48u || free_rt_pool_bytes > (size_t(36) << 20)) {
       size_t pool_rem = free_rt_pool.size();
       std::erase_if(free_rt_pool, [&](const FreeRtEntry& e) {
         if ((pool_rem <= 32u && free_rt_pool_bytes <= (size_t(28) << 20)) || e.last_use > completed) return false;
         --pool_rem;
-        free_rt_pool_bytes -= size_t(e.w) * e.h * 4u;
+        const size_t sz = size_t(e.w) * e.h * 4u;
+        free_rt_pool_bytes = (free_rt_pool_bytes >= sz) ? (free_rt_pool_bytes - sz) : 0u;
         UntrackResidency(e.texture);
         return true;
       });
@@ -3806,9 +3841,9 @@ struct Backend::State {
       archive_save_queue = dispatch_queue_create("local.narutorise.metal.archive", attr);
     }
     if (auto* rt = rex::Runtime::instance(); rt && !rt->cache_root().empty()) {
-      archive_path = rt->cache_root() / "native-metal-pipelines-v25_2.metallib";
+      archive_path = rt->cache_root() / "native-metal-pipelines-v25_5.metallib";
     } else if (const char* home = std::getenv("HOME"); home && home[0]) {
-      archive_path = std::filesystem::path(home) / "Documents/user/cache/native-metal-pipelines-v25_2.metallib";
+      archive_path = std::filesystem::path(home) / "Documents/user/cache/native-metal-pipelines-v25_5.metallib";
     }
     MTLBinaryArchiveDescriptor* desc = [MTLBinaryArchiveDescriptor new];
     if (!archive_path.empty() && std::filesystem::exists(archive_path)) {
@@ -4470,7 +4505,8 @@ struct Backend::State {
     const uint64_t last = s->next_sequence - 1;
     if (last > 0) s->completion->WaitFor(last, std::chrono::milliseconds(500));
     s->SaveBinaryArchive();
-    std::fprintf(stderr, "[ios_metal] Lifecycle GPU drain done (seq=%llu)\n", (unsigned long long)last);
+    s->memory_pressure_pending.store(true, std::memory_order_release);
+    std::fprintf(stderr, "[ios_metal] Lifecycle GPU drain done (seq=%llu, pool trim queued)\n", (unsigned long long)last);
   }
 };
 
@@ -4743,6 +4779,18 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
 
     state_->completion = std::make_unique<MetalCompletion>(state_->failures);
     naruto_ios_gpu_register_idle_fn(&State::LifecycleDrainCb, state_.get());
+    {
+      State* raw_state = state_.get();
+      state_->mem_warning_obs = [[NSNotificationCenter defaultCenter]
+          addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
+                      object:nil
+                       queue:nil
+                  usingBlock:^(NSNotification* note) {
+                    (void)note;
+                    raw_state->memory_pressure_pending.store(true, std::memory_order_release);
+                    std::fprintf(stderr, "[ios_metal][MEM] iOS memory warning -> pool trim queued\n");
+                  }];
+    }
 
     // Readiness ping
     const uint64_t signal = state_->next_sequence;
@@ -4769,7 +4817,7 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
 #else
     constexpr int kPgoGenActive = 0;
 #endif
-    std::fprintf(stderr, "[ios_metal] Native Metal 3 v25.2 CLEAN-A19 (HALF-TEX+A2C-SINK+LAZY-ASYNC+512C+ZERO-LEAK) READY on %s (msaa=%u(cap=%u), fpsCap=%d, shScale=%.2f, auxScale=%.2f, dLod=%d, lossless=%d, rtHeap=%d, rset=%d, swapRes=%d, kick=%u/mp%u, lock60=%d, maxAf=%.0f, pgoGen=%d)\n",
+    std::fprintf(stderr, "[ios_metal] Native Metal 3 v25.5 FINAL-A19 (VS-OPT+H4REGS+EARLYDISC+26OVR+JETSAM+KICK950+PACE12.5) READY on %s (msaa=%u(cap=%u), fpsCap=%d, shScale=%.2f, auxScale=%.2f, dLod=%d, lossless=%d, rtHeap=%d, rset=%d, swapRes=%d, kick=%u/mp%u, lock60=%d, maxAf=%.0f, pgoGen=%d)\n",
                  dev_name.c_str(), state_->render_mode.msaa_samples, state_->eff_msaa_cap,
                  naruto_ios_get_fps_cap_mode(), state_->shadow_rt_scale,
                  state_->use_aux_rt_scale ? state_->aux_rt_scale : 1.0f,
@@ -4817,6 +4865,10 @@ bool Backend::Shutdown(std::string& evidence) {
     }
   }
   naruto_ios_gpu_register_idle_fn(nullptr, nullptr);
+  if (state_->mem_warning_obs) {
+    [[NSNotificationCenter defaultCenter] removeObserver:state_->mem_warning_obs];
+    state_->mem_warning_obs = nil;
+  }
   state_->EndDrawPass();
   state_->StopAsyncEncoder();
   state_->EndBlitEncoder();
@@ -5665,13 +5717,13 @@ bool Backend::Present(uint32_t slot, bool capture, std::vector<uint8_t>& bgra, u
 
     // v23.19 FINAL: Combat-safe Live 60 / 30 FPS Metal hardware lock on fixed 60 Hz ProMotion pin:
     // - Konoha / menus in 30 FPS mode (eng_pace <= 35): 29.5 ms min duration -> 30.0 FPS, 0% interp CPU, -50% GPU
-    // - 1v1 Combat (native 60 Hz fixed step -> eng_pace == 60) or 60 FPS mode: 14.5 ms -> smooth 60.0 FPS (no slow-mo!)
+    // - 1v1 Combat (native 60 Hz fixed step -> eng_pace == 60) or 60 FPS mode: 12.5 ms (>8.33ms 120Hz, 2x recovery margin vs 48Hz drop)
     const int fps_cap = naruto_ios_get_fps_cap_mode();
     const uint32_t eng_pace = naruto_ios_get_engine_pace_rate ? naruto_ios_get_engine_pace_rate() : uint32_t(fps_cap);
     if (fps_cap == 30 && eng_pace <= 35u) {
       [cb presentDrawable:drawable afterMinimumDuration:0.0295];
     } else if (s.use_lock_60hz) {
-      [cb presentDrawable:drawable afterMinimumDuration:0.0145];
+      [cb presentDrawable:drawable afterMinimumDuration:0.0125];
     } else {
       [cb presentDrawable:drawable];
     }
