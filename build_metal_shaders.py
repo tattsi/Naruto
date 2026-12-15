@@ -32,7 +32,9 @@ def parse_dump_spec(spec: str) -> tuple[int, set[str]]:
         low = tok.lower()
         m_top = re.fullmatch(r'top(\d+)', low)
         if m_top:
-            top_n = max(top_n, min(200, int(m_top.group(1))))
+            top_n = max(top_n, int(m_top.group(1)))
+        elif low in ('all', 'all_ps', 'allps'):
+            top_n = max(top_n, 100000)
         elif low == 'konoha':
             top_n = max(top_n, 15)
             for k in KONOHA_KNOWN_PS:
