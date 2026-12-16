@@ -73,7 +73,8 @@ fragment msl_ps_002DCFAD_out msl_ps_002DCFAD(msl_ps_002DCFAD_in in [[stage_in]],
     half hw = abs(tex.x) + abs(tex.z);
     half edge0 = p176.x - hw;
     half span = 2.0h * hw;
-    half inv_span = clamp(half(1.0f / float(span)), -65504.0h, 65504.0h);
+    float span_s = (abs(float(span)) < 1e-4f) ? ((float(span) < 0.0f) ? -1e-4f : 1e-4f) : float(span);
+    half inv_span = clamp(half(1.0f / span_s), -65504.0h, 65504.0h);
     half t = saturate((half4(in.in_var_TEXCOORD2).x - edge0) * inv_span);
     half band = (t * t) * fma(-2.0h, t, 3.0h) * half4(in.in_var_TEXCOORD3).x * tex.w;
 
@@ -96,7 +97,7 @@ fragment msl_ps_002DCFAD_out msl_ps_002DCFAD(msl_ps_002DCFAD_in in [[stage_in]],
             float2 uv_px = float2(g_Texture2DDescriptorHeap[tex_idx].get_width(), g_Texture2DDescriptorHeap[tex_idx].get_height()) * in.in_var_TEXCOORD0.xy;
             float2 ddx = dfdx(uv_px);
             float2 ddy = dfdy(uv_px);
-            float a = float(c.w) * (1.0f + (precise::max(0.0f, 0.5f * log2(precise::max(dot(ddx, ddx), dot(ddy, ddy)))) * 0.25f));
+            float a = float(c.w) * (1.0f + (precise::max(0.0f, 0.5f * log2(precise::max(precise::max(dot(ddx, ddx), dot(ddy, ddy)), 1e-10f))) * 0.25f));
             float ref = *(reinterpret_cast<const constant float*>(g_PushConstants.SharedConstants + 272ul));
             c.w = half(0.5f + ((a - ref) / precise::max(fwidth(a), 1e-6f)));
         }

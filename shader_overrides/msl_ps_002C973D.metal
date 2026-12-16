@@ -83,7 +83,7 @@ fragment msl_ps_002C973D_out msl_ps_002C973D(msl_ps_002C973D_in in [[stage_in]],
             float2 uv_px = float2(g_Texture2DDescriptorHeap[tex_idx].get_width(), g_Texture2DDescriptorHeap[tex_idx].get_height()) * in.in_var_TEXCOORD0.xy;
             float2 ddx = dfdx(uv_px);
             float2 ddy = dfdy(uv_px);
-            float a = float(c.w) * (1.0f + (precise::max(0.0f, 0.5f * log2(precise::max(dot(ddx, ddx), dot(ddy, ddy)))) * 0.25f));
+            float a = float(c.w) * (1.0f + (precise::max(0.0f, 0.5f * log2(precise::max(precise::max(dot(ddx, ddx), dot(ddy, ddy)), 1e-10f))) * 0.25f));
             float ref = *(reinterpret_cast<const constant float*>(g_PushConstants.SharedConstants + 272ul));
             c.w = half(0.5f + ((a - ref) / precise::max(fwidth(a), 1e-6f)));
         }

@@ -84,10 +84,10 @@ fragment msl_ps_0033B4D1_out msl_ps_0033B4D1(msl_ps_0033B4D1_in in [[stage_in]],
     const half col1x = half(in.in_var_COLOR1.x);
 
     const half3 t5 = half4(in.in_var_TEXCOORD5).zxy;
-    const half3 L_zxy = t5 * clamp(rsqrt(abs(dot(t5, t5))), -65504.0h, 65504.0h);
+    const half3 L_zxy = t5 * half(rsqrt(precise::max(abs(float(dot(t5, t5))), 1e-8f)));
     const half3 t4 = half4(in.in_var_TEXCOORD4).zxy;
-    const half3 H_zxy = fma(t4, clamp(rsqrt(abs(dot(t4, t4))), -65504.0h, 65504.0h), L_zxy);
-    const half ndoth = max(H_zxy.x * clamp(rsqrt(abs(dot(H_zxy, H_zxy))), -65504.0h, 65504.0h), 0.0h);
+    const half3 H_zxy = fma(t4, half(rsqrt(precise::max(abs(float(dot(t4, t4))), 1e-8f))), L_zxy);
+    const half ndoth = max(H_zxy.x * half(rsqrt(precise::max(abs(float(dot(H_zxy, H_zxy))), 1e-8f))), 0.0h);
     const half ndotl = max(L_zxy.x * col1x, 0.0h);
 
     const half3 alb    = (fma(tex0.xyz - p160.xyz, p160.w, p160.xyz) * 2.0h) * c0.xyz;
@@ -95,7 +95,7 @@ fragment msl_ps_0033B4D1_out msl_ps_0033B4D1(msl_ps_0033B4D1_in in [[stage_in]],
     const half3 diff_l = fma(ndotl, p96.xyz, p144.xyz) + half4(in.in_var_TEXCOORD7).xyz;
     const half spec_k  = max(spec_m * p192.y, 0.0h);
     const half spec_g  = (min(ndotl * 5.0h, 1.0h) * col1x) * spec_k;
-    const half spec_v  = spec_g * exp2(p192.x * clamp(log2(abs(ndoth)), -65504.0h, 65504.0h));
+    const half spec_v  = spec_g * half(exp2(float(p192.x) * log2(precise::max(float(ndoth), 1e-8f))));
 
     const half3 lit = fma(spec_v * p96.xyz, p176.xyz, (alb * sh_att) * diff_l);
     half4 c = half4(saturate(fma(p0.xyz - lit, half(in.in_var_TEXCOORD2.x), lit)), saturate(tex0.w * c0.w));
@@ -114,7 +114,7 @@ fragment msl_ps_0033B4D1_out msl_ps_0033B4D1(msl_ps_0033B4D1_in in [[stage_in]],
             float2 uv_px = float2(g_Texture2DDescriptorHeap[tex_idx].get_width(), g_Texture2DDescriptorHeap[tex_idx].get_height()) * in.in_var_TEXCOORD0.xy;
             float2 ddx = dfdx(uv_px);
             float2 ddy = dfdy(uv_px);
-            float a = float(c.w) * (1.0f + (precise::max(0.0f, 0.5f * log2(precise::max(dot(ddx, ddx), dot(ddy, ddy)))) * 0.25f));
+            float a = float(c.w) * (1.0f + (precise::max(0.0f, 0.5f * log2(precise::max(precise::max(dot(ddx, ddx), dot(ddy, ddy)), 1e-10f))) * 0.25f));
             float ref = *(reinterpret_cast<const constant float*>(g_PushConstants.SharedConstants + 272ul));
             c.w = half(0.5f + ((a - ref) / precise::max(fwidth(a), 1e-6f)));
         }

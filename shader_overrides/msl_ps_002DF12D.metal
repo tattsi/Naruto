@@ -74,11 +74,11 @@ fragment msl_ps_002DF12D_out msl_ps_002DF12D(msl_ps_002DF12D_in in [[stage_in]],
     half3 albedo = fma(tex0.xyz - p160.xyz, p160.w, p160.xyz);
     half2 n_sc = nrm_xy.yx * p176.z;
     half nz_sq = 1.0h - dot(nrm_xy, nrm_xy);
-    half inv_n = clamp(half(rsqrt(abs(float(dot(n_sc, n_sc) + nz_sq)))), -65504.0h, 65504.0h);
+    half inv_n = half(rsqrt(precise::max(abs(float(dot(n_sc, n_sc) + nz_sq)), 1e-8f)));
     half3 N = half3(half(sqrt(abs(float(nz_sq)))) * inv_n, n_sc.x * inv_n, n_sc.y * inv_n);
 
     half3 t4_zyx = half4(in.in_var_TEXCOORD4).zyx;
-    half inv_l = clamp(half(rsqrt(abs(float(dot(t4_zyx, t4_zyx))))), -65504.0h, 65504.0h);
+    half inv_l = half(rsqrt(precise::max(abs(float(dot(t4_zyx, t4_zyx))), 1e-8f)));
     half3 L = t4_zyx * inv_l;
 
     half ndotl = dot(L, N);
@@ -87,7 +87,8 @@ fragment msl_ps_002DF12D_out msl_ps_002DF12D(msl_ps_002DF12D_in in [[stage_in]],
 
     half hw = abs(tex0.x) + abs(tex0.y);
     half edge0 = p192.x - hw;
-    half inv_span = clamp(half(1.0f / float(2.0h * hw)), -65504.0h, 65504.0h);
+    float hw_s = (abs(float(2.0h * hw)) < 1e-4f) ? ((float(hw) < 0.0f) ? -1e-4f : 1e-4f) : float(2.0h * hw);
+    half inv_span = clamp(half(1.0f / hw_s), -65504.0h, 65504.0h);
     half t = saturate((ndotl - edge0) * inv_span);
     half band = (t * t) * fma(-2.0h, t, 3.0h) * col1x * tex0.w;
 
@@ -110,7 +111,7 @@ fragment msl_ps_002DF12D_out msl_ps_002DF12D(msl_ps_002DF12D_in in [[stage_in]],
             float2 uv_px = float2(g_Texture2DDescriptorHeap[tex_idx].get_width(), g_Texture2DDescriptorHeap[tex_idx].get_height()) * in.in_var_TEXCOORD0.xy;
             float2 ddx = dfdx(uv_px);
             float2 ddy = dfdy(uv_px);
-            float a = float(c.w) * (1.0f + (precise::max(0.0f, 0.5f * log2(precise::max(dot(ddx, ddx), dot(ddy, ddy)))) * 0.25f));
+            float a = float(c.w) * (1.0f + (precise::max(0.0f, 0.5f * log2(precise::max(precise::max(dot(ddx, ddx), dot(ddy, ddy)), 1e-10f))) * 0.25f));
             float ref = *(reinterpret_cast<const constant float*>(g_PushConstants.SharedConstants + 272ul));
             c.w = half(0.5f + ((a - ref) / precise::max(fwidth(a), 1e-6f)));
         }

@@ -92,7 +92,7 @@ fragment msl_ps_00345BE9_out msl_ps_00345BE9(msl_ps_00345BE9_in in [[stage_in]],
 
     const half2 n_sc = nrm_xy * p192.z;
     const half nz_sq = 1.0h - dot(nrm_xy, nrm_xy);
-    const half inv_n = clamp(rsqrt(abs(dot(n_sc, n_sc) + nz_sq)), -65504.0h, 65504.0h);
+    const half inv_n = half(rsqrt(precise::max(abs(float(dot(n_sc, n_sc) + nz_sq)), 1e-8f)));
     const half3 N_zxy = half3(sqrt(abs(nz_sq)) * inv_n, n_sc.x * inv_n, n_sc.y * inv_n);
 
     const half4 tc2 = half4(in.in_var_TEXCOORD2);
@@ -100,19 +100,19 @@ fragment msl_ps_00345BE9_out msl_ps_00345BE9(msl_ps_00345BE9_in in [[stage_in]],
     const half3 tc4 = half4(in.in_var_TEXCOORD4).xyz;
     const half3 tc5 = half4(in.in_var_TEXCOORD5).xyz;
 
-    const half3 L2 = tc2.xyz * clamp(rsqrt(abs(dot(tc2.zxy, tc2.zxy))), -65504.0h, 65504.0h);
-    const half3 L3 = tc3.xyz * clamp(rsqrt(abs(dot(tc3.zxy, tc3.zxy))), -65504.0h, 65504.0h);
-    const half3 L5 = tc5 * clamp(rsqrt(abs(dot(tc5.zxy, tc5.zxy))), -65504.0h, 65504.0h);
-    const half3 H  = fma(tc4, clamp(rsqrt(abs(dot(tc4.zxy, tc4.zxy))), -65504.0h, 65504.0h), L5);
-    const half3 H_n = H * clamp(rsqrt(abs(dot(H.zxy, H.zxy))), -65504.0h, 65504.0h);
+    const half3 L2 = tc2.xyz * half(rsqrt(precise::max(abs(float(dot(tc2.zxy, tc2.zxy))), 1e-8f)));
+    const half3 L3 = tc3.xyz * half(rsqrt(precise::max(abs(float(dot(tc3.zxy, tc3.zxy))), 1e-8f)));
+    const half3 L5 = tc5 * half(rsqrt(precise::max(abs(float(dot(tc5.zxy, tc5.zxy))), 1e-8f)));
+    const half3 H  = fma(tc4, half(rsqrt(precise::max(abs(float(dot(tc4.zxy, tc4.zxy))), 1e-8f))), L5);
+    const half3 H_n = H * half(rsqrt(precise::max(abs(float(dot(H.zxy, H.zxy))), 1e-8f)));
 
     const half ndotl2_raw = dot(L2.zxy, N_zxy);
     const half ndotl3     = dot(L3.zxy, N_zxy);
     const half ndotl5     = max(dot(L5.zxy, N_zxy) * col1x, 0.0h);
     const half ndoth      = max(dot(H_n.zxy, N_zxy), 0.0h);
 
-    const half inv_r     = clamp(half(1.0f / p64f.y), -65504.0h, 65504.0h);
-    const half att_dist  = saturate(1.0h - (tc3.w - p64.w) * inv_r);
+    const float p64y_s   = (abs(p64f.y) < 1e-4f) ? ((p64f.y < 0.0f) ? -1e-4f : 1e-4f) : p64f.y;
+    const half att_dist  = half(saturate(1.0f - (in.in_var_TEXCOORD3.w - p64f.w) / p64y_s));
     const half w_l3      = saturate(p64.x * (ndotl3 + 0.25h));
     const half3 c_rim    = fma(p32.xyz - p48.xyz, max(ndotl2_raw, 0.0h), p48.xyz) * (p48.w * p16.w);
     const half3 c_amb2   = p16.xyz * p64.z;
@@ -124,7 +124,7 @@ fragment msl_ps_00345BE9_out msl_ps_00345BE9(msl_ps_00345BE9_in in [[stage_in]],
     const half3 diff_l   = fma(ndotl5, p96.xyz, p144.xyz) + half4(in.in_var_TEXCOORD7).xyz;
     const half3 diff_tot = fma(c_blend, hemi_k, diff_l);
     const half spec_g    = max(p192.y, 0.0h) * (min(ndotl5 * 5.0h, 1.0h) * col1x);
-    const half spec_v    = spec_g * exp2(p192.x * clamp(log2(abs(ndoth)), -65504.0h, 65504.0h));
+    const half spec_v    = spec_g * half(exp2(float(p192.x) * log2(precise::max(float(ndoth), 1e-8f))));
 
     const half3 lit = fma(spec_v * p96.xyz, p176.xyz, (alb * sh_att) * diff_tot);
     half4 c = half4(saturate(fma(p0.xyz - lit, tc2.w, lit)), saturate(tex0.w * c0.w));
@@ -143,7 +143,7 @@ fragment msl_ps_00345BE9_out msl_ps_00345BE9(msl_ps_00345BE9_in in [[stage_in]],
             float2 uv_px = float2(g_Texture2DDescriptorHeap[tex_idx].get_width(), g_Texture2DDescriptorHeap[tex_idx].get_height()) * in.in_var_TEXCOORD0.xy;
             float2 ddx = dfdx(uv_px);
             float2 ddy = dfdy(uv_px);
-            float a = float(c.w) * (1.0f + (precise::max(0.0f, 0.5f * log2(precise::max(dot(ddx, ddx), dot(ddy, ddy)))) * 0.25f));
+            float a = float(c.w) * (1.0f + (precise::max(0.0f, 0.5f * log2(precise::max(precise::max(dot(ddx, ddx), dot(ddy, ddy)), 1e-10f))) * 0.25f));
             float ref = *(reinterpret_cast<const constant float*>(g_PushConstants.SharedConstants + 272ul));
             c.w = half(0.5f + ((a - ref) / precise::max(fwidth(a), 1e-6f)));
         }
