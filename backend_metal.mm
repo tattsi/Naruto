@@ -216,7 +216,7 @@ void PersistIosTogglesLocked() {
   }
   const std::string tmp = path + ".tmp";
   if (FILE* f = std::fopen(tmp.c_str(), "w")) {
-    std::fprintf(f, "# Managed by NarutoRise iOS v25.5 FINAL (unified toggles)\n");
+    std::fprintf(f, "# Managed by NarutoRise iOS v25.7 MAX (unified toggles)\n");
     for (const auto& l : preserved) std::fprintf(f, "%s\n", l.c_str());
     std::fprintf(f, "WIDE=%d\n", g_ios_wide_mode.load(std::memory_order_relaxed) ? 1 : 0);
     std::fprintf(f, "FPS=%d\n", g_ios_fps_meter_on.load(std::memory_order_relaxed) ? 1 : 0);
@@ -1844,7 +1844,9 @@ struct Backend::State {
   bool use_store_dontcare = true;   // Stencil/color MTLStoreActionDontCare
   bool use_trim_const = true;       // Per-shader SPIR-V max_reg constant trimming
   bool use_cull_dead_draws = true;  // CPU cull colorMask=0 + no depth/stencil write
+  static constexpr uint32_t kMaxOpaqueBuckets = 16u;
   bool use_instancing = true;       // v25.0: Hardware instancing (<=64x) + contiguous index coalescing
+  uint32_t opaque_bucket_limit = kMaxOpaqueBuckets; // v25.6: 16-slot order-safe opaque instancing cache (NARUTO_IOS_OPAQUE_BUCKETS)
   bool use_async_enc = true;        // v25.0: Dedicated P-core lock-free SPSC Metal render encoder thread
   uint32_t rt_heap_allocs = 0;
   float shadow_rt_scale = 0.5f;     // v23.16: 0.5x char shadow RTs (128/64px exact POT, 4x lighter shadow passes; opt-in 1.0)
@@ -1861,8 +1863,8 @@ struct Backend::State {
   int gpu_load_tier = 0;            // v20: 0=cool, 1=sustained(ema>14.5ms), 2=hot(ema>17.0ms)
   uint64_t tier_up_since_ns = 0;
   uint64_t tier_down_since_ns = 0;
-  uint32_t midframe_kick_draws = 500;  // v23.12: pass-boundary GPU kick threshold
-  uint32_t midpass_kick_draws = 950;   // v25.3: mid-scene CB kick at 950 draws (fixes 1241-1387 draw forest frames)
+  uint32_t midframe_kick_draws = 650;  // v25.7: pass-boundary GPU kick threshold (less CB churn in Konoha)
+  uint32_t midpass_kick_draws = 1100;  // v25.7: monolithic-pass CB kick (checks pass_draws >= 1100)
   uint32_t frame_kicks = 0;
   uint32_t frame_midpass_kicks = 0;
   uint32_t frame_draws_count = 0;
@@ -1951,6 +1953,7 @@ struct Backend::State {
     std::vector<std::shared_ptr<void>> retained_cpp;
     uint64_t operations = 0;
     uint32_t draws_in_batch = 0;
+    uint32_t pass_draws = 0;
 
     // Active direct render pass state
     bool cmd_buf_encoded = false;
@@ -2106,7 +2109,7 @@ struct Backend::State {
     };
     id<MTLBuffer> buffer = nil;
     uint32_t bytes = 0;
-    uint64_t version = 0, last_use = 0;
+    uint64_t version = 0, last_use = 0, read_seq = 0;
     std::vector<RingSlot> ring;
   };
   std::unordered_map<uint64_t, Buffer> buffers;
@@ -2224,6 +2227,11 @@ struct Backend::State {
   // v25.0 1-slot Direct-Streaming Draw Coalescer (instancing + contiguous index ranges)
   bool has_pending_draw = false;
   AsyncDrawPacket pending_pkt;
+  uint32_t opaque_bucket_count = 0u;
+  uint32_t opaque_bucket_clock = 0u;
+  uint32_t opaque_bucket_lru[kMaxOpaqueBuckets]{};
+  uint64_t opaque_bucket_hash[kMaxOpaqueBuckets]{};
+  AsyncDrawPacket opaque_buckets[kMaxOpaqueBuckets];
   // v25.0 Pass-Scoped Lock-Free SPSC Async Metal Encoder Thread (128 slots, zero locks on hot path)
   static constexpr uint32_t kAsyncRingSize = 128u;
   static constexpr uint32_t kAsyncRingMask = kAsyncRingSize - 1u;
@@ -2526,10 +2534,56 @@ struct Backend::State {
     }
   }
 
-  void FlushPendingDraw() {
+  void FlushSinglePendingDraw() {
     if (!has_pending_draw) return;
     has_pending_draw = false;
     PushAsyncPacket(pending_pkt);
+  }
+
+  void FlushOpaqueBuckets() {
+    const uint32_t cnt = opaque_bucket_count;
+    if (cnt == 0u) return;
+    // Emit in ascending LRU order to preserve approximate front-to-back Early-Z submission order.
+    uint32_t order[kMaxOpaqueBuckets];
+    for (uint32_t i = 0; i < cnt; ++i) order[i] = i;
+    for (uint32_t i = 1; i < cnt; ++i) {
+      const uint32_t cur = order[i];
+      const uint32_t cur_lru = opaque_bucket_lru[cur];
+      uint32_t j = i;
+      while (j > 0u && opaque_bucket_lru[order[j - 1u]] > cur_lru) {
+        order[j] = order[j - 1u];
+        --j;
+      }
+      order[j] = cur;
+    }
+    opaque_bucket_count = 0u;
+    for (uint32_t i = 0; i < cnt; ++i) {
+      PushAsyncPacket(opaque_buckets[order[i]]);
+    }
+  }
+
+  void FlushPendingDraw() {
+    FlushSinglePendingDraw();
+    FlushOpaqueBuckets();
+  }
+
+  static inline bool IsOpaqueBucketSafe(const RecordedDraw& rd) {
+    const MetalPipelineObj* p = rd.p;
+    if (!p || !p->writes_color || p->depth_only || p->blending_enabled ||
+        !p->depth_enable || !p->depth_write || p->stencil_enable ||
+        p->depth_bias != 0.0f || p->depth_slope != 0.0f) {
+      return false;
+    }
+    const uint8_t df = p->depth_func;
+    return df == 1u || df == 3u || df == 4u || df == 6u;
+  }
+
+  static inline uint64_t ComputeCoalesceBucketHash(const RecordedDraw& rd) {
+    uint64_t h = reinterpret_cast<uintptr_t>(rd.p);
+    h ^= (reinterpret_cast<uintptr_t>((__bridge const void*)rd.idx_buf) * 0x9E3779B97F4A7C15ull);
+    h ^= (uint64_t(rd.arg_slice.off0) << 17) ^ (uint64_t(rd.arg_slice.off3) << 33);
+    h ^= rd.push_constants[1] ^ (rd.push_constants[2] * 0xBF58476D1CE4E5B9ull);
+    return h;
   }
 
   static inline bool DrawStateMatchesForCoalesce(const RecordedDraw& a, const RecordedDraw& b) {
@@ -2552,38 +2606,91 @@ struct Backend::State {
     return true;
   }
 
-  void SubmitDrawOrCoalesce(const RecordedDraw& rd, __unsafe_unretained id<MTLResource>* use_res, uint32_t use_res_cnt) {
-    if (has_pending_draw && use_instancing && DrawStateMatchesForCoalesce(pending_pkt.draw, rd)) {
-      // Mode A: Hardware Instancing (identical geometry/textures/PS, differing or matching VS constants, <=64 instances)
-      if (!pending_pkt.coalesced_indices && pending_pkt.draw.p->supports_instancing &&
-          pending_pkt.inst_count < AsyncDrawPacket::kMaxInst &&
-          pending_pkt.draw.idx_off == rd.idx_off && pending_pkt.draw.index_count == rd.index_count) {
-        if (pending_pkt.inst_count == 1u) {
-          std::memcpy(pending_pkt.inst_pcs[0], pending_pkt.draw.push_constants, 24u);
-        }
-        std::memcpy(pending_pkt.inst_pcs[pending_pkt.inst_count++], rd.push_constants, 24u);
-        ++prof_inst_saved;
-        return;
+  inline bool TryCoalesceIntoPacket(AsyncDrawPacket& pkt, const RecordedDraw& rd) {
+    // Mode A: Hardware Instancing (identical geometry/textures/PS, differing or matching VS constants, <=64 instances)
+    if (!pkt.coalesced_indices && pkt.draw.p->supports_instancing &&
+        pkt.inst_count < AsyncDrawPacket::kMaxInst &&
+        pkt.draw.idx_off == rd.idx_off && pkt.draw.index_count == rd.index_count) {
+      if (pkt.inst_count == 1u) {
+        std::memcpy(pkt.inst_pcs[0], pkt.draw.push_constants, 24u);
       }
-      // Mode B: Contiguous TriangleList Index-Range Coalescing (identical ALL constants)
-      if (pending_pkt.inst_count == 1u && rd.topology == 0u &&
-          pending_pkt.draw.push_constants[0] == rd.push_constants[0]) {
-        const size_t elem_sz = rd.index32 ? 4u : 2u;
-        if (rd.idx_off == pending_pkt.draw.idx_off + size_t(pending_pkt.draw.index_count) * elem_sz) {
-          pending_pkt.draw.index_count += rd.index_count;
-          pending_pkt.coalesced_indices = true;
-          ++prof_inst_saved;
-          return;
-        }
+      std::memcpy(pkt.inst_pcs[pkt.inst_count++], rd.push_constants, 24u);
+      ++prof_inst_saved;
+      return true;
+    }
+    // Mode B: Contiguous TriangleList Index-Range Coalescing (identical ALL constants)
+    if (pkt.inst_count == 1u && rd.topology == 0u &&
+        pkt.draw.push_constants[0] == rd.push_constants[0]) {
+      const size_t elem_sz = rd.index32 ? 4u : 2u;
+      if (rd.idx_off == pkt.draw.idx_off + size_t(pkt.draw.index_count) * elem_sz) {
+        pkt.draw.index_count += rd.index_count;
+        pkt.coalesced_indices = true;
+        ++prof_inst_saved;
+        return true;
       }
     }
-    FlushPendingDraw();
-    pending_pkt.draw = rd;
-    pending_pkt.inst_count = 1u;
-    pending_pkt.coalesced_indices = false;
+    return false;
+  }
+
+  static inline void InitDrawPacket(AsyncDrawPacket& pkt, const RecordedDraw& rd,
+                                    __unsafe_unretained id<MTLResource>* use_res, uint32_t use_res_cnt) {
+    pkt.draw = rd;
+    pkt.inst_count = 1u;
+    pkt.coalesced_indices = false;
     const uint32_t n = std::min(use_res_cnt, AsyncDrawPacket::kMaxUseRes);
-    pending_pkt.use_res_count = n;
-    if (n > 0u) std::memcpy(pending_pkt.use_res, use_res, size_t(n) * sizeof(id<MTLResource>));
+    pkt.use_res_count = n;
+    if (n > 0u) std::memcpy(pkt.use_res, use_res, size_t(n) * sizeof(id<MTLResource>));
+  }
+
+  void SubmitDrawOrCoalesce(const RecordedDraw& rd, __unsafe_unretained id<MTLResource>* use_res, uint32_t use_res_cnt) {
+    // v25.6 16-Slot Opaque Instancing Cache: merges interleaved opaque 3D draws (e.g. Konoha streets)
+    // while maintaining strict ordering barriers around transparent/stencil/decal/depth-only draws.
+    if (use_instancing && opaque_bucket_limit > 1u && IsOpaqueBucketSafe(rd)) {
+      if (has_pending_draw) FlushSinglePendingDraw();
+      const uint64_t h = ComputeCoalesceBucketHash(rd);
+      for (uint32_t i = 0; i < opaque_bucket_count; ++i) {
+        if (opaque_bucket_hash[i] == h && DrawStateMatchesForCoalesce(opaque_buckets[i].draw, rd)) {
+          if (TryCoalesceIntoPacket(opaque_buckets[i], rd)) {
+            opaque_bucket_lru[i] = ++opaque_bucket_clock;
+            if (opaque_buckets[i].inst_count >= AsyncDrawPacket::kMaxInst) {
+              PushAsyncPacket(opaque_buckets[i]);
+              const uint32_t last = --opaque_bucket_count;
+              if (i < last) {
+                opaque_buckets[i] = opaque_buckets[last];
+                opaque_bucket_hash[i] = opaque_bucket_hash[last];
+                opaque_bucket_lru[i] = opaque_bucket_lru[last];
+              }
+            }
+            return;
+          }
+        }
+      }
+      uint32_t slot = opaque_bucket_count;
+      if (slot < opaque_bucket_limit) {
+        ++opaque_bucket_count;
+      } else {
+        uint32_t evict = 0u;
+        uint32_t oldest = opaque_bucket_lru[0];
+        for (uint32_t i = 1; i < opaque_bucket_count; ++i) {
+          if (opaque_bucket_lru[i] < oldest) {
+            oldest = opaque_bucket_lru[i];
+            evict = i;
+          }
+        }
+        PushAsyncPacket(opaque_buckets[evict]);
+        slot = evict;
+      }
+      InitDrawPacket(opaque_buckets[slot], rd, use_res, use_res_cnt);
+      opaque_bucket_hash[slot] = h;
+      opaque_bucket_lru[slot] = ++opaque_bucket_clock;
+      return;
+    }
+    if (opaque_bucket_count > 0u) FlushOpaqueBuckets();
+    if (has_pending_draw && use_instancing && DrawStateMatchesForCoalesce(pending_pkt.draw, rd)) {
+      if (TryCoalesceIntoPacket(pending_pkt, rd)) return;
+    }
+    FlushSinglePendingDraw();
+    InitDrawPacket(pending_pkt, rd, use_res, use_res_cnt);
     has_pending_draw = true;
   }
 
@@ -2847,6 +2954,7 @@ struct Backend::State {
     }
     batch.draw_pass_active = false;
     batch.pass_stencil_used = false;
+    batch.pass_draws = 0;
     batch.draw_color_ptr = nullptr;
     batch.draw_depth_ptr = nullptr;
     batch.draw_color_surf = nullptr;
@@ -3283,6 +3391,7 @@ struct Backend::State {
         batch.has_last_arg = false;
         batch.operations = 0;
         batch.draws_in_batch = 0;
+        batch.pass_draws = 0;
         batch.cmd_buf_encoded = false;
         batch.draw_pass_active = false;
         batch.pass_stencil_used = false;
@@ -3841,9 +3950,9 @@ struct Backend::State {
       archive_save_queue = dispatch_queue_create("local.narutorise.metal.archive", attr);
     }
     if (auto* rt = rex::Runtime::instance(); rt && !rt->cache_root().empty()) {
-      archive_path = rt->cache_root() / "native-metal-pipelines-v25_5.metallib";
+      archive_path = rt->cache_root() / "native-metal-pipelines-v25_6.metallib";
     } else if (const char* home = std::getenv("HOME"); home && home[0]) {
-      archive_path = std::filesystem::path(home) / "Documents/user/cache/native-metal-pipelines-v25_5.metallib";
+      archive_path = std::filesystem::path(home) / "Documents/user/cache/native-metal-pipelines-v25_6.metallib";
     }
     MTLBinaryArchiveDescriptor* desc = [MTLBinaryArchiveDescriptor new];
     if (!archive_path.empty() && std::filesystem::exists(archive_path)) {
@@ -4574,6 +4683,10 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
       state_->use_cull_dead_draws = !(env_cd && env_cd[0] == '0');
       const char* env_inst = std::getenv("NARUTO_IOS_INSTANCING");
       state_->use_instancing = !(env_inst && env_inst[0] == '0');
+      if (const char* env_ob = std::getenv("NARUTO_IOS_OPAQUE_BUCKETS"); env_ob && env_ob[0]) {
+        long v = std::strtol(env_ob, nullptr, 10);
+        state_->opaque_bucket_limit = (v <= 1) ? 1u : static_cast<uint32_t>(std::min<long>(v, State::kMaxOpaqueBuckets));
+      }
       const char* env_aenc = std::getenv("NARUTO_IOS_ASYNC_ENC");
       state_->use_async_enc = !(env_aenc && env_aenc[0] == '0');
       const char* env_aux = std::getenv("NARUTO_IOS_AUX_RT_SCALE");
@@ -4817,7 +4930,7 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
 #else
     constexpr int kPgoGenActive = 0;
 #endif
-    std::fprintf(stderr, "[ios_metal] Native Metal 3 v25.5 FINAL-A19 (VS-OPT+H4REGS+EARLYDISC+26OVR+JETSAM+KICK950+PACE12.5) READY on %s (msaa=%u(cap=%u), fpsCap=%d, shScale=%.2f, auxScale=%.2f, dLod=%d, lossless=%d, rtHeap=%d, rset=%d, swapRes=%d, kick=%u/mp%u, lock60=%d, maxAf=%.0f, pgoGen=%d)\n",
+    std::fprintf(stderr, "[ios_metal] Native Metal 3 v25.7 MAX-A19 (NAN-SAFE+SAFE-ED+16BKT-INST+PREBLIT-BUF+KICK1100+NEON2+26OVR) READY on %s (msaa=%u(cap=%u), fpsCap=%d, shScale=%.2f, auxScale=%.2f, dLod=%d, lossless=%d, rtHeap=%d, rset=%d, swapRes=%d, kick=%u/mp%u, lock60=%d, maxAf=%.0f, pgoGen=%d)\n",
                  dev_name.c_str(), state_->render_mode.msaa_samples, state_->eff_msaa_cap,
                  naruto_ios_get_fps_cap_mode(), state_->shadow_rt_scale,
                  state_->use_aux_rt_scale ? state_->aux_rt_scale : 1.0f,
@@ -6463,6 +6576,7 @@ bool Backend::UploadBuffer(const BufferUpload& u, std::string& evidence) {
       b.bytes = u.bytes;
       b.version = 0;
       b.last_use = 0;
+      b.read_seq = 0;
       ++s.buffers_created;
     }
 
@@ -6483,11 +6597,12 @@ bool Backend::UploadBuffer(const BufferUpload& u, std::string& evidence) {
           break;
         }
       }
+      const size_t max_ring = (u.bytes <= (uint32_t(1) << 20)) ? 8u : 4u;
       if (free_idx < b.ring.size()) {
         State::Buffer::RingSlot prev{b.buffer, b.last_use};
         b.buffer = b.ring[free_idx].buffer;
         b.ring[free_idx] = std::move(prev);
-      } else if (b.ring.size() < 4) {
+      } else if (b.ring.size() < max_ring) {
         const MTLResourceOptions vb_opts = s.use_upload_wc
             ? (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined)
             : MTLResourceStorageModeShared;
@@ -6512,13 +6627,17 @@ bool Backend::UploadBuffer(const BufferUpload& u, std::string& evidence) {
       }
       std::memcpy([b.buffer contents], u.ranges[0].second.data(), u.bytes);
     } else {
-      // Partial sub-range update on an in-flight buffer: blit from upload page so earlier draws see old bytes!
+      // v25.7 Zero-Pass-Break Partial Buffer Update:
+      // If NO draw in the current open batch has read b.buffer yet, stage via PreBlitEncoder()
+      // (runs strictly AFTER prior batches and BEFORE current cb WITHOUT calling EndDrawPass()!).
       const char* reason = nullptr;
       if (!s.OpenBatch(reason)) return MetalError(evidence, reason);
       State::UploadPage* page = nullptr;
       size_t page_off = 0;
       if (!s.Upload(range_bytes, page, page_off)) return MetalError(evidence, "native-upload-buffer-page");
-      id<MTLBlitCommandEncoder> blit = s.BlitEncoder();
+      const bool read_in_cur_batch = (b.read_seq == s.batch.sequence);
+      id<MTLBlitCommandEncoder> blit = read_in_cur_batch ? s.BlitEncoder() : s.PreBlitEncoder();
+      if (!blit) return MetalError(evidence, "native-upload-buffer-blit");
       size_t at = page_off;
       for (const auto& [offset, data] : u.ranges) {
         std::memcpy(page->mapped + at, data.data(), data.size());
@@ -6529,7 +6648,10 @@ bool Backend::UploadBuffer(const BufferUpload& u, std::string& evidence) {
     }
 
     b.version = u.version;
-    if (!busy || full_update) b.last_use = 0;
+    if (!busy || full_update) {
+      b.last_use = 0;
+      b.read_seq = 0;
+    }
   }
 
   profile::Count(profile::kUploadBytes, range_bytes);
@@ -6705,6 +6827,14 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
     else evidence.clear();
     return true;
   }
+  if (s.use_cull_dead_draws && (r.scissor[0] >= r.scissor[2] || r.scissor[1] >= r.scissor[3]) &&
+      (!color || !color->HasPendingClear()) && (!depth || !depth->HasPendingClear())) {
+    ++s.prof_dead_draws;
+    fence = s.batch_open ? s.batch.sequence : (s.next_sequence - 1);
+    if (r.want_evidence) evidence = fmt::format("{{\"drawn\":true,\"culled_scissor\":true,\"fence\":{}}}", fence);
+    else evidence.clear();
+    return true;
+  }
 
   if (color && !s.MaterializeBorrowedStage(color->desc.key, true, false, evidence)) return false;
   bool fullscreen_discard_c = false;
@@ -6737,7 +6867,8 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
                             s.midpass_kick_draws > 0u && s.frame_midpass_kicks < 1u && s.frame_kicks < 3u &&
                             s.batch.draw_pass_active && color && depth &&
                             color->desc.samples == 1u && color->desc.width >= 640u && color->desc.height >= 360u &&
-                            s.batch.draws_in_batch >= s.midpass_kick_draws;
+                            s.batch.draws_in_batch >= s.midpass_kick_draws &&
+                            s.batch.pass_draws >= s.midpass_kick_draws;
   if (s.batch_open && s.frame_kicks < 3u &&
       (pre_scene_kick || midpass_kick || (s.midframe_kick_draws > 0 && s.batch.draws_in_batch >= s.midframe_kick_draws))) {
     const void* next_cptr = color ? (__bridge const void*)color->texture : nullptr;
@@ -7035,6 +7166,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
         streams[i] = vbp->buffer;
         stream_offsets[i] = st.offset;
         vbp->last_use = s.batch.sequence;
+        vbp->read_seq = s.batch.sequence;
       } else {
         streams[i] = page->buffer;
         stream_offsets[i] = base + inline_off[i];
@@ -7058,6 +7190,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
       idx_buf = ibp->buffer;
       idx_off = r.index_offset;
       ibp->last_use = s.batch.sequence;
+      ibp->read_seq = s.batch.sequence;
     } else {
       idx_buf = page->buffer;
       idx_off = base + idx_at;
@@ -7248,6 +7381,7 @@ bool Backend::DrawIndexed(const DrawRequest& r, uint64_t& fence, std::string& ev
   ++s.total_draws;
   ++s.frame_draws_count;
   ++s.batch.draws_in_batch;
+  ++s.batch.pass_draws;
   if (++s.batch.operations >= kBatchOperationsMax && !s.CloseBatch(reason))
     return MetalError(evidence, reason);
   if (r.want_evidence) {

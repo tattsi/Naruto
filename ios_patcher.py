@@ -3473,10 +3473,10 @@ def patch_ios_native_settings(pc: Path):
 #  16-slot Indirect Cache + APFS Case-Insensitive Saves + 12 Post-Codegen Passes)
 # ============================================================================
 
-IOS_MATH_HOOKS_CPP = r"""// Native Apple A19 ARM64 NEON & C++ hot-path hooks for Naruto: Rise of a Ninja (v25.0 FINAL MAX).
+IOS_MATH_HOOKS_CPP = r"""// Native Apple A19 ARM64 NEON & C++ hot-path hooks for Naruto: Rise of a Ninja (v25.7 MAX).
 // Covers:
-//   - sub_8254EF68: #1 hottest main-thread function (4x4 BE matrix multiply in ARM64 NEON)
-//   - sub_825E2838 / sub_825E2298: Open-world Konoha octree traversal loops
+//   - sub_8254EF68: #1 hottest main-thread function (4x4 BE matrix multiply in ARM64 NEON + umaxv flag check)
+//   - sub_825E2838 / sub_825E2298: Open-world Konoha octree traversal (lookahead prefetch + native-endian masks + write-skip)
 // Runtime opt-out: NARUTO_IOS_MATH_HOOKS=0 in ios_env.txt.
 #include <TargetConditionals.h>
 #if defined(__APPLE__) && TARGET_OS_IPHONE
@@ -3493,26 +3493,31 @@ IOS_MATH_HOOKS_CPP = r"""// Native Apple A19 ARM64 NEON & C++ hot-path hooks for
 
 namespace {
 
-[[gnu::always_inline]] static inline bool NarutoIosMathHooksEnabled() noexcept {
-  static int s_enabled = -1;
-  if (__builtin_expect(s_enabled < 0, 0)) {
-    const char* v = std::getenv("NARUTO_IOS_MATH_HOOKS");
-    s_enabled = (v && v[0] == '0') ? 0 : 1;
-    std::fprintf(stderr, "[ios_math_hooks] v25.0 FINAL MAX ARM64 NEON matrix/octree hooks: %s\n",
-                 s_enabled ? "ENABLED" : "DISABLED (NARUTO_IOS_MATH_HOOKS=0)");
-  }
-  return s_enabled != 0;
+static bool g_naruto_math_hooks_enabled = true;
+
+__attribute__((constructor)) static void InitNarutoIosMathHooks() noexcept {
+  const char* v = std::getenv("NARUTO_IOS_MATH_HOOKS");
+  g_naruto_math_hooks_enabled = !(v && v[0] == '0');
+  std::fprintf(stderr, "[ios_math_hooks] v25.7 MAX ARM64 NEON matrix/octree hooks: %s\n",
+               g_naruto_math_hooks_enabled ? "ENABLED" : "DISABLED (NARUTO_IOS_MATH_HOOKS=0)");
+}
+
+[[gnu::always_inline]] static inline uint32_t LoadRawU32(const void* ptr) noexcept {
+  uint32_t v = 0;
+  std::memcpy(&v, ptr, sizeof(v));
+  return v;
+}
+
+[[gnu::always_inline]] static inline void StoreRawU32(void* ptr, uint32_t val) noexcept {
+  std::memcpy(ptr, &val, sizeof(val));
 }
 
 [[gnu::always_inline]] static inline uint32_t LoadBEU32(const void* ptr) noexcept {
-  uint32_t v = 0;
-  std::memcpy(&v, ptr, sizeof(v));
-  return __builtin_bswap32(v);
+  return __builtin_bswap32(LoadRawU32(ptr));
 }
 
 [[gnu::always_inline]] static inline void StoreBEU32(void* ptr, uint32_t val) noexcept {
-  const uint32_t be = __builtin_bswap32(val);
-  std::memcpy(ptr, &be, sizeof(be));
+  StoreRawU32(ptr, __builtin_bswap32(val));
 }
 
 [[gnu::always_inline]] static inline float32x4_t LoadBEVector(const void* ptr) noexcept {
@@ -3525,6 +3530,14 @@ namespace {
   vst1q_u8(reinterpret_cast<uint8_t*>(ptr), rev);
 }
 
+// Compile-time big-endian flag masks for zero-bswap octree checks on ARM64 LE
+static constexpr uint32_t kFlag4BE = __builtin_bswap32(4u);
+static constexpr uint32_t kFlag40000BE = __builtin_bswap32(0x40000u);
+static constexpr uint32_t kOctreeSkipMaskBE = __builtin_bswap32(0x10200004u);
+static constexpr uint32_t kMatProjBitBE = __builtin_bswap32(8u);
+static constexpr uint32_t kMatBit4BE = __builtin_bswap32(4u);
+static constexpr uint32_t kMatBit2BE = __builtin_bswap32(2u);
+
 }  // namespace
 
 REX_EXTERN(__imp__sub_8254EF68);
@@ -3535,7 +3548,7 @@ REX_EXTERN(__imp__sub_825E1EF0);
 
 // sub_8254EF68: 4x4 big-endian matrix multiply (affine fastpath in ARM64 NEON; projective falls back).
 REX_HOOK_RAW(sub_8254EF68) {
-  if (__builtin_expect(!NarutoIosMathHooksEnabled(), 0)) {
+  if (__builtin_expect(!g_naruto_math_hooks_enabled, 0)) {
     __imp__sub_8254EF68(ctx, base);
     return;
   }
@@ -3544,57 +3557,53 @@ REX_HOOK_RAW(sub_8254EF68) {
   const uint8_t* const p2 = base + ctx.r5.u32;
   uint8_t* const pd = base + ctx.r3.u32;
 
-  const uint32_t flags1 = LoadBEU32(p1 + 64);
-  const uint32_t flags2 = LoadBEU32(p2 + 64);
-  if (__builtin_expect(((flags1 | flags2) & 8u) != 0u, 0)) {
+  const uint32_t flags_or_be = LoadRawU32(p1 + 64) | LoadRawU32(p2 + 64);
+  if (__builtin_expect((flags_or_be & kMatProjBitBE) != 0u, 0)) {
     __imp__sub_8254EF68(ctx, base);
     return;
   }
 
-  float32x4_t b0 = vsetq_lane_f32(0.0f, LoadBEVector(p2 + 0), 3);
-  float32x4_t b1 = vsetq_lane_f32(0.0f, LoadBEVector(p2 + 16), 3);
-  float32x4_t b2 = vsetq_lane_f32(0.0f, LoadBEVector(p2 + 32), 3);
-  float32x4_t b3 = vsetq_lane_f32(1.0f, LoadBEVector(p2 + 48), 3);
+  const float32x4_t b0 = vsetq_lane_f32(0.0f, LoadBEVector(p2 + 0), 3);
+  const float32x4_t b1 = vsetq_lane_f32(0.0f, LoadBEVector(p2 + 16), 3);
+  const float32x4_t b2 = vsetq_lane_f32(0.0f, LoadBEVector(p2 + 32), 3);
+  const float32x4_t b3 = vsetq_lane_f32(1.0f, LoadBEVector(p2 + 48), 3);
 
   const float32x4_t a0 = LoadBEVector(p1 + 0);
-  float32x4_t r0 = vmulq_laneq_f32(b1, a0, 1);
-  r0 = vfmaq_laneq_f32(r0, b0, a0, 0);
-  r0 = vfmaq_laneq_f32(r0, b2, a0, 2);
-
   const float32x4_t a1 = LoadBEVector(p1 + 16);
-  float32x4_t r1 = vmulq_laneq_f32(b1, a1, 1);
-  r1 = vfmaq_laneq_f32(r1, b0, a1, 0);
-  r1 = vfmaq_laneq_f32(r1, b2, a1, 2);
-
   const float32x4_t a2 = LoadBEVector(p1 + 32);
-  float32x4_t r2 = vmulq_laneq_f32(b1, a2, 1);
-  r2 = vfmaq_laneq_f32(r2, b0, a2, 0);
-  r2 = vfmaq_laneq_f32(r2, b2, a2, 2);
-
   const float32x4_t a3 = LoadBEVector(p1 + 48);
+
+  float32x4_t r0 = vmulq_laneq_f32(b1, a0, 1);
+  float32x4_t r1 = vmulq_laneq_f32(b1, a1, 1);
+  float32x4_t r2 = vmulq_laneq_f32(b1, a2, 1);
   float32x4_t r3 = vmulq_laneq_f32(b1, a3, 1);
+
+  r0 = vfmaq_laneq_f32(r0, b0, a0, 0);
+  r1 = vfmaq_laneq_f32(r1, b0, a1, 0);
+  r2 = vfmaq_laneq_f32(r2, b0, a2, 0);
   r3 = vfmaq_laneq_f32(r3, b0, a3, 0);
+
+  r0 = vfmaq_laneq_f32(r0, b2, a0, 2);
+  r1 = vfmaq_laneq_f32(r1, b2, a1, 2);
+  r2 = vfmaq_laneq_f32(r2, b2, a2, 2);
   r3 = vfmaq_laneq_f32(r3, b2, a3, 2);
   r3 = vaddq_f32(r3, b3);
 
-  uint32_t dst_flags = ((flags1 | flags2) & 4u) ? 4u : 0u;
-  const uint32_t tx = vgetq_lane_u32(vreinterpretq_u32_f32(r3), 0);
-  const uint32_t ty = vgetq_lane_u32(vreinterpretq_u32_f32(r3), 1);
-  const uint32_t tz = vgetq_lane_u32(vreinterpretq_u32_f32(r3), 2);
-  if (((tx | ty | tz) & 0x7FFFFFFFu) != 0u) {
-    dst_flags |= 2u;
-  }
+  // Single-instruction NEON horizontal max across XYZ (avoids 3 NEON->GPR umov stalls)
+  const uint32x4_t xyz_abs_mask = {0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu, 0u};
+  const uint32_t has_trans = vmaxvq_u32(vandq_u32(vreinterpretq_u32_f32(r3), xyz_abs_mask));
+  const uint32_t dst_flags_be = (flags_or_be & kMatBit4BE) | (has_trans ? kMatBit2BE : 0u);
 
   StoreBEVector(pd + 0, r0);
   StoreBEVector(pd + 16, r1);
   StoreBEVector(pd + 32, r2);
   StoreBEVector(pd + 48, r3);
-  StoreBEU32(pd + 64, dst_flags);
+  StoreRawU32(pd + 64, dst_flags_be);
 }
 
 // sub_825E2838: Octree active element flag update & conditional dispatch to sub_825E24C0.
 REX_HOOK_RAW(sub_825E2838) {
-  if (__builtin_expect(!NarutoIosMathHooksEnabled(), 0)) {
+  if (__builtin_expect(!g_naruto_math_hooks_enabled, 0)) {
     __imp__sub_825E2838(ctx, base);
     return;
   }
@@ -3608,11 +3617,17 @@ REX_HOOK_RAW(sub_825E2838) {
   const uint8_t* const items = base + LoadBEU32(node_ptr + 4);
 
   for (uint32_t i = 0; i < count; ++i) {
+    if (i + 4u < count) {
+      const uint32_t pf_va = LoadBEU32(items + (i + 4u) * 4u);
+      __builtin_prefetch(base + pf_va + 4u, 1, 1);
+    }
     const uint32_t item_va = LoadBEU32(items + i * 4u);
     uint8_t* const flags_ptr = base + item_va + 4u;
-    const uint32_t flags = LoadBEU32(flags_ptr) | 4u;
-    StoreBEU32(flags_ptr, flags);
-    if (flags & 0x40000u) {
+    const uint32_t flags_be = LoadRawU32(flags_ptr);
+    if ((flags_be & kFlag4BE) == 0u) {
+      StoreRawU32(flags_ptr, flags_be | kFlag4BE);
+    }
+    if (flags_be & kFlag40000BE) {
       ctx.r3.u64 = arg1;
       ctx.r4.u64 = arg2;
       ctx.r5.u64 = item_va;
@@ -3623,7 +3638,7 @@ REX_HOOK_RAW(sub_825E2838) {
 
 // sub_825E2298: Octree element traversal forwarding unflagged items to sub_825E1EF0.
 REX_HOOK_RAW(sub_825E2298) {
-  if (__builtin_expect(!NarutoIosMathHooksEnabled(), 0)) {
+  if (__builtin_expect(!g_naruto_math_hooks_enabled, 0)) {
     __imp__sub_825E2298(ctx, base);
     return;
   }
@@ -3636,9 +3651,13 @@ REX_HOOK_RAW(sub_825E2298) {
   const uint8_t* const items = base + LoadBEU32(node_ptr + 4);
 
   for (uint32_t i = 0; i < count; ++i) {
+    if (i + 4u < count) {
+      const uint32_t pf_va = LoadBEU32(items + (i + 4u) * 4u);
+      __builtin_prefetch(base + pf_va + 4u, 0, 1);
+    }
     const uint32_t item_va = LoadBEU32(items + i * 4u);
-    const uint32_t flags = LoadBEU32(base + item_va + 4u);
-    if ((flags & 0x10200004u) == 0u) {
+    const uint32_t flags_be = LoadRawU32(base + item_va + 4u);
+    if ((flags_be & kOctreeSkipMaskBE) == 0u) {
       ctx.r3.u64 = item_va;
       ctx.f1.f64 = f1_val;
       __imp__sub_825E1EF0(ctx, base);

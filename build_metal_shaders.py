@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v25.5 FINAL-A19: CLEAN-MSL+VS-OPT+VSC-CSE+HALF4-REGS+EARLY-DISCARD+PSC-CSE+FP16-SFU+26OVR)."""
+"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v25.6 FIXED-A19: NAN-SAFE-SFU+SAFE-EARLY-DISCARD+BIT-EXACT-VS+HALF4-REGS+PSC-CSE+26OVR)."""
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -959,7 +959,9 @@ def _hoist_early_discard(msl: str) -> tuple[str, bool]:
     if not m_w:
         return msl, False
     between = msl[m_w.end():m_tail.start()]
-    if 'discard_fragment' in between:
+    # v25.6 MIPMAP-FLICKER FIX: NEVER hoist discard_fragment() above any .sample/.read or derivative!
+    if ('discard_fragment' in between or '.sample(' in between or '.read(' in between
+            or 'dfdx(' in between or 'dfdy(' in between or 'fwidth(' in between):
         return msl, False
     oc0_writes = re.findall(r'^[ \t]*param_var_oC0(?:\.[xyzw]+)?\s*=\s*[^;\n]+;', between, re.M)
     for wr in oc0_writes:
@@ -967,8 +969,7 @@ def _hoist_early_discard(msl: str) -> tuple[str, bool]:
             continue
         return msl, False
     b_lines = len(between.splitlines())
-    b_samples = between.count('.sample(') + between.count('.read(')
-    if b_lines < 5 and b_samples < 1:
+    if b_lines < 5:
         return msl, False
 
     ref_var = m_tail.group(3)
@@ -1009,9 +1010,10 @@ def optimize_msl_ps_peephole(msl: str, promote_half4_out: bool = True, promote_h
         s = _upgrade_textures_to_half(s)
     s = _cse_and_half_promote_psc(s)
     s = _promote_ro_f4_to_half(s)
-    s = _FP16_RSQRT_PAT.sub(r'rsqrt(abs(\1))', s)
+    # v25.6 BLACK-TEXTURE FIX: floor rsqrt/log2 inputs in FP32 (>= 1e-8f) so 0.0h NEVER becomes +-Inf/NaN under -ffast-math!
+    s = _FP16_RSQRT_PAT.sub(r'half(rsqrt(precise::max(float(abs(\1)), 1e-8f)))', s)
     s = _FP16_SQRT_PAT.sub(r'float(sqrt(abs(\1)))', s)
-    s = _FP16_LOG2_PAT.sub(r'log2(abs(\1))', s)
+    s = _FP16_LOG2_PAT.sub(r'half(log2(precise::max(float(abs(\1)), 1e-8f)))', s)
     s = _rewrite_clamp01_to_saturate(s)
     s = _MAX_SELF_PAT.sub(r'(\1)', s)
     s = _HALF_FLOAT_LIT_PAT.sub(lambda m: f'half{m.group(1)}({m.group(2)}h)' if m.group(1) else f'half({m.group(2)}h)', s)
@@ -1757,38 +1759,9 @@ def translate_one_shader(task):
     msl_final = msl_fp32
     msl_fallback = None
 
-    # v25.4 Bit-Exact Vertex Shader Optimization (1,513 VS):
-    # Runs non-reordering SSA/SROA/combine/DCE spirv-opt passes ONLY (NO --simplify-instructions, NO FP16,
-    # strictly -fno-fast-math + [[position, invariant]]) so depth/color passes remain 100% bit-identical!
+    # v25.6 Z-FIGHTING FIX: Keep all 1,513 Vertex Shaders 100% bit-exact from original SPIR-V
+    # (no spirv-opt reordering on VS, strictly -fno-fast-math + [[position, invariant]]).
     vs_spv_opt = False
-    if stage == 'vert' and not override_used and spirv_opt_bin:
-        vs_passes: list[str] = []
-        if has_sroa:
-            vs_passes.append('--scalar-replacement=100')
-        if has_ssa:
-            vs_passes.append('--ssa-rewrite')
-        if has_comb:
-            vs_passes.append('--combine-access-chains')
-        if has_dce:
-            vs_passes.append('--eliminate-dead-code-aggressive')
-        if vs_passes:
-            vs_spv = work_dir / f'{fn_name}_vssa.spv'
-            r_vs = subprocess.run(
-                [spirv_opt_bin, *spv_opt_env, *vs_passes, str(spv_path), '-o', str(vs_spv)],
-                capture_output=True, text=True,
-            )
-            if r_vs.returncode == 0 and vs_spv.is_file():
-                msl_vopt, info_vopt, err_vopt = run_spirv_cross(vs_spv)
-                if err_vopt is None and msl_vopt:
-                    if supports_invariant:
-                        msl_vopt, inv_v = inject_invariant_position(msl_vopt)
-                        inv_applied = inv_v or inv_applied
-                    msl_fallback = msl_final
-                    msl_final = msl_vopt
-                    msl_fp32 = msl_vopt
-                    info = info_vopt
-                    vs_spv_opt = True
-            vs_spv.unlink(missing_ok=True)
 
     # v23.10 SHADOW-FIX: Safe SSA+DCE+combine pass on ALL safe color-PS (reduces register pressure even in FP32!)
     # followed by real UV-safe FP16 promotion via --convert-relaxed-to-half -> native MSL half4.
@@ -2214,7 +2187,7 @@ def main():
     fast_mask = os.environ.get('NARUTO_FAST_MASK', '').strip()
     overrides_dir = args.overrides_dir if (args.overrides_dir and args.overrides_dir.is_dir()) else None
     print(
-        f'[METAL] v25.5 FINAL-A19 CLEAN-MSL+VS-OPT+VSC-CSE+HALF4-REGS+EARLY-DISCARD+PSC-CSE+FP16-SFU+26OVR spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_bin or "NONE"} '
+        f'[METAL] v25.6 FIXED-A19 NAN-SAFE-SFU+SAFE-EARLY-DISCARD+BIT-EXACT-VS+HALF4-REGS+PSC-CSE+26OVR spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_bin or "NONE"} '
         f'(sroa={int(has_sroa)}, ssa={int(has_ssa)}, comb={int(has_comb)}, r2h={int(has_r2h)}, simp={int(has_simp)}, dce={int(has_dce)}, env={spv_opt_env}) '
         f'| fast_math_ps={args.fast_math_ps} fp16_ps={args.fp16_ps} batch={args.batch_size} mask={fast_mask or "none"}',
         flush=True,
@@ -2278,7 +2251,7 @@ def main():
     passes_bytes = args.passes_metal.read_bytes()
 
     h_tc = hashlib.sha256()
-    h_tc.update(b'v25_5_final_a19_cleanmsl_vsopt_vsccse_h4regs_earlydisc_psccse_fp16sfu_26ovr')
+    h_tc.update(b'v25_6_fixed_a19_nansafesfu_safeearlydisc_bitexactvs_h4regs_psccse_26ovr')
     h_tc.update(f'ssa={int(has_ssa)}|r2h={int(has_r2h)}|simp={int(has_simp)}|dce={int(has_dce)}|b={args.batch_size}'.encode())
     h_tc.update(script_bytes)
     h_tc.update(metal_ver.encode())
@@ -2578,7 +2551,7 @@ def main():
         game_count = vs_count + ps_count
         eff_fp16 = max(0, fp16_full_hits - fp16_metal_fb)
         print(
-            f'[METAL][V25.5] Built {game_count} shaders (+{ez_hits} _ez) into {len(game_airs)} .air TU(s) '
+            f'[METAL][V25.6] Built {game_count} shaders (+{ez_hits} _ez) into {len(game_airs)} .air TU(s) '
             f'(translate={t_p1_s:.1f}s, metal={t_p2_s:.1f}s, batches_ok={batches_ok}, solo={solo_compiled}) | '
             f'VS={vs_count} invariant={inv_hits} inst={inst_hits} vsOpt={vs_opt_hits} vsCse={vs_cse_hits}, PS={ps_count} earlyZ={ez_hits} earlyDisc={ed_hits} constPtr={const_ptr_hits} fastMath={fast_hits} strict={ps_count - fast_hits}, '
             f'fp16Full={eff_fp16}(metal_fb={fp16_metal_fb}), spvOptColor={opt_hits}, overrides={ovr_hits}',
