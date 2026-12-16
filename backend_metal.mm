@@ -90,6 +90,159 @@ extern "C" __attribute__((weak)) uint32_t naruto_ios_get_engine_pace_rate(void);
 extern "C" int __llvm_profile_write_file(void);
 #endif
 
+
+// ============================================================================
+// v25.8 Native iOS Shader Warmup Progress Overlay (ARC, main-queue only)
+// ============================================================================
+@interface NarutoMetalWarmupOverlay : UIView
+@property (nonatomic, strong) UILabel* titleLabel;
+@property (nonatomic, strong) UILabel* detailLabel;
+@property (nonatomic, strong) UIView* trackView;
+@property (nonatomic, strong) UIView* fillView;
+@property (nonatomic, assign) NSUInteger totalCount;
++ (void)showWithTotal:(NSUInteger)total title:(NSString*)title;
++ (void)updateDone:(NSUInteger)done total:(NSUInteger)total hits:(NSUInteger)hits;
++ (void)hideAfterDelay:(double)sec;
+@end
+
+static NarutoMetalWarmupOverlay* g_naruto_warmup_overlay = nil;
+
+static UIWindow* NarutoWarmupFindKeyWindow(void) {
+  if (@available(iOS 13.0, *)) {
+    for (UIScene* scene in [UIApplication sharedApplication].connectedScenes) {
+      if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+      UIWindowScene* ws = (UIWindowScene*)scene;
+      for (UIWindow* w in ws.windows) {
+        if (w.isKeyWindow && !w.hidden) return w;
+      }
+      for (UIWindow* w in ws.windows) {
+        if (!w.hidden && w.bounds.size.width > 0.0) return w;
+      }
+    }
+  }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  UIWindow* kw = [UIApplication sharedApplication].keyWindow;
+  if (kw && !kw.hidden) return kw;
+  for (UIWindow* w in [UIApplication sharedApplication].windows) {
+    if (!w.hidden && w.bounds.size.width > 0.0) return w;
+  }
+#pragma clang diagnostic pop
+  return nil;
+}
+
+@implementation NarutoMetalWarmupOverlay
+
+- (instancetype)initWithTotal:(NSUInteger)total title:(NSString*)title {
+  self = [super initWithFrame:CGRectMake(0.0, 0.0, 316.0, 74.0)];
+  if (self) {
+    _totalCount = total;
+    self.userInteractionEnabled = NO;
+    self.backgroundColor = [UIColor colorWithRed:0.07 green:0.07 blue:0.09 alpha:0.88];
+    self.layer.cornerRadius = 14.0;
+    self.layer.borderWidth = 1.0;
+    self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+    self.layer.zPosition = 99999.0;
+    self.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
+                            UIViewAutoresizingFlexibleTopMargin;
+
+    _titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 10.0, 288.0, 18.0)];
+    _titleLabel.text = title ? title : @"Прогрев шейдеров Metal 3...";
+    _titleLabel.textColor = [UIColor whiteColor];
+    _titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    _titleLabel.textAlignment = NSTextAlignmentCenter;
+    [self addSubview:_titleLabel];
+
+    _trackView = [[UIView alloc] initWithFrame:CGRectMake(16.0, 35.0, 284.0, 8.0)];
+    _trackView.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.15];
+    _trackView.layer.cornerRadius = 4.0;
+    _trackView.clipsToBounds = YES;
+    [self addSubview:_trackView];
+
+    _fillView = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 8.0)];
+    _fillView.backgroundColor = [UIColor colorWithRed:1.0 green:0.48 blue:0.0 alpha:1.0];
+    _fillView.layer.cornerRadius = 4.0;
+    [_trackView addSubview:_fillView];
+
+    _detailLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 48.0, 288.0, 16.0)];
+    _detailLabel.text = [NSString stringWithFormat:@"0 / %lu  •  0%%", (unsigned long)total];
+    _detailLabel.textColor = [UIColor colorWithWhite:0.82 alpha:1.0];
+    _detailLabel.font = [UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightMedium];
+    _detailLabel.textAlignment = NSTextAlignmentCenter;
+    [self addSubview:_detailLabel];
+  }
+  return self;
+}
+
+- (void)attachToWindowIfNeeded {
+  if (self.superview) return;
+  UIWindow* win = NarutoWarmupFindKeyWindow();
+  if (!win) return;
+  const CGSize bs = win.bounds.size;
+  CGFloat bottomInset = 22.0;
+  if (@available(iOS 11.0, *)) {
+    bottomInset = MAX(bottomInset, win.safeAreaInsets.bottom + 14.0);
+  }
+  self.frame = CGRectMake((bs.width - 316.0) * 0.5, MAX(24.0, bs.height - 74.0 - bottomInset), 316.0, 74.0);
+  self.alpha = 0.0;
+  [win addSubview:self];
+  [UIView animateWithDuration:0.16 animations:^{
+    self.alpha = 1.0;
+  }];
+}
+
++ (void)showWithTotal:(NSUInteger)total title:(NSString*)title {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (g_naruto_warmup_overlay) {
+      [g_naruto_warmup_overlay removeFromSuperview];
+      g_naruto_warmup_overlay = nil;
+    }
+    NarutoMetalWarmupOverlay* ov = [[NarutoMetalWarmupOverlay alloc] initWithTotal:total title:title];
+    g_naruto_warmup_overlay = ov;
+    [ov attachToWindowIfNeeded];
+  });
+}
+
++ (void)updateDone:(NSUInteger)done total:(NSUInteger)total hits:(NSUInteger)hits {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    NarutoMetalWarmupOverlay* ov = g_naruto_warmup_overlay;
+    if (!ov) return;
+    [ov attachToWindowIfNeeded];
+    const double frac = (total > 0) ? fmin(1.0, fmax(0.0, (double)done / (double)total)) : 1.0;
+    const unsigned pct = (unsigned)(frac * 100.0 + 0.5);
+    CGRect f = ov.fillView.frame;
+    f.size.width = ov.trackView.bounds.size.width * frac;
+    ov.fillView.frame = f;
+    if (hits > 0 && hits == done) {
+      ov.detailLabel.text = [NSString stringWithFormat:@"%lu / %lu  •  %u%% (кэш A19)",
+                                                       (unsigned long)done, (unsigned long)total, pct];
+    } else {
+      ov.detailLabel.text = [NSString stringWithFormat:@"%lu / %lu  •  %u%%",
+                                                       (unsigned long)done, (unsigned long)total, pct];
+    }
+  });
+}
+
++ (void)hideAfterDelay:(double)sec {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    NarutoMetalWarmupOverlay* ov = g_naruto_warmup_overlay;
+    if (!ov) return;
+    g_naruto_warmup_overlay = nil;
+    [UIView animateWithDuration:0.25
+                          delay:sec
+                        options:UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+                       ov.alpha = 0.0;
+                     }
+                     completion:^(BOOL finished) {
+                       (void)finished;
+                       [ov removeFromSuperview];
+                     }];
+  });
+}
+
+@end
+
 // ============================================================================
 // Live iOS Display & HUD Settings (Direct-Scanout WIDE, 60/30 FPS, FPS Meter, Apple Metal HUD)
 // Single Source of Truth in Documents/user/ios_toggles.cfg
@@ -216,7 +369,7 @@ void PersistIosTogglesLocked() {
   }
   const std::string tmp = path + ".tmp";
   if (FILE* f = std::fopen(tmp.c_str(), "w")) {
-    std::fprintf(f, "# Managed by NarutoRise iOS v25.7 MAX (unified toggles)\n");
+    std::fprintf(f, "# Managed by NarutoRise iOS v25.8 WARMUP (unified toggles)\n");
     for (const auto& l : preserved) std::fprintf(f, "%s\n", l.c_str());
     std::fprintf(f, "WIDE=%d\n", g_ios_wide_mode.load(std::memory_order_relaxed) ? 1 : 0);
     std::fprintf(f, "FPS=%d\n", g_ios_fps_meter_on.load(std::memory_order_relaxed) ? 1 : 0);
@@ -1894,6 +2047,36 @@ struct Backend::State {
   std::atomic<bool> archive_save_in_flight{false};
   std::atomic<bool> memory_pressure_pending{false};
   id<NSObject> mem_warning_obs = nil;
+
+  // v25.8 Persistent PSO Manifest & Parallel Startup Warmup (zero shader-compile stutter)
+  struct PackedVertexAttr {
+    uint8_t loc = 0;
+    uint8_t slot = 0;
+    uint16_t offset = 0;
+    uint32_t mtl_format = 0;
+  };
+  struct PsoManifestEntry {
+    std::string vs_key, ps_key;
+    uint32_t vs_spec_mask = 0, vs_spec_value = 0;
+    uint32_t ps_spec_mask = 0, ps_spec_value = 0;
+    uint64_t layout_id = 0;
+    std::array<uint32_t, 21> state{};
+    std::vector<PackedVertexAttr> attrs;
+    uint8_t has_discard = 0;
+    uint8_t vs_set_mask = 0xFu, vs_push_mask = 0x7u;
+    uint8_t ps_set_mask = 0xFu, ps_push_mask = 0x7u;
+    uint16_t vs_const_bytes = 4096u, ps_const_bytes = 4096u;
+  };
+  static constexpr uint32_t kPsoManifestMagic = 0x4D50524Eu;  // 'NRPM'
+  static constexpr uint32_t kPsoManifestVersion = 1u;
+  bool use_shader_warmup = true;
+  bool archive_loaded_from_disk = false;
+  std::mutex manifest_mtx;
+  std::filesystem::path manifest_path;
+  std::unordered_map<uint64_t, PsoManifestEntry> manifest_entries;
+  std::atomic<uint64_t> manifest_added{0};
+  std::atomic<uint64_t> manifest_saved{0};
+
 
   std::mutex dss_mtx;
   std::unordered_map<DssKey, id<MTLDepthStencilState>, DssKeyHash> dss_cache;
@@ -3780,7 +3963,9 @@ struct Backend::State {
       }
       MTLVertexDescriptor* vdesc = [MTLVertexDescriptor vertexDescriptor];
       std::set<uint32_t> used_locs, used_slots;
+      std::vector<PackedVertexAttr> packed_attrs;
       if (d.elements) {
+        packed_attrs.reserve(d.elements->size());
         for (const auto& e : *d.elements) {
           const auto it = vertex_locations.find(std::string(e.semantic) + std::to_string(e.semantic_index));
           if (it != vertex_locations.end() && !consumed.count(it->second)) continue;
@@ -3795,6 +3980,8 @@ struct Backend::State {
           vdesc.attributes[it->second].format = vf;
           vdesc.attributes[it->second].offset = e.offset;
           vdesc.attributes[it->second].bufferIndex = buf_idx;
+          packed_attrs.push_back({static_cast<uint8_t>(it->second), static_cast<uint8_t>(e.slot),
+                                  static_cast<uint16_t>(e.offset), static_cast<uint32_t>(vf)});
           if (used_slots.insert(e.slot).second) {
             vdesc.layouts[buf_idx].stride = MTLBufferLayoutStrideDynamic;
             vdesc.layouts[buf_idx].stepFunction = MTLVertexStepFunctionPerVertex;
@@ -3864,38 +4051,7 @@ struct Backend::State {
       obj->dss = GetDepthStencilState(w);
       obj->cull = (w[5] && w[6]) ? MTLCullModeNone : w[5] ? MTLCullModeFront : w[6] ? MTLCullModeBack : MTLCullModeNone;
       obj->front = w[7] ? MTLWindingCounterClockwise : MTLWindingClockwise;
-      if (((w[19] & 0x7FFFFFFFu) != 0u) || ((w[20] & 0x7FFFFFFFu) != 0u)) {
-        const uint32_t mag19 = w[19] & 0x7FFFFFFFu;
-        const int32_t raw_bias = static_cast<int32_t>(w[19]);
-        // Zero-UB auto-decode: +0.0/-0.0 -> 0; small signed int [-1e6, 1e6] -> int; IEEE-754 float otherwise.
-        float decoded_bias = 0.0f;
-        if (mag19 != 0u) {
-          decoded_bias = (raw_bias >= -1000000 && raw_bias <= 1000000)
-              ? static_cast<float>(raw_bias)
-              : std::bit_cast<float>(w[19]);
-        }
-        bool scaled_norm = false;
-        // v23.10 FIX: Xbox 360 / D3D9 D3DRS_DEPTHBIAS is normalized in [0,1] (e.g. -0.0001f).
-        // Metal Depth32Float setDepthBias multiplies by r = 2^(exp(z)-23) = 2^-24 for z in [0.5,1).
-        // Passing -0.0001f unscaled produces -6e-12 (~0 ULPs) -> severe shadow/decal Z-fighting!
-        if (std::isfinite(decoded_bias) && decoded_bias != 0.0f && std::fabs(decoded_bias) < 0.05f) {
-          decoded_bias *= 16777216.0f;
-          scaled_norm = true;
-        }
-        float decoded_slope = ((w[20] & 0x7FFFFFFFu) == 0u) ? 0.0f : std::bit_cast<float>(w[20]);
-        if (!std::isfinite(decoded_bias)) decoded_bias = 0.0f;
-        if (!std::isfinite(decoded_slope)) decoded_slope = 0.0f;
-        obj->depth_bias = decoded_bias * depth_bias_scale;
-        obj->depth_slope = decoded_slope * depth_slope_scale;
-        static std::atomic<uint32_t> s_bias_logs{0};
-        if (s_bias_logs.fetch_add(1, std::memory_order_relaxed) < 16u) {
-          std::fprintf(stderr, "[ios_metal][BIAS] w19=0x%08x (norm24=%d) -> %.3f | w20=0x%08x -> %.4f (depthOnly=%u df=%u)\n",
-                       w[19], scaled_norm ? 1 : 0, obj->depth_bias, w[20], obj->depth_slope, w[17], w[4] & 7u);
-        }
-      } else {
-        obj->depth_bias = 0.0f;
-        obj->depth_slope = 0.0f;
-      }
+      DecodeDepthBiasWords(w, depth_bias_scale, depth_slope_scale, obj->depth_bias, obj->depth_slope, true);
       obj->depth_only = w[17] != 0;
       obj->has_color = w[18] != 0;
       obj->has_depth = w[9] != 0;
@@ -3936,9 +4092,491 @@ struct Backend::State {
                      obj->vs_const_bytes, vs_bail, obj->ps_const_bytes, ps_bail, d.vs.key.c_str(), d.ps.key.c_str());
       }
       obj->samples = std::max(1u, w[8]);
+      {
+        PsoManifestEntry me;
+        me.vs_key = d.vs.key;
+        me.ps_key = d.ps.key;
+        me.vs_spec_mask = d.vs.spec_mask;
+        me.vs_spec_value = d.vs.spec_value;
+        me.ps_spec_mask = d.ps.spec_mask;
+        me.ps_spec_value = d.ps.spec_value;
+        me.layout_id = d.layout_id;
+        me.state = w;
+        me.attrs = std::move(packed_attrs);
+        me.has_discard = obj->has_discard ? 1u : 0u;
+        me.vs_set_mask = obj->vs_set_mask;
+        me.vs_push_mask = obj->vs_push_mask;
+        me.ps_set_mask = obj->ps_set_mask;
+        me.ps_push_mask = obj->ps_push_mask;
+        me.vs_const_bytes = obj->vs_const_bytes;
+        me.ps_const_bytes = obj->ps_const_bytes;
+        RecordManifestEntry(MetalPipelineKey(d), std::move(me));
+      }
       out = std::move(obj);
       prof_pso_new.fetch_add(1, std::memory_order_relaxed);
       return {};
+    }
+  }
+
+
+  static void DecodeDepthBiasWords(const std::array<uint32_t, 21>& w, float bias_scale, float slope_scale,
+                                   float& out_bias, float& out_slope, bool allow_log) {
+    if (((w[19] & 0x7FFFFFFFu) != 0u) || ((w[20] & 0x7FFFFFFFu) != 0u)) {
+      const uint32_t mag19 = w[19] & 0x7FFFFFFFu;
+      const int32_t raw_bias = static_cast<int32_t>(w[19]);
+      float decoded_bias = 0.0f;
+      if (mag19 != 0u) {
+        decoded_bias = (raw_bias >= -1000000 && raw_bias <= 1000000)
+            ? static_cast<float>(raw_bias)
+            : std::bit_cast<float>(w[19]);
+      }
+      bool scaled_norm = false;
+      if (std::isfinite(decoded_bias) && decoded_bias != 0.0f && std::fabs(decoded_bias) < 0.05f) {
+        decoded_bias *= 16777216.0f;
+        scaled_norm = true;
+      }
+      float decoded_slope = ((w[20] & 0x7FFFFFFFu) == 0u) ? 0.0f : std::bit_cast<float>(w[20]);
+      if (!std::isfinite(decoded_bias)) decoded_bias = 0.0f;
+      if (!std::isfinite(decoded_slope)) decoded_slope = 0.0f;
+      out_bias = decoded_bias * bias_scale;
+      out_slope = decoded_slope * slope_scale;
+      if (allow_log) {
+        static std::atomic<uint32_t> s_bias_logs{0};
+        if (s_bias_logs.fetch_add(1, std::memory_order_relaxed) < 16u) {
+          std::fprintf(stderr, "[ios_metal][BIAS] w19=0x%08x (norm24=%d) -> %.3f | w20=0x%08x -> %.4f (depthOnly=%u df=%u)\n",
+                       w[19], scaled_norm ? 1 : 0, out_bias, w[20], out_slope, w[17], w[4] & 7u);
+        }
+      }
+    } else {
+      out_bias = 0.0f;
+      out_slope = 0.0f;
+    }
+  }
+
+  void RecordManifestEntry(uint64_t key, PsoManifestEntry entry) {
+    std::lock_guard lk(manifest_mtx);
+    auto [it, inserted] = manifest_entries.emplace(key, std::move(entry));
+    if (inserted) {
+      manifest_added.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  static bool ReadPsoManifestFile(const std::filesystem::path& path,
+                                  std::vector<PsoManifestEntry>& out_entries) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint32_t hdr[4]{};
+    if (std::fread(hdr, sizeof(uint32_t), 4, f) != 4 ||
+        hdr[0] != kPsoManifestMagic || hdr[1] != kPsoManifestVersion || hdr[2] > 65536u) {
+      std::fclose(f);
+      return false;
+    }
+    const uint32_t count = hdr[2];
+    out_entries.reserve(out_entries.size() + count);
+    bool ok = true;
+    for (uint32_t i = 0; i < count; ++i) {
+      uint16_t lens[4]{};
+      if (std::fread(lens, sizeof(uint16_t), 4, f) != 4 ||
+          lens[0] > 256u || lens[1] > 256u || lens[2] > 64u) {
+        ok = false;
+        break;
+      }
+      uint32_t specs[4]{};
+      uint64_t layout_id = 0;
+      std::array<uint32_t, 21> st{};
+      uint8_t masks[4]{};
+      uint16_t cbytes[2]{};
+      if (std::fread(specs, sizeof(uint32_t), 4, f) != 4 ||
+          std::fread(&layout_id, sizeof(uint64_t), 1, f) != 1 ||
+          std::fread(st.data(), sizeof(uint32_t), 21, f) != 21 ||
+          std::fread(masks, sizeof(uint8_t), 4, f) != 4 ||
+          std::fread(cbytes, sizeof(uint16_t), 2, f) != 2) {
+        ok = false;
+        break;
+      }
+      PsoManifestEntry e;
+      e.vs_key.resize(lens[0]);
+      e.ps_key.resize(lens[1]);
+      if ((lens[0] && std::fread(e.vs_key.data(), 1, lens[0], f) != lens[0]) ||
+          (lens[1] && std::fread(e.ps_key.data(), 1, lens[1], f) != lens[1])) {
+        ok = false;
+        break;
+      }
+      e.attrs.resize(lens[2]);
+      if (lens[2] && std::fread(e.attrs.data(), sizeof(PackedVertexAttr), lens[2], f) != lens[2]) {
+        ok = false;
+        break;
+      }
+      e.has_discard = static_cast<uint8_t>(lens[3] & 1u);
+      e.vs_spec_mask = specs[0];
+      e.vs_spec_value = specs[1];
+      e.ps_spec_mask = specs[2];
+      e.ps_spec_value = specs[3];
+      e.layout_id = layout_id;
+      e.state = st;
+      e.vs_set_mask = masks[0];
+      e.vs_push_mask = masks[1];
+      e.ps_set_mask = masks[2];
+      e.ps_push_mask = masks[3];
+      e.vs_const_bytes = (cbytes[0] >= 64u && cbytes[0] <= 4096u) ? cbytes[0] : 4096u;
+      e.ps_const_bytes = (cbytes[1] >= 64u && cbytes[1] <= 4096u) ? cbytes[1] : 4096u;
+      out_entries.push_back(std::move(e));
+    }
+    std::fclose(f);
+    return ok || !out_entries.empty();
+  }
+
+  void SavePsoManifest() {
+    if (manifest_path.empty()) return;
+    const uint64_t added = manifest_added.load(std::memory_order_relaxed);
+    if (added == manifest_saved.load(std::memory_order_relaxed)) return;
+    std::vector<PsoManifestEntry> snapshot;
+    {
+      std::lock_guard lk(manifest_mtx);
+      snapshot.reserve(manifest_entries.size());
+      for (const auto& [_, e] : manifest_entries) snapshot.push_back(e);
+    }
+    if (snapshot.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(manifest_path.parent_path(), ec);
+    const std::string tmp_path = manifest_path.string() + ".tmp";
+    std::FILE* f = std::fopen(tmp_path.c_str(), "wb");
+    if (!f) return;
+    const uint32_t hdr[4]{kPsoManifestMagic, kPsoManifestVersion, static_cast<uint32_t>(snapshot.size()), 0u};
+    bool ok = (std::fwrite(hdr, sizeof(uint32_t), 4, f) == 4);
+    for (const auto& e : snapshot) {
+      if (!ok) break;
+      const uint16_t lens[4]{
+          static_cast<uint16_t>(std::min<size_t>(e.vs_key.size(), 256u)),
+          static_cast<uint16_t>(std::min<size_t>(e.ps_key.size(), 256u)),
+          static_cast<uint16_t>(std::min<size_t>(e.attrs.size(), 64u)),
+          static_cast<uint16_t>(e.has_discard ? 1u : 0u),
+      };
+      const uint32_t specs[4]{e.vs_spec_mask, e.vs_spec_value, e.ps_spec_mask, e.ps_spec_value};
+      const uint8_t masks[4]{e.vs_set_mask, e.vs_push_mask, e.ps_set_mask, e.ps_push_mask};
+      const uint16_t cbytes[2]{e.vs_const_bytes, e.ps_const_bytes};
+      ok = (std::fwrite(lens, sizeof(uint16_t), 4, f) == 4) &&
+           (std::fwrite(specs, sizeof(uint32_t), 4, f) == 4) &&
+           (std::fwrite(&e.layout_id, sizeof(uint64_t), 1, f) == 1) &&
+           (std::fwrite(e.state.data(), sizeof(uint32_t), 21, f) == 21) &&
+           (std::fwrite(masks, sizeof(uint8_t), 4, f) == 4) &&
+           (std::fwrite(cbytes, sizeof(uint16_t), 2, f) == 2) &&
+           (lens[0] == 0u || std::fwrite(e.vs_key.data(), 1, lens[0], f) == lens[0]) &&
+           (lens[1] == 0u || std::fwrite(e.ps_key.data(), 1, lens[1], f) == lens[1]) &&
+           (lens[2] == 0u || std::fwrite(e.attrs.data(), sizeof(PackedVertexAttr), lens[2], f) == lens[2]);
+    }
+    const bool closed = (std::fclose(f) == 0);
+    if (ok && closed && std::rename(tmp_path.c_str(), manifest_path.c_str()) == 0) {
+      manifest_saved.store(added, std::memory_order_release);
+      std::fprintf(stderr, "[ios_metal][WARMUP] Saved pso_manifest.bin (%zu PSOs) -> %s\n",
+                   snapshot.size(), manifest_path.c_str());
+    } else {
+      std::remove(tmp_path.c_str());
+    }
+  }
+
+  void PrewarmMetallibPageCache() {
+    if (!library) return;
+    @autoreleasepool {
+      NSArray<NSString*>* names = library.functionNames;
+      const NSUInteger total = names.count;
+      const NSUInteger step = (total > 128) ? (total / 128) : 1;
+      for (NSUInteger i = 0; i < total; i += step) {
+        (void)[library newFunctionWithName:names[i]];
+      }
+    }
+  }
+
+  void WarmupPipelinesOnStartup() {
+    if (!use_shader_warmup || !device || !library) return;
+    const auto t_start = std::chrono::steady_clock::now();
+
+    std::vector<PsoManifestEntry> loaded;
+    bool got_bundle = false, got_user = false;
+
+    std::vector<std::filesystem::path> bundle_cands;
+    char exe_path[1024]{};
+    uint32_t exe_sz = sizeof(exe_path);
+    if (_NSGetExecutablePath(exe_path, &exe_sz) == 0) {
+      if (char* slash = std::strrchr(exe_path, '/')) {
+        *slash = '\0';
+        bundle_cands.push_back(std::filesystem::path(exe_path) / "pso_manifest.bin");
+      }
+    }
+    if (NSString* rp = [[NSBundle mainBundle] pathForResource:@"pso_manifest" ofType:@"bin"]) {
+      bundle_cands.push_back(std::filesystem::path(rp.UTF8String));
+    }
+    for (const auto& bp : bundle_cands) {
+      if (std::filesystem::exists(bp) && ReadPsoManifestFile(bp, loaded)) {
+        got_bundle = true;
+        break;
+      }
+    }
+    if (!manifest_path.empty() && std::filesystem::exists(manifest_path)) {
+      if (ReadPsoManifestFile(manifest_path, loaded)) {
+        got_user = true;
+      }
+    }
+
+    if (loaded.empty()) {
+      PrewarmMetallibPageCache();
+      std::fprintf(stderr, "[ios_metal][WARMUP] Cold boot (no pso_manifest.bin yet) -> pre-faulted metallib; recording PSOs for next launch\n");
+      return;
+    }
+
+    std::vector<PsoManifestEntry> work_list;
+    work_list.reserve(loaded.size());
+    {
+      std::lock_guard lk(manifest_mtx);
+      for (auto& e : loaded) {
+        if (e.vs_key.empty() || (!e.state[17] && e.ps_key.empty())) continue;
+        std::array<uint32_t, 21> w = e.state;
+        w[8] = PipelineSamples(w[8]);
+        ShaderRef vs_r{}, ps_r{};
+        vs_r.key = e.vs_key;
+        vs_r.spec_mask = e.vs_spec_mask;
+        vs_r.spec_value = e.vs_spec_value;
+        ps_r.key = e.ps_key;
+        ps_r.spec_mask = e.ps_spec_mask;
+        ps_r.spec_value = e.ps_spec_value;
+        const uint64_t key = MetalPipelineKey(vs_r, ps_r, e.layout_id, w);
+        if (pipelines.find(key) != pipelines.end()) continue;
+        e.state = w;
+        auto [it, ins] = manifest_entries.emplace(key, e);
+        if (ins) {
+          work_list.push_back(std::move(e));
+        }
+      }
+      if (got_bundle && !got_user) {
+        manifest_added.fetch_add(work_list.size(), std::memory_order_relaxed);
+      } else {
+        manifest_added.store(manifest_entries.size(), std::memory_order_relaxed);
+        manifest_saved.store(manifest_entries.size(), std::memory_order_relaxed);
+      }
+    }
+
+    const size_t total = work_list.size();
+    if (total == 0u) return;
+
+    const bool show_ui = (total >= 16u);
+    if (show_ui) {
+      NSString* title = archive_loaded_from_disk
+          ? @"Загрузка кэша шейдеров Metal 3..."
+          : @"Прогрев шейдеров Metal 3 (A19)...";
+      [NarutoMetalWarmupOverlay showWithTotal:total title:title];
+    }
+
+    struct WarmupResult {
+      uint64_t key = 0;
+      std::shared_ptr<MetalPipelineObj> obj;
+      MTLRenderPipelineDescriptor* miss_desc = nil;
+      bool is_ez = false;
+      bool is_inst = false;
+      bool ok = false;
+      bool hit = false;
+    };
+    std::vector<WarmupResult> results(total);
+    std::atomic<size_t> next_idx{0};
+    std::atomic<size_t> done_cnt{0};
+    std::atomic<size_t> hit_cnt{0};
+
+    const bool try_archive = archive_loaded_from_disk && (binary_archive != nil);
+    const uint32_t hw = std::thread::hardware_concurrency();
+    const uint32_t n_threads = std::clamp<uint32_t>(hw ? hw : 4u, 2u, 6u);
+    const uint32_t actual_threads = static_cast<uint32_t>(std::min<size_t>(n_threads, total));
+
+    std::vector<std::thread> workers;
+    workers.reserve(actual_threads);
+    for (uint32_t ti = 0; ti < actual_threads; ++ti) {
+      workers.emplace_back([&, ti]() {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+        char tname[24];
+        std::snprintf(tname, sizeof(tname), "NarutoWarm%u", ti);
+        pthread_setname_np(tname);
+        while (true) {
+          naruto_ios_gpu_wait_if_paused();
+          const size_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
+          if (idx >= total) break;
+          @autoreleasepool {
+            const auto& e = work_list[idx];
+            const auto& w = e.state;
+            ShaderRef vs_r{}, ps_r{};
+            vs_r.key = e.vs_key;
+            vs_r.spec_mask = e.vs_spec_mask;
+            vs_r.spec_value = e.vs_spec_value;
+            ps_r.key = e.ps_key;
+            ps_r.spec_mask = e.ps_spec_mask;
+            ps_r.spec_value = e.ps_spec_value;
+
+            bool vs_is_inst = false;
+            id<MTLFunction> vs_fn = LoadFunction(vs_r, &vs_is_inst);
+            id<MTLFunction> ps_fn = nil;
+            bool ps_is_ez = false;
+            if (!w[17]) ps_fn = LoadFunction(ps_r, &ps_is_ez);
+            if (vs_fn && (w[17] || ps_fn)) {
+              MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
+              desc.vertexFunction = vs_fn;
+              desc.fragmentFunction = ps_fn;
+              for (NSUInteger bi = 0; bi <= 4; ++bi) {
+                desc.vertexBuffers[bi].mutability = MTLMutabilityImmutable;
+                if (ps_fn) desc.fragmentBuffers[bi].mutability = MTLMutabilityImmutable;
+              }
+              for (NSUInteger bi = 8; bi <= 15; ++bi) {
+                desc.vertexBuffers[bi].mutability = MTLMutabilityImmutable;
+              }
+              desc.rasterSampleCount = std::max(1u, w[8]);
+              desc.alphaToCoverageEnabled = w[11] ? YES : NO;
+
+              if (!e.attrs.empty()) {
+                MTLVertexDescriptor* vdesc = [MTLVertexDescriptor vertexDescriptor];
+                uint8_t slot_mask = 0u;
+                for (const auto& a : e.attrs) {
+                  if (a.loc >= 31u || a.slot >= 8u) continue;
+                  const NSUInteger buf_idx = 8u + a.slot;
+                  vdesc.attributes[a.loc].format = static_cast<MTLVertexFormat>(a.mtl_format);
+                  vdesc.attributes[a.loc].offset = a.offset;
+                  vdesc.attributes[a.loc].bufferIndex = buf_idx;
+                  const uint8_t bit = static_cast<uint8_t>(1u << a.slot);
+                  if ((slot_mask & bit) == 0u) {
+                    slot_mask |= bit;
+                    vdesc.layouts[buf_idx].stride = MTLBufferLayoutStrideDynamic;
+                    vdesc.layouts[buf_idx].stepFunction = MTLVertexStepFunctionPerVertex;
+                    vdesc.layouts[buf_idx].stepRate = 1;
+                  }
+                }
+                desc.vertexDescriptor = vdesc;
+              }
+
+              bool state_ok = true;
+              if (w[18]) {
+                MTLRenderPipelineColorAttachmentDescriptor* ca = desc.colorAttachments[0];
+                ca.pixelFormat = MTLPixelFormatRGBA8Unorm;
+                const uint32_t bc = w[0];
+                const bool blend_on = (bc != 0x00010001u) && !w[17];
+                ca.blendingEnabled = blend_on ? YES : NO;
+                if (blend_on) {
+                  ca.sourceRGBBlendFactor = MetalBlendFactor(bc & 31u, false, state_ok);
+                  ca.destinationRGBBlendFactor = MetalBlendFactor((bc >> 8) & 31u, false, state_ok);
+                  ca.rgbBlendOperation = MetalBlendOp((bc >> 5) & 7u, state_ok);
+                  ca.sourceAlphaBlendFactor = MetalBlendFactor((bc >> 16) & 31u, true, state_ok);
+                  ca.destinationAlphaBlendFactor = MetalBlendFactor((bc >> 24) & 31u, true, state_ok);
+                  ca.alphaBlendOperation = MetalBlendOp((bc >> 21) & 7u, state_ok);
+                }
+                MTLColorWriteMask mask = MTLColorWriteMaskNone;
+                if (!w[17]) {
+                  if (w[1] & 1u) mask |= MTLColorWriteMaskRed;
+                  if (w[1] & 2u) mask |= MTLColorWriteMaskGreen;
+                  if (w[1] & 4u) mask |= MTLColorWriteMaskBlue;
+                  if (w[1] & 8u) mask |= MTLColorWriteMaskAlpha;
+                }
+                ca.writeMask = mask;
+              }
+              if (w[9]) {
+                desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+                desc.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+              }
+
+              if (state_ok) {
+                id<MTLRenderPipelineState> pso = nil;
+                bool was_hit = false;
+                if (try_archive) {
+                  desc.binaryArchives = @[binary_archive];
+                  NSError* perr = nil;
+                  pso = [device newRenderPipelineStateWithDescriptor:desc
+                                                             options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                          reflection:nil
+                                                               error:&perr];
+                  if (pso) {
+                    was_hit = true;
+                    hit_cnt.fetch_add(1u, std::memory_order_relaxed);
+                  } else {
+                    desc.binaryArchives = nil;
+                  }
+                }
+                if (!pso) {
+                  NSError* cerr = nil;
+                  pso = [device newRenderPipelineStateWithDescriptor:desc error:&cerr];
+                }
+                if (pso) {
+                  auto obj = std::make_shared<MetalPipelineObj>();
+                  obj->pso = pso;
+                  obj->dss = GetDepthStencilState(w);
+                  obj->cull = (w[5] && w[6]) ? MTLCullModeNone : w[5] ? MTLCullModeFront : w[6] ? MTLCullModeBack : MTLCullModeNone;
+                  obj->front = w[7] ? MTLWindingCounterClockwise : MTLWindingClockwise;
+                  DecodeDepthBiasWords(w, depth_bias_scale, depth_slope_scale, obj->depth_bias, obj->depth_slope, false);
+                  obj->depth_only = w[17] != 0;
+                  obj->has_color = w[18] != 0;
+                  obj->has_depth = w[9] != 0;
+                  obj->depth_enable = w[2] != 0;
+                  obj->depth_write = (w[2] != 0) && (w[3] != 0);
+                  obj->depth_func = static_cast<uint8_t>(w[4] & 7u);
+                  obj->stencil_enable = w[12] != 0;
+                  obj->blending_enabled = (w[18] != 0) && (w[0] != 0x00010001u) && (w[17] == 0);
+                  obj->writes_color = (w[18] != 0) && (w[17] == 0) && ((w[1] & 15u) != 0);
+                  obj->has_discard = ps_is_ez ? false : (e.has_discard != 0);
+                  obj->supports_instancing = vs_is_inst;
+                  obj->vs_set_mask = e.vs_set_mask;
+                  obj->vs_push_mask = e.vs_push_mask;
+                  obj->ps_set_mask = w[17] ? 0u : e.ps_set_mask;
+                  obj->ps_push_mask = w[17] ? 0u : e.ps_push_mask;
+                  obj->vs_const_bytes = e.vs_const_bytes;
+                  obj->ps_const_bytes = w[17] ? 64u : e.ps_const_bytes;
+                  obj->samples = std::max(1u, w[8]);
+
+                  auto& res = results[idx];
+                  res.key = MetalPipelineKey(vs_r, ps_r, e.layout_id, w);
+                  res.obj = std::move(obj);
+                  res.miss_desc = was_hit ? nil : desc;
+                  res.is_ez = ps_is_ez;
+                  res.is_inst = vs_is_inst;
+                  res.hit = was_hit;
+                  res.ok = true;
+                }
+              }
+            }
+          }
+          const size_t d = done_cnt.fetch_add(1u, std::memory_order_relaxed) + 1u;
+          if (show_ui && (d == total || (d & 15u) == 0u)) {
+            [NarutoMetalWarmupOverlay updateDone:d total:total hits:hit_cnt.load(std::memory_order_relaxed)];
+          }
+        }
+      });
+    }
+    for (auto& th : workers) {
+      if (th.joinable()) th.join();
+    }
+
+    size_t built_ok = 0, misses_archived = 0;
+    {
+      std::lock_guard lk(archive_mtx);
+      for (auto& res : results) {
+        if (res.ok && res.obj) {
+          pipelines[res.key] = std::move(res.obj);
+          if (res.is_ez) ++prof_ez_psos;
+          if (res.is_inst) ++prof_inst_psos;
+          ++built_ok;
+        }
+        if (res.miss_desc && binary_archive) {
+          NSError* aerr = nil;
+          if ([binary_archive addRenderPipelineFunctionsWithDescriptor:res.miss_desc error:&aerr]) {
+            archive_added.fetch_add(1, std::memory_order_relaxed);
+            ++misses_archived;
+          }
+          res.miss_desc = nil;
+        }
+      }
+    }
+    if (show_ui) {
+      [NarutoMetalWarmupOverlay updateDone:total total:total hits:hit_cnt.load(std::memory_order_relaxed)];
+      [NarutoMetalWarmupOverlay hideAfterDelay:0.25];
+    }
+    const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    const char* src_tag = (got_bundle && got_user) ? "bundle+user" : (got_bundle ? "bundle" : "user");
+    std::fprintf(stderr,
+                 "[ios_metal][WARMUP] Precompiled %zu/%zu PSOs in %.2fs (archiveHits=%zu, compiled=%zu, threads=%u, src=%s)\n",
+                 built_ok, total, elapsed_s, hit_cnt.load(std::memory_order_relaxed), misses_archived, actual_threads, src_tag);
+    if (misses_archived > 0u || (got_bundle && !got_user)) {
+      SaveBinaryArchiveAsync();
     }
   }
 
@@ -3951,50 +4589,62 @@ struct Backend::State {
     }
     if (auto* rt = rex::Runtime::instance(); rt && !rt->cache_root().empty()) {
       archive_path = rt->cache_root() / "native-metal-pipelines-v25_6.metallib";
+      manifest_path = rt->cache_root() / "pso_manifest.bin";
     } else if (const char* home = std::getenv("HOME"); home && home[0]) {
       archive_path = std::filesystem::path(home) / "Documents/user/cache/native-metal-pipelines-v25_6.metallib";
+      manifest_path = std::filesystem::path(home) / "Documents/user/cache/pso_manifest.bin";
     }
     MTLBinaryArchiveDescriptor* desc = [MTLBinaryArchiveDescriptor new];
+    bool had_disk = false;
     if (!archive_path.empty() && std::filesystem::exists(archive_path)) {
       desc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:archive_path.c_str()]];
+      had_disk = true;
     }
     NSError* err = nil;
     binary_archive = [device newBinaryArchiveWithDescriptor:desc error:&err];
     if (!binary_archive && desc.url) {
       desc.url = nil;
+      had_disk = false;
       binary_archive = [device newBinaryArchiveWithDescriptor:desc error:&err];
     }
-    std::fprintf(stderr, "[ios_metal] MTLBinaryArchive %s (%s)\n",
-                 binary_archive ? "ready" : "unavailable", archive_path.c_str());
+    archive_loaded_from_disk = (binary_archive != nil) && had_disk;
+    std::fprintf(stderr, "[ios_metal] MTLBinaryArchive %s (disk=%d, %s)\n",
+                 binary_archive ? "ready" : "unavailable", archive_loaded_from_disk ? 1 : 0, archive_path.c_str());
   }
 
   void SaveBinaryArchive() {
-    std::lock_guard lk(archive_mtx);
-    if (!binary_archive || archive_path.empty()) return;
-    const uint64_t added = archive_added.load(std::memory_order_relaxed);
-    if (added == archive_saved.load(std::memory_order_relaxed)) return;
-    std::error_code ec;
-    std::filesystem::create_directories(archive_path.parent_path(), ec);
-    const std::string tmp_path = archive_path.string() + ".tmp";
-    NSURL* tmp_url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path.c_str()]];
-    NSError* err = nil;
-    if ([binary_archive serializeToURL:tmp_url error:&err]) {
-      if (std::rename(tmp_path.c_str(), archive_path.c_str()) == 0) {
-        archive_saved.store(added, std::memory_order_release);
-        std::fprintf(stderr, "[ios_metal] Saved MTLBinaryArchive (%llu PSOs) -> %s\n",
-                     (unsigned long long)added, archive_path.c_str());
-      } else {
-        std::remove(tmp_path.c_str());
+    {
+      std::lock_guard lk(archive_mtx);
+      const uint64_t added = archive_added.load(std::memory_order_relaxed);
+      if (binary_archive && !archive_path.empty() && added != archive_saved.load(std::memory_order_relaxed)) {
+        std::error_code ec;
+        std::filesystem::create_directories(archive_path.parent_path(), ec);
+        const std::string tmp_path = archive_path.string() + ".tmp";
+        NSURL* tmp_url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path.c_str()]];
+        NSError* err = nil;
+        if ([binary_archive serializeToURL:tmp_url error:&err]) {
+          if (std::rename(tmp_path.c_str(), archive_path.c_str()) == 0) {
+            archive_saved.store(added, std::memory_order_release);
+            std::fprintf(stderr, "[ios_metal] Saved MTLBinaryArchive (%llu PSOs) -> %s\n",
+                         (unsigned long long)added, archive_path.c_str());
+          } else {
+            std::remove(tmp_path.c_str());
+          }
+        } else {
+          std::remove(tmp_path.c_str());
+        }
       }
-    } else {
-      std::remove(tmp_path.c_str());
     }
+    SavePsoManifest();
   }
 
   void SaveBinaryArchiveAsync() {
-    if (!binary_archive || archive_path.empty() || !archive_save_queue) return;
-    const uint64_t added = archive_added.load(std::memory_order_relaxed);
-    if (added == archive_saved.load(std::memory_order_relaxed)) return;
+    if (!archive_save_queue) return;
+    const bool need_arch = binary_archive && !archive_path.empty() &&
+        archive_added.load(std::memory_order_relaxed) != archive_saved.load(std::memory_order_relaxed);
+    const bool need_man = !manifest_path.empty() &&
+        manifest_added.load(std::memory_order_relaxed) != manifest_saved.load(std::memory_order_relaxed);
+    if (!need_arch && !need_man) return;
     if (archive_save_in_flight.exchange(true, std::memory_order_acq_rel)) return;
     State* self = this;
     dispatch_async(archive_save_queue, ^{
@@ -4142,6 +4792,7 @@ struct Backend::State {
     if (!EnsureBuiltInPipelines(evidence)) return false;
 
     InitBinaryArchive();
+    WarmupPipelinesOnStartup();
     pipeline_set.Configure([this](const PipelineDesc& d, PipelineSet::Pipeline& out) {
       return MakeGraphicsPipeline(d, out);
     });
@@ -4586,7 +5237,8 @@ struct Backend::State {
                    prof_discard * inv, prof_vs_skip * inv, prof_ps_skip * inv, prof_sh_skip * inv, prof_zc_stage * inv * 100.0,
                    pso_n, prof_ez_psos, prof_inst_psos, therm,
                    naruto_ios_get_wide_mode());
-      if (archive_added.load(std::memory_order_relaxed) != archive_saved.load(std::memory_order_relaxed) && pso_n == 0) {
+      if ((archive_added.load(std::memory_order_relaxed) != archive_saved.load(std::memory_order_relaxed) ||
+           manifest_added.load(std::memory_order_relaxed) != manifest_saved.load(std::memory_order_relaxed)) && pso_n == 0) {
         SaveBinaryArchiveAsync();
       }
 #if defined(NARUTO_IOS_PGO_GENERATE)
@@ -4703,6 +5355,8 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
       }
       const char* env_sa = std::getenv("NARUTO_IOS_SHADER_AUDIT");
       state_->shader_audit_enabled = (env_sa && env_sa[0] == '1');
+      const char* env_wu = std::getenv("NARUTO_IOS_SHADER_WARMUP");
+      state_->use_shader_warmup = !(env_wu && env_wu[0] == '0');
       const char* env_dlod = std::getenv("NARUTO_IOS_DISTANT_LOD");
       state_->use_distant_lod = !(env_dlod && env_dlod[0] == '0');
       const char* env_shs = std::getenv("NARUTO_IOS_SHADOW_SCALE");
@@ -4930,7 +5584,7 @@ bool Backend::Initialize(std::string& evidence, const RenderMode& mode) {
 #else
     constexpr int kPgoGenActive = 0;
 #endif
-    std::fprintf(stderr, "[ios_metal] Native Metal 3 v25.7 MAX-A19 (NAN-SAFE+SAFE-ED+16BKT-INST+PREBLIT-BUF+KICK1100+NEON2+26OVR) READY on %s (msaa=%u(cap=%u), fpsCap=%d, shScale=%.2f, auxScale=%.2f, dLod=%d, lossless=%d, rtHeap=%d, rset=%d, swapRes=%d, kick=%u/mp%u, lock60=%d, maxAf=%.0f, pgoGen=%d)\n",
+    std::fprintf(stderr, "[ios_metal] Native Metal 3 v25.8 WARMUP-A19 (PSO-WARMUP+NAN-SAFE+SAFE-ED+16BKT-INST+PREBLIT-BUF+KICK1100+NEON2+26OVR) READY on %s (msaa=%u(cap=%u), fpsCap=%d, shScale=%.2f, auxScale=%.2f, dLod=%d, lossless=%d, rtHeap=%d, rset=%d, swapRes=%d, kick=%u/mp%u, lock60=%d, maxAf=%.0f, pgoGen=%d)\n",
                  dev_name.c_str(), state_->render_mode.msaa_samples, state_->eff_msaa_cap,
                  naruto_ios_get_fps_cap_mode(), state_->shadow_rt_scale,
                  state_->use_aux_rt_scale ? state_->aux_rt_scale : 1.0f,

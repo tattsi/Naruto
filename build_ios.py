@@ -618,6 +618,23 @@ def package_ipa(metal_lib: Path | None = None, keep_pgo_symbols: bool = False):
         shutil.copy2(metal_lib, app_dir / 'NarutoShaders.metallib')
         print(f'[IPA] Bundled Native Metal shader library: NarutoShaders.metallib ({metal_lib.stat().st_size / 1024:.1f} KB)', flush=True)
 
+    # v25.8 Optional bundled PSO Warmup Manifest (pgo/pso_manifest.bin[.gz] or repo root)
+    for man_cand in (
+        ROOT / 'pgo' / 'pso_manifest.bin',
+        ROOT / 'pgo' / 'pso_manifest.bin.gz',
+        ROOT / 'pso_manifest.bin',
+        ROOT / 'pso_manifest.bin.gz',
+    ):
+        if man_cand.is_file():
+            dst_man = app_dir / 'pso_manifest.bin'
+            if man_cand.suffix.lower() == '.gz':
+                with gzip.open(man_cand, 'rb') as fin, dst_man.open('wb') as fout:
+                    shutil.copyfileobj(fin, fout)
+            else:
+                shutil.copy2(man_cand, dst_man)
+            print(f'[IPA] Bundled PSO warmup manifest: {man_cand.name} -> pso_manifest.bin ({dst_man.stat().st_size / 1024:.1f} KB)', flush=True)
+            break
+
     # Собираем ВСЕ .dylib из app-ios, sdk-ios-install и sdk/out/ios-arm64 (librexruntime, librexgpu-xenos, модули игры)
     bundled_dylibs: set[str] = set()
     search_roots = [binaries, sdk_ios_install, SDK / 'out/ios-arm64']

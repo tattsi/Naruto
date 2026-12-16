@@ -90,7 +90,7 @@ static void apply_ios_env_file(const char *env_path, const char *cache_dir,
         FILE *tmpl = fopen(env_path, "w");
         if (tmpl) {
             fputs(
-                "# Optional low-level overrides for Naruto Rise iOS (A19 v25.7 MAX)\n"
+                "# Optional low-level overrides for Naruto Rise iOS (A19 v25.8 WARMUP)\n"
                 "# Live toggles (Wide, 60/30 FPS, FPS HUD, Metal HUD) are in SETTINGS -> DISPLAY & HUD overlay.\n"
                 "# Remove '#' from any line and relaunch in LiveContainer (no IPA rebuild needed):\n"
                 "# NARUTO_IOS_FPS_CAP=60          # 60 (default) or 30 (cool Konoha mode, 1v1 combat stays 60 FPS)\n"
@@ -100,6 +100,7 @@ static void apply_ios_env_file(const char *env_path, const char *cache_dir,
                 "# NARUTO_IOS_MAIN_SCALE=1.0      # Optional fixed main 3D RT scale (0.5..1.0, default: 1.0)\n"
                 "# NARUTO_IOS_INSTANCING=1        # Hardware instancing + index coalescing (0=off, default: 1)\n"
                 "# NARUTO_IOS_OPAQUE_BUCKETS=16   # 16-slot opaque instancing cache (1=legacy 1-slot, default: 16)\n"
+                "# NARUTO_IOS_SHADER_WARMUP=1     # Startup multi-threaded PSO warmup + progress bar (0=off, default: 1)\n"
                 "# NARUTO_IOS_ASYNC_ENC=1         # Dedicated P-core SPSC Metal encoder thread (0=off, default: 1)\n"
                 "# NARUTO_IOS_SHADER_AUDIT=0      # Set 1 for one-shot Top-15 shader dump in ios_stdio.log\n"
                 "# NARUTO_IOS_MAX_AF=4            # Max anisotropic filtering (1..16, default: 4)\n"
@@ -166,7 +167,7 @@ static void write_a19_default_toml(const char *cfg_path, const char *user_dir,
     FILE *f = fopen(cfg_path, "w");
     if (!f) return;
     fprintf(f,
-        "# Auto-generated for iOS (Apple A19 v25.7 MAX Native Metal 3)\n"
+        "# Auto-generated for iOS (Apple A19 v25.8 WARMUP Native Metal 3)\n"
         "user_data_root = \"%s\"\n"
         "cache_root = \"%s\"\n"
         "custom_game_root = \"%s\"\n"
@@ -337,7 +338,7 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         setvbuf(stdout, NULL, _IOFBF, 16384);
         setvbuf(stderr, NULL, _IOLBF, 0);
-        fprintf(stderr, "[ios_bootstrap] v25.7-MAX-A19 Metal3 fpsCap=60(live30) mpKick=1100 mfKick=650 bkt16=1 preBlitBuf=1 neon2=1 auxScale=0.5 shScale=0.5 dLod=1 lossless=1 rtHeap=48MB msaaCap=1x af=4x permFZ=1 heapBmp=1 physPool=1 mathHooks=1 audio=48k/1024f\n");
+        fprintf(stderr, "[ios_bootstrap] v25.8-WARMUP-A19 Metal3 fpsCap=60(live30) warmup=1 mpKick=1100 mfKick=650 bkt16=1 preBlitBuf=1 neon2=1 auxScale=0.5 shScale=0.5 dLod=1 lossless=1 rtHeap=48MB msaaCap=1x af=4x permFZ=1 heapBmp=1 physPool=1 mathHooks=1 audio=48k/1024f\n");
     }
 #if defined(NARUTO_IOS_PGO_GENERATE)
     {
