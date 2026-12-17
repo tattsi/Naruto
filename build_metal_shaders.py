@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v25.6 FIXED-A19: NAN-SAFE-SFU+SAFE-EARLY-DISCARD+BIT-EXACT-VS+HALF4-REGS+PSC-CSE+26OVR)."""
+"""Offline SPIR-V -> MSL 3.2/3.0 -> iOS Apple A19 .metallib compiler for Naruto: Rise of a Ninja (v25.11 IDEAL-720P: FP32-SHADOW-V2+NAN-SAFE-SFU+FULL-EARLY-DISCARD+BIT-EXACT-VS+HALF4-REGS+PSC-CSE+26OVR)."""
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -959,9 +959,10 @@ def _hoist_early_discard(msl: str) -> tuple[str, bool]:
     if not m_w:
         return msl, False
     between = msl[m_w.end():m_tail.start()]
-    # v25.6 MIPMAP-FLICKER FIX: NEVER hoist discard_fragment() above any .sample/.read or derivative!
-    if ('discard_fragment' in between or '.sample(' in between or '.read(' in between
-            or 'dfdx(' in between or 'dfdy(' in between or 'fwidth(' in between):
+    # v25.9 FULL EARLY-DISCARD: Apple Silicon Metal 3 demotes discarded lanes to helper invocations,
+    # so hoisting above trailing texture samples skips redundant normal/shadow fetches & lighting ALU
+    # while forbidding explicit derivatives (dfdx/dfdy/fwidth) or nested discards in `between`.
+    if ('discard_fragment' in between or 'dfdx(' in between or 'dfdy(' in between or 'fwidth(' in between):
         return msl, False
     oc0_writes = re.findall(r'^[ \t]*param_var_oC0(?:\.[xyzw]+)?\s*=\s*[^;\n]+;', between, re.M)
     for wr in oc0_writes:
@@ -969,7 +970,8 @@ def _hoist_early_discard(msl: str) -> tuple[str, bool]:
             continue
         return msl, False
     b_lines = len(between.splitlines())
-    if b_lines < 5:
+    b_samples = between.count('.sample(') + between.count('.read(')
+    if b_lines < 5 and b_samples < 1:
         return msl, False
 
     ref_var = m_tail.group(3)
@@ -1073,7 +1075,8 @@ _SCALAR_COLOR_OUT_PAT = re.compile(r'\bfloat\s+\w+\s*\[\[color\(0\)\]\]')
 # and PCF/shadow-map PS compare sampled .x depth with <, >, <=, >=, step(), smoothstep().
 _FRAGCOORD_PAT = re.compile(r'\[\[position\]\]')
 _SHADOW_SAMPLE_CMP_PAT = re.compile(
-    r'(?:\.sample\([^;\n]{1,180}\)\.x\s*(?:<=|>=|<|>)|(?:<=|>=|<|>)\s*[^;\n]{0,60}\.sample\([^;\n]{1,180}\)\.x)'
+    r'(?:\.sample\([^;\n]{1,180}\)\.x\s*(?:<=|>=|<|>)|(?:<=|>=|<|>)\s*[^;\n]{0,60}\.sample\([^;\n]{1,180}\)\.x|'
+    r'\b(?:step|smoothstep)\s*\([^;\n]{0,120}\.sample\([^;\n]{1,180}\)\.x)'
 )
 # Only match true SSA temporaries (_123), NEVER XenosRecomp reused local registers (r0..r31)
 # which caused massive false positives on cel-shaded world/character shaders in v23.10!
@@ -1086,8 +1089,11 @@ _FP16_FORBID_PAT = re.compile(
 
 
 def has_shadow_depth_cmp(msl: str) -> bool:
-    """Detects true R32Float shadow-map depth comparisons (.sample(...).x < z) on inline calls
-    or single-assignment SSA temporaries (_42), without false-positiving on cel-shaded step()/r0."""
+    """v25.11 Exact R32Float Shadow-Map Depth-Compare Guard:
+    Detects direct (.sample().x < z), step/smoothstep on sampled .x, and 1-hop scalar SSA
+    depth-difference chains (_M = _N.x - z; _M < 0.0 / step(0.0, _M)) so character & world
+    shadow receivers stay strictly FP32 (texture2d<float>, -fno-fast-math) with zero false
+    positives on cel-shaded dot() lighting or .w alpha-test."""
     if '.sample(' not in msl and '.read(' not in msl:
         return False
     if _SHADOW_SAMPLE_CMP_PAT.search(msl):
@@ -1096,11 +1102,31 @@ def has_shadow_depth_cmp(msl: str) -> bool:
     if not seen_vars:
         return False
     alt = '|'.join(re.escape(v) for v in sorted(seen_vars, key=len, reverse=True))
+    # 1. Direct comparison or step/smoothstep on sampled .x (including inline (_N.x - z) < 0.0)
     if re.search(
-        rf'(?:\b(?:{alt})\.x\s*(?:<=|>=|<|>)|(?:<=|>=|<|>)\s*(?:{alt})\.x\b)',
+        rf'(?:\b(?:{alt})\.x\s*(?:<=|>=|<|>)|(?:<=|>=|<|>)\s*(?:{alt})\.x\b|'
+        rf'\(\s*(?:{alt})\.x\s*-\s*[^;\n]{{1,64}}\)\s*(?:<=|>=|<|>)|'
+        rf'\(\s*[^;\n]{{1,64}}\s*-\s*(?:{alt})\.x\s*\)\s*(?:<=|>=|<|>)|'
+        rf'\b(?:step|smoothstep)\s*\([^;\n]{{0,120}}\b(?:{alt})\.x\b)',
         msl,
     ):
         return True
+    # 2. 1-hop scalar SSA propagation: float _M = _N.x; or float _M = _N.x - z; (or z - _N.x)
+    hop_pat = re.compile(
+        rf'\bfloat\s+(_\d+)\s*=\s*(?:'
+        rf'(?:{alt})\.x\s*;|'
+        rf'(?:{alt})\.x\s*-\s*[^;\n]{{1,64}};|'
+        rf'[^;\n]{{1,64}}-\s*(?:{alt})\.x\s*;)'
+    )
+    hop_vars = set(hop_pat.findall(msl))
+    if hop_vars:
+        halt = '|'.join(re.escape(v) for v in sorted(hop_vars, key=len, reverse=True))
+        if re.search(
+            rf'(?:\b(?:{halt})\s*(?:<=|>=|<|>)|(?:<=|>=|<|>)\s*(?:{halt})\b|'
+            rf'\b(?:step|smoothstep)\s*\([^;\n]{{0,120}}\b(?:{halt})\b)',
+            msl,
+        ):
+            return True
     return False
 _ULTRA_STRICT_PS_PAT = re.compile(
     r'\[\[depth\(|depth2d|depthcube|sample_compare|as_type<|discard_fragment|'
@@ -2187,7 +2213,7 @@ def main():
     fast_mask = os.environ.get('NARUTO_FAST_MASK', '').strip()
     overrides_dir = args.overrides_dir if (args.overrides_dir and args.overrides_dir.is_dir()) else None
     print(
-        f'[METAL] v25.6 FIXED-A19 NAN-SAFE-SFU+SAFE-EARLY-DISCARD+BIT-EXACT-VS+HALF4-REGS+PSC-CSE+26OVR spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_bin or "NONE"} '
+        f'[METAL] v25.11 IDEAL-720P FP32-SHADOW-V2+NAN-SAFE-SFU+FULL-EARLY-DISCARD+BIT-EXACT-VS+HALF4-REGS+PSC-CSE+26OVR spirv-cross: {spirv_cross} ({sc_ver}) | spirv-opt: {spirv_opt_bin or "NONE"} '
         f'(sroa={int(has_sroa)}, ssa={int(has_ssa)}, comb={int(has_comb)}, r2h={int(has_r2h)}, simp={int(has_simp)}, dce={int(has_dce)}, env={spv_opt_env}) '
         f'| fast_math_ps={args.fast_math_ps} fp16_ps={args.fp16_ps} batch={args.batch_size} mask={fast_mask or "none"}',
         flush=True,
@@ -2251,7 +2277,7 @@ def main():
     passes_bytes = args.passes_metal.read_bytes()
 
     h_tc = hashlib.sha256()
-    h_tc.update(b'v25_6_fixed_a19_nansafesfu_safeearlydisc_bitexactvs_h4regs_psccse_26ovr')
+    h_tc.update(b'v25_11_ideal_720p_fp32shadowv2_nansafesfu_fullearlydisc_bitexactvs_h4regs_psccse_26ovr')
     h_tc.update(f'ssa={int(has_ssa)}|r2h={int(has_r2h)}|simp={int(has_simp)}|dce={int(has_dce)}|b={args.batch_size}'.encode())
     h_tc.update(script_bytes)
     h_tc.update(metal_ver.encode())
@@ -2551,7 +2577,7 @@ def main():
         game_count = vs_count + ps_count
         eff_fp16 = max(0, fp16_full_hits - fp16_metal_fb)
         print(
-            f'[METAL][V25.6] Built {game_count} shaders (+{ez_hits} _ez) into {len(game_airs)} .air TU(s) '
+            f'[METAL][V25.11] Built {game_count} shaders (+{ez_hits} _ez) into {len(game_airs)} .air TU(s) '
             f'(translate={t_p1_s:.1f}s, metal={t_p2_s:.1f}s, batches_ok={batches_ok}, solo={solo_compiled}) | '
             f'VS={vs_count} invariant={inv_hits} inst={inst_hits} vsOpt={vs_opt_hits} vsCse={vs_cse_hits}, PS={ps_count} earlyZ={ez_hits} earlyDisc={ed_hits} constPtr={const_ptr_hits} fastMath={fast_hits} strict={ps_count - fast_hits}, '
             f'fp16Full={eff_fp16}(metal_fb={fp16_metal_fb}), spvOptColor={opt_hits}, overrides={ovr_hits}',

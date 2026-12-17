@@ -12,8 +12,8 @@
 extern void __llvm_profile_set_filename(const char *Name);
 #endif
 
-static const char *kCurrentMetalCache = "native-metal-pipelines-v25_6.metallib";
-static const char *kCurrentMetalStamp = ".metal_a19_v25_6";
+static const char *kCurrentMetalCache = "native-metal-pipelines-v25_11.metallib";
+static const char *kCurrentMetalStamp = ".metal_a19_v25_11";
 
 static void ensure_dir(const char *path) {
     mkdir(path, 0755);
@@ -90,16 +90,15 @@ static void apply_ios_env_file(const char *env_path, const char *cache_dir,
         FILE *tmpl = fopen(env_path, "w");
         if (tmpl) {
             fputs(
-                "# Optional low-level overrides for Naruto Rise iOS (A19 v25.8 WARMUP)\n"
+                "# Optional low-level overrides for Naruto Rise iOS (A19 v25.11 IDEAL 720p)\n"
                 "# Live toggles (Wide, 60/30 FPS, FPS HUD, Metal HUD) are in SETTINGS -> DISPLAY & HUD overlay.\n"
                 "# Remove '#' from any line and relaunch in LiveContainer (no IPA rebuild needed):\n"
                 "# NARUTO_IOS_FPS_CAP=60          # 60 (default) or 30 (cool Konoha mode, 1v1 combat stays 60 FPS)\n"
                 "# NARUTO_IOS_MSAA=1              # 1=1x Locked 60 FPS (default), 2=2x, 4=4x\n"
                 "# NARUTO_IOS_SHADOW_SCALE=0.5    # Char shadow RT scale: 0.5=fast default, 1.0=native\n"
-                "# NARUTO_IOS_AUX_SCALE=0.5       # Bloom pyramid scale (0.25..1.0, default: 0.5)\n"
-                "# NARUTO_IOS_MAIN_SCALE=1.0      # Optional fixed main 3D RT scale (0.5..1.0, default: 1.0)\n"
-                "# NARUTO_IOS_INSTANCING=1        # Hardware instancing + index coalescing (0=off, default: 1)\n"
-                "# NARUTO_IOS_OPAQUE_BUCKETS=16   # 16-slot opaque instancing cache (1=legacy 1-slot, default: 16)\n"
+                "# NARUTO_IOS_AUX_SCALE=0.40      # Bloom pyramid scale (0.25..1.0, default: 0.40)\n"
+                "# NARUTO_IOS_MAIN_SCALE=1.0      # Main 3D RT scale (1.0=native 720p default, 0.90=1152x648, 0.85=ultra)\n"
+                "# NARUTO_IOS_INSTANCING=1        # 1-slot Early-Z-safe hardware instancing (0=off, default: 1)\n"
                 "# NARUTO_IOS_SHADER_WARMUP=1     # Startup multi-threaded PSO warmup + progress bar (0=off, default: 1)\n"
                 "# NARUTO_IOS_ASYNC_ENC=1         # Dedicated P-core SPSC Metal encoder thread (0=off, default: 1)\n"
                 "# NARUTO_IOS_SHADER_AUDIT=0      # Set 1 for one-shot Top-15 shader dump in ios_stdio.log\n"
@@ -107,8 +106,8 @@ static void apply_ios_env_file(const char *env_path, const char *cache_dir,
                 "# NARUTO_IOS_DISTANT_LOD=1       # Adaptive mipmap LOD floor under GPU load (0=off)\n"
                 "# NARUTO_IOS_METAL_SCALE=1.8     # CAMetalLayer UI scale (default 1.8, native 3.0)\n"
                 "# NARUTO_IOS_LOCK_60HZ=1         # Metal present pacing (afterMinimumDuration=12.5ms; 0=off)\n"
-                "# NARUTO_IOS_MIDPASS_KICK=1100   # Monolithic-pass CB kick threshold (0=off, default: 1100)\n"
-                "# NARUTO_IOS_MIDFRAME_KICK=650   # Pass-boundary CB kick threshold (0=off, default: 650)\n"
+                "# NARUTO_IOS_MIDPASS_KICK=950    # Mid-scene CB kick threshold (0=off, default: 950)\n"
+                "# NARUTO_IOS_MIDFRAME_KICK=500   # Pass-boundary CB kick threshold (0=off, default: 500)\n"
                 "# NARUTO_IOS_LOSSLESS_TEX=1      # Apple A19 Hardware Lossless AFBC textures (0=off)\n"
                 "# NARUTO_IOS_RT_HEAP=1           # 48MB Private MTLHeap for RT pool (0=off)\n"
                 "# NARUTO_IOS_MATH_HOOKS=1        # ARM64 NEON matrix/octree hooks (0=off)\n"
@@ -167,7 +166,7 @@ static void write_a19_default_toml(const char *cfg_path, const char *user_dir,
     FILE *f = fopen(cfg_path, "w");
     if (!f) return;
     fprintf(f,
-        "# Auto-generated for iOS (Apple A19 v25.8 WARMUP Native Metal 3)\n"
+        "# Auto-generated for iOS (Apple A19 v25.11 IDEAL 720p Native Metal 3)\n"
         "user_data_root = \"%s\"\n"
         "cache_root = \"%s\"\n"
         "custom_game_root = \"%s\"\n"
@@ -338,7 +337,7 @@ static void naruto_ios_a19_bootstrap(void) {
         }
         setvbuf(stdout, NULL, _IOFBF, 16384);
         setvbuf(stderr, NULL, _IOLBF, 0);
-        fprintf(stderr, "[ios_bootstrap] v25.8-WARMUP-A19 Metal3 fpsCap=60(live30) warmup=1 mpKick=1100 mfKick=650 bkt16=1 preBlitBuf=1 neon2=1 auxScale=0.5 shScale=0.5 dLod=1 lossless=1 rtHeap=48MB msaaCap=1x af=4x permFZ=1 heapBmp=1 physPool=1 mathHooks=1 audio=48k/1024f\n");
+        fprintf(stderr, "[ios_bootstrap] v25.11-IDEAL-720P Metal3 fpsCap=60(live30) warmup=1(dss+fncache+asyncArch) l1=1 fp32sh=2 mainScale=1.00 mpKick=950 mfKick=500 shCache=512 ring=256 neon2=1 auxScale=0.40 shScale=0.5 dLod=1 lossless=1 rtHeap=48MB msaaCap=1x af=4x permFZ=1 heapBmp=1 physPool=1 mathHooks=1 audio=48k/1024f\n");
     }
 #if defined(NARUTO_IOS_PGO_GENERATE)
     {
@@ -357,7 +356,7 @@ static void naruto_ios_a19_bootstrap(void) {
         prune_metal_caches(cache_dir, 1);
         FILE *ms = fopen(metal_stamp, "w");
         if (ms) {
-            fputs("v25_6\n", ms);
+            fputs("v25_11\n", ms);
             fclose(ms);
         }
     }
